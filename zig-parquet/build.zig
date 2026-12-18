@@ -29,6 +29,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_brotli", codecs.brotli);
     build_options.addOption(bool, "enable_zig_brotli", codecs.zig_brotli);
     build_options.addOption(bool, "supports_brotli", codecs.brotli or codecs.zig_brotli);
+    build_options.addOption(bool, "wasm_exports", false);
     build_options.addOption([]const u8, "version", zon.version);
 
     const deps = resolveDeps(b, codecs);
@@ -98,6 +99,7 @@ pub fn build(b: *std.Build) void {
         wasm_opts.addOption(bool, "enable_brotli", codecs.brotli);
         wasm_opts.addOption(bool, "enable_zig_brotli", codecs.zig_brotli);
         wasm_opts.addOption(bool, "supports_brotli", codecs.brotli or codecs.zig_brotli);
+        wasm_opts.addOption(bool, "wasm_exports", true);
         wasm_opts.addOption([]const u8, "version", zon.version);
 
         const wasi_mod = b.addModule("parquet_wasi", .{
@@ -144,6 +146,7 @@ pub fn build(b: *std.Build) void {
         freestanding_opts.addOption(bool, "enable_brotli", false);
         freestanding_opts.addOption(bool, "enable_zig_brotli", false);
         freestanding_opts.addOption(bool, "supports_brotli", false);
+        freestanding_opts.addOption(bool, "wasm_exports", true);
         freestanding_opts.addOption([]const u8, "version", zon.version);
 
         const freestanding_mod = b.addModule("parquet_freestanding", .{
@@ -226,6 +229,7 @@ pub fn build(b: *std.Build) void {
         wasi_opts.addOption(bool, "enable_brotli", false);
         wasi_opts.addOption(bool, "enable_zig_brotli", false);
         wasi_opts.addOption(bool, "supports_brotli", false);
+        wasi_opts.addOption(bool, "wasm_exports", true);
         wasi_opts.addOption([]const u8, "version", zon.version);
         const wasi_mod = b.addModule("parquet_wasi_smoke", .{
             .root_source_file = b.path("src/lib.zig"),
@@ -259,6 +263,7 @@ pub fn build(b: *std.Build) void {
         free_opts.addOption(bool, "enable_brotli", false);
         free_opts.addOption(bool, "enable_zig_brotli", false);
         free_opts.addOption(bool, "supports_brotli", false);
+        free_opts.addOption(bool, "wasm_exports", true);
         free_opts.addOption([]const u8, "version", zon.version);
         const free_mod = b.addModule("parquet_free_smoke", .{
             .root_source_file = b.path("src/lib.zig"),

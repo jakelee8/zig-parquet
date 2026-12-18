@@ -35,6 +35,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const is_wasm = builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64;
+/// The WASM export surface is compiled only into this package's own WASM library artifacts.
+/// A module that imports `parquet` gets no exports and no host imports, so unused code is dropped.
+const wasm_exports = is_wasm and @import("build_options").wasm_exports;
 
 // ============================================================================
 // Primary API — Start here
@@ -358,7 +361,7 @@ pub const wasm_api = if (is_wasm) @import("api/wasm/mod.zig") else struct {
     pub const err = struct {};
 };
 comptime {
-    if (is_wasm) {
+    if (wasm_exports) {
         const wasi = wasm_api.wasi;
         const freestanding = wasm_api.freestanding;
 
