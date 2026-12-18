@@ -96,6 +96,25 @@ pub const FileMetaData = struct {
             try writer.writeString(cb);
         }
 
+        // Field 7, column_orders: one TYPE_ORDER (ColumnOrder field 1, the empty TypeDefinedOrder) for each leaf
+        // column in schema order. Readers need it to use the min/max statistics of the ColumnIndex.
+        var leaves: u32 = 0;
+        for (self.schema[@min(self.schema.len, 1)..]) |*elem| {
+            if (elem.num_children == null) leaves += 1;
+        }
+        if (leaves > 0) {
+            try writer.writeFieldHeader(7, .list);
+            try writer.writeListHeader(.struct_, leaves);
+            for (0..leaves) |_| {
+                const saved = writer.saveFieldId();
+                writer.resetFieldTracking();
+                try writer.writeFieldHeader(1, .struct_);
+                try writer.writeStructEnd(); // TypeDefinedOrder has no fields
+                try writer.writeStructEnd();
+                writer.restoreFieldId(saved);
+            }
+        }
+
         try writer.writeStructEnd();
     }
 };
