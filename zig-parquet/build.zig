@@ -336,11 +336,11 @@ const Deps = struct {
 
 fn resolveDeps(b: *std.Build, codecs: Codecs) Deps {
     return .{
-        .lz4 = if (codecs.lz4) b.dependency("lz4", .{}) else null,
-        .brotli = if (codecs.brotli) b.dependency("brotli", .{}) else null,
-        .snappy = if (codecs.snappy) b.dependency("snappy", .{}) else null,
-        .zstd = if (codecs.zstd) b.dependency("zstd", .{}) else null,
-        .zlib = if (codecs.gzip) b.dependency("zlib", .{}) else null,
+        .lz4 = if (codecs.lz4) b.lazyDependency("lz4", .{}) else null,
+        .brotli = if (codecs.brotli) b.lazyDependency("brotli", .{}) else null,
+        .snappy = if (codecs.snappy) b.lazyDependency("snappy", .{}) else null,
+        .zstd = if (codecs.zstd) b.lazyDependency("zstd", .{}) else null,
+        .zlib = if (codecs.gzip) b.lazyDependency("zlib", .{}) else null,
         .codecs = codecs,
     };
 }
