@@ -121,6 +121,18 @@ pub const Writer = struct {
     /// Per physical column, the page index entries of its data pages. Null for a column not
     /// yet written, and for every column when `write_page_index` is off.
     page_index_builders: []?page_index_writer.PageIndexBuilder,
+    /// With `write_page_index`, the names of the top-level columns that get a page index;
+    /// the other columns get none. Null indexes every column. Set before writing columns.
+    page_index_columns: ?[]const []const u8 = null,
+    /// The chunk statistics of a BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY column omit a min or a
+    /// max longer than this many bytes, and keep the null count. Null keeps every min and max.
+    /// Applies to the columns written after it is set.
+    statistics_max_bytes: ?usize = null,
+    /// Key-value pairs of the footer, written before the `geo` pair of geospatial columns.
+    /// The writer does not copy them: they must live until `close` returns.
+    key_value_metadata: ?[]const format.KeyValue = null,
+    /// The name of the root element of the schema.
+    schema_name: []const u8 = "schema",
 
     _backend_cleanup: ?BackendCleanup = null,
     _to_owned_slice_fn: ?*const fn (*anyopaque) error{OutOfMemory}![]u8 = null,
@@ -353,7 +365,7 @@ pub const Writer = struct {
         const col_def = self.columns[column_index];
         const writer = self.getWriter();
 
-        const page_index = try self.pageIndexFor(physical_idx, physical_type, sortOrderDefined(col_def));
+        const page_index = try self.pageIndexFor(physical_idx, col_def.name, physical_type, sortOrderDefined(col_def));
         var result = if (T == []const u8)
             column_writer.writeColumnChunkByteArrayOptionalWithEncoding(
                 self.allocator,
@@ -438,7 +450,7 @@ pub const Writer = struct {
             col_def.value_encoding,
             self.max_page_size,
             true, // write_page_checksum
-            try self.pageIndexFor(physical_idx, .fixed_len_byte_array, sortOrderDefined(col_def)),
+            try self.pageIndexFor(physical_idx, col_def.name, .fixed_len_byte_array, sortOrderDefined(col_def)),
         ) catch |e| return mapColumnError(e);
 
         // INTERVAL type: skip statistics (sort order undefined per Parquet spec)
@@ -860,24 +872,13 @@ pub const Writer = struct {
                 .{
                     .physical_type = leaf_type,
                     .max_page_size = self.max_page_size,
-                    .page_index = if (leaf_type) |t| try self.pageIndexFor(physical_idx, t, true) else null,
+                    .page_index = if (leaf_type) |t| try self.pageIndexFor(physical_idx, col_def.name, t, true) else null,
                 },
             ) catch |e| return mapColumnError(e);
 
             try self.flushWriter();
-
-            // Store the column chunk metadata
-            self.column_chunks[physical_idx] = .{
-                .file_path = null,
-                .file_offset = result.file_offset,
-                .meta_data = result.metadata,
-            };
-
-            self.columns_written[physical_idx] = true;
-            self.current_offset = std.math.add(i64, self.current_offset, try safe.castTo(i64, result.total_bytes)) catch return error.IntegerOverflow;
-
-            // Don't call result.deinit - we're keeping the metadata
-            _ = &result;
+            // Keeps the metadata: no result.deinit.
+            try self.storeChunk(physical_idx, &result);
         }
 
         // Set row count
@@ -1042,17 +1043,15 @@ pub const Writer = struct {
             self.allocator.free(gm);
         };
 
-        // Build key-value metadata array if we have geo metadata
+        // The caller's key-value pairs, then the geo pair of geospatial columns
+        const user_pairs = self.key_value_metadata orelse &.{};
+        const pair_count = user_pairs.len + @intFromBool(geo_metadata != null);
         var key_value_slice: ?[]format.KeyValue = null;
-        if (geo_metadata) |gm| {
-            const kv_array = self.allocator.alloc(format.KeyValue, 1) catch null;
-            if (kv_array) |kv| {
-                kv[0] = .{
-                    .key = "geo",
-                    .value = gm,
-                };
-                key_value_slice = kv;
-            }
+        if (pair_count > 0) {
+            const kv = self.allocator.alloc(format.KeyValue, pair_count) catch return error.OutOfMemory;
+            @memcpy(kv[0..user_pairs.len], user_pairs);
+            if (geo_metadata) |gm| kv[user_pairs.len] = .{ .key = "geo", .value = gm };
+            key_value_slice = kv;
         }
         defer if (key_value_slice) |kv| self.allocator.free(kv);
 
@@ -1200,7 +1199,19 @@ pub const Writer = struct {
     }
 
     /// Marks the physical column written and keeps the chunk's metadata for the footer.
+    /// Omits the min and the max over `statistics_max_bytes`.
     fn storeChunk(self: *Self, physical_column_index: usize, result: *column_writer.ColumnChunkResult) WriterError!void {
+        if (self.statistics_max_bytes) |limit| switch (result.metadata.type_) {
+            .byte_array, .fixed_len_byte_array => if (result.metadata.statistics) |*stats| {
+                inline for (.{ "min", "max", "min_value", "max_value" }) |field| {
+                    if (@field(stats, field)) |bound| if (bound.len > limit) {
+                        self.allocator.free(bound);
+                        @field(stats, field) = null;
+                    };
+                }
+            },
+            else => {},
+        };
         self.columns_written[physical_column_index] = true;
         self.current_offset = std.math.add(i64, self.current_offset, try safe.castTo(i64, result.total_bytes)) catch return error.IntegerOverflow;
         self.column_chunks[physical_column_index] = .{
@@ -1459,7 +1470,7 @@ pub const Writer = struct {
             .type_ = null,
             .type_length = null,
             .repetition_type = null,
-            .name = "schema",
+            .name = self.schema_name,
             .num_children = try safe.castTo(i32, self.columns.len),
             .converted_type = null,
             .scale = null,
@@ -1655,12 +1666,18 @@ pub const Writer = struct {
         return schema;
     }
 
-    /// A new page index builder for physical column `physical_idx`, or null when
-    /// `write_page_index` is off.
-    fn pageIndexFor(self: *Self, physical_idx: usize, physical_type: format.PhysicalType, sort_order_defined: bool) WriterError!?*page_index_writer.PageIndexBuilder {
+    /// A new page index builder for physical column `physical_idx` of the top-level column
+    /// `column_name`, or null when `write_page_index` is off or `page_index_columns` leaves
+    /// the column out.
+    fn pageIndexFor(self: *Self, physical_idx: usize, column_name: []const u8, physical_type: format.PhysicalType, sort_order_defined: bool) WriterError!?*page_index_writer.PageIndexBuilder {
         try self.checkPageIndexUnchanged();
         if (self.page_index_on == null) self.page_index_on = self.write_page_index;
         if (!self.write_page_index) return null;
+        if (self.page_index_columns) |names| {
+            for (names) |name| {
+                if (std.mem.eql(u8, name, column_name)) break;
+            } else return null;
+        }
         // A failed write of the column leaves a builder behind.
         if (self.page_index_builders[physical_idx]) |*b| b.deinit();
         self.page_index_builders[physical_idx] = page_index_writer.PageIndexBuilder.init(self.allocator, physical_type, sort_order_defined);
@@ -1713,7 +1730,7 @@ pub const Writer = struct {
             .{
                 .max_page_size = self.max_page_size,
                 .physical_type = pt,
-                .page_index = try self.pageIndexFor(physical_idx, pt, sort_order_defined),
+                .page_index = try self.pageIndexFor(physical_idx, path[0], pt, sort_order_defined),
             },
         ) catch |e| return mapColumnError(e);
         try self.flushWriter();
