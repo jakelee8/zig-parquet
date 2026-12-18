@@ -30,6 +30,7 @@ const format = @import("format.zig");
 const thrift = @import("thrift/mod.zig");
 const column_writer = @import("column_writer.zig");
 const geo = @import("geo/mod.zig");
+const build_options = @import("build_options");
 const statistics = @import("statistics.zig");
 const map_encoder = @import("map_encoder.zig");
 const types = @import("types.zig");
@@ -102,7 +103,7 @@ pub const Writer = struct {
     columns_written: []bool,
     column_chunks: []?format.ColumnChunk,
 
-    geo_stats_builders: std.AutoHashMapUnmanaged(usize, *statistics.GeospatialStatisticsBuilder),
+    geo_stats_builders: GeoStatsBuilders,
 
     sorting_columns: ?[]const format.SortingColumn = null,
 
@@ -139,6 +140,10 @@ pub const Writer = struct {
     _to_owned_slice_ctx: ?*anyopaque = null,
 
     const Self = @This();
+
+    /// The geospatial statistics builders of the GEOMETRY and GEOGRAPHY columns, by column index. Without the build option
+    /// `enable_geospatial`, the writer has none: it tracks no bounding box and writes no GeoParquet footer, and links no geospatial code.
+    const GeoStatsBuilders = if (build_options.enable_geospatial) std.AutoHashMapUnmanaged(usize, *statistics.GeospatialStatisticsBuilder) else void;
 
     /// Count total physical columns across all ColumnDefs
     fn countPhysicalColumns(columns: []const ColumnDef) usize {
@@ -246,8 +251,8 @@ pub const Writer = struct {
         errdefer allocator.free(page_index_builders);
         @memset(page_index_builders, null);
 
-        var geo_stats_builders: std.AutoHashMapUnmanaged(usize, *statistics.GeospatialStatisticsBuilder) = .empty;
-        initGeoStatsBuilders(allocator, columns, &geo_stats_builders) catch return error.OutOfMemory;
+        var geo_stats_builders: GeoStatsBuilders = if (build_options.enable_geospatial) .empty else {};
+        if (build_options.enable_geospatial) initGeoStatsBuilders(allocator, columns, &geo_stats_builders) catch return error.OutOfMemory;
 
         return Self{
             .allocator = allocator,
@@ -303,12 +308,14 @@ pub const Writer = struct {
         self.allocator.free(self.page_index_builders);
 
         // Clean up geospatial statistics builders
-        var iter = self.geo_stats_builders.iterator();
-        while (iter.next()) |entry| {
-            entry.value_ptr.*.deinit();
-            self.allocator.destroy(entry.value_ptr.*);
+        if (build_options.enable_geospatial) {
+            var iter = self.geo_stats_builders.iterator();
+            while (iter.next()) |entry| {
+                entry.value_ptr.*.deinit();
+                self.allocator.destroy(entry.value_ptr.*);
+            }
+            self.geo_stats_builders.deinit(self.allocator);
         }
-        self.geo_stats_builders.deinit(self.allocator);
 
         if (self._backend_cleanup) |cleanup| {
             cleanup.deinit_fn(cleanup.ptr, self.allocator);
@@ -397,7 +404,7 @@ pub const Writer = struct {
             ) catch |e| return mapColumnError(e);
 
         // For byte_array geometry/geography columns, update bbox tracking
-        if (T == []const u8) {
+        if (build_options.enable_geospatial and T == []const u8) {
             if (col_def.logical_type) |lt| {
                 switch (lt) {
                     .geometry, .geography => {
@@ -484,9 +491,9 @@ pub const Writer = struct {
                         stats.max_value = null;
                     }
                     // Update geospatial statistics builder for bbox tracking
-                    if (self.geo_stats_builders.get(column_index)) |builder| {
+                    if (build_options.enable_geospatial) if (self.geo_stats_builders.get(column_index)) |builder| {
                         builder.updateOptional(values);
-                    }
+                    };
                 },
                 else => {},
             }
@@ -1078,6 +1085,7 @@ pub const Writer = struct {
     /// Build GeoParquet metadata JSON for geospatial columns.
     /// Returns null if there are no geospatial columns.
     fn buildGeoParquetMetadata(self: *Self) ?[]u8 {
+        if (!build_options.enable_geospatial) return null;
         // Count geospatial columns
         var geo_count: usize = 0;
         for (self.columns) |col| {

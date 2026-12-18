@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_zig_brotli", codecs.zig_brotli);
     build_options.addOption(bool, "supports_brotli", codecs.brotli or codecs.zig_brotli);
     build_options.addOption(bool, "wasm_exports", false);
+    build_options.addOption(bool, "enable_geospatial", true);
     build_options.addOption([]const u8, "version", zon.version);
 
     const deps = resolveDeps(b, codecs);
@@ -100,6 +101,7 @@ pub fn build(b: *std.Build) void {
         wasm_opts.addOption(bool, "enable_zig_brotli", codecs.zig_brotli);
         wasm_opts.addOption(bool, "supports_brotli", codecs.brotli or codecs.zig_brotli);
         wasm_opts.addOption(bool, "wasm_exports", true);
+        wasm_opts.addOption(bool, "enable_geospatial", true);
         wasm_opts.addOption([]const u8, "version", zon.version);
 
         const wasi_mod = b.addModule("parquet_wasi", .{
@@ -147,6 +149,7 @@ pub fn build(b: *std.Build) void {
         freestanding_opts.addOption(bool, "enable_zig_brotli", false);
         freestanding_opts.addOption(bool, "supports_brotli", false);
         freestanding_opts.addOption(bool, "wasm_exports", true);
+        freestanding_opts.addOption(bool, "enable_geospatial", true);
         freestanding_opts.addOption([]const u8, "version", zon.version);
 
         const freestanding_mod = b.addModule("parquet_freestanding", .{
@@ -209,6 +212,24 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
 
+    // The library with `enable_geospatial` off: the writer keeps no geospatial statistics and writes no GeoParquet footer
+    // (src/tests/no_geospatial_test.zig, which runs over this module only).
+    const no_geo_options = b.addOptions();
+    inline for (.{ "zstd", "snappy", "gzip", "lz4", "brotli" }) |codec| {
+        no_geo_options.addOption(bool, "enable_" ++ codec, false);
+        no_geo_options.addOption(bool, "enable_zig_" ++ codec, false);
+        no_geo_options.addOption(bool, "supports_" ++ codec, false);
+    }
+    no_geo_options.addOption(bool, "wasm_exports", false);
+    no_geo_options.addOption(bool, "enable_geospatial", false);
+    no_geo_options.addOption([]const u8, "version", zon.version);
+    const no_geo_lib = b.createModule(.{ .root_source_file = b.path("src/lib.zig"), .target = target, .optimize = optimize });
+    no_geo_lib.addImport("build_options", no_geo_options.createModule());
+    const no_geo_test_mod = b.createModule(.{ .root_source_file = b.path("src/tests/no_geospatial_test.zig"), .target = target, .optimize = optimize });
+    no_geo_test_mod.addImport("parquet", no_geo_lib);
+    const no_geo_tests = b.addTest(.{ .root_module = no_geo_test_mod, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(no_geo_tests).step);
+
     // WASM smoke test: compile both WASM targets (no codecs) to verify exports link
     const wasm_smoke_step = b.step("wasm-smoke", "Verify WASM targets compile and link");
     {
@@ -230,6 +251,7 @@ pub fn build(b: *std.Build) void {
         wasi_opts.addOption(bool, "enable_zig_brotli", false);
         wasi_opts.addOption(bool, "supports_brotli", false);
         wasi_opts.addOption(bool, "wasm_exports", true);
+        wasi_opts.addOption(bool, "enable_geospatial", true);
         wasi_opts.addOption([]const u8, "version", zon.version);
         const wasi_mod = b.addModule("parquet_wasi_smoke", .{
             .root_source_file = b.path("src/lib.zig"),
@@ -264,6 +286,7 @@ pub fn build(b: *std.Build) void {
         free_opts.addOption(bool, "enable_zig_brotli", false);
         free_opts.addOption(bool, "supports_brotli", false);
         free_opts.addOption(bool, "wasm_exports", true);
+        free_opts.addOption(bool, "enable_geospatial", true);
         free_opts.addOption([]const u8, "version", zon.version);
         const free_mod = b.addModule("parquet_free_smoke", .{
             .root_source_file = b.path("src/lib.zig"),
