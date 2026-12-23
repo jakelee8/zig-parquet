@@ -10,7 +10,7 @@ zig-parquet supports all major Parquet compression codecs. Codecs are individual
 | gzip | Pure Zig | zlib 1.3.1 | Zig: level-9 deflate compressor + stdlib decompressor |
 | snappy | Pure Zig | snappy 1.2.2 (C++) | Full Snappy block format |
 | lz4 | Pure Zig | lz4 1.10.0 | Full LZ4 raw block format |
-| brotli | Pure Zig | brotli 1.2.0 | Zig: quality-0 compressor + full RFC 7932 decompressor; C: quality 11 |
+| brotli | Pure Zig | brotli 1.2.0 | Zig: stores data uncompressed, full RFC 7932 decompressor; C: quality 11 |
 
 ## Build Sizes
 
@@ -173,11 +173,11 @@ Cross-implementation tests validate interoperability between C libLZ4 and the Zi
 
 Pure Zig implementation of Brotli (RFC 7932) with no C dependencies.
 
-**Compressor** -- targets quality 0 (one-pass):
-- Uncompressed meta-block encoding (valid Brotli bitstream, no LZ77 compression)
-- Multi-block support (blocks up to 64KB)
+**Compressor** -- stores the data uncompressed:
+- Meta-blocks of up to 64KB with ISUNCOMPRESSED set, which every decoder reads
+- The output is a few bytes larger than the input
 
-**Why quality 0:** The C backend (`-Dcodecs=c-brotli`) compresses at quality 11 (maximum). A quality-11 encoder is ~25,000 lines of C (Zopfli-style optimal parsing, binary tree hashers, block splitting, context modeling) — larger than all other Zig codecs combined. Quality 0 is a self-contained ~500-line one-pass encoder that produces valid streams any decoder can read. Compression ratios are reasonable for typical Parquet data, trailing quality 11 by 4–10 percentage points (e.g., timestamps: 50% vs 40%, dictionary indices: 30% vs 21%). Users needing maximum compression can use the C backend (`-Dcodecs=c-brotli`); the Zig backend is for environments where no-C-dependency matters more than ratio.
+For smaller files, use the C backend (`-Dcodecs=c-brotli`), which compresses at quality 11, or another codec. `ROADMAP.md` lists a compressing encoder.
 
 **Decompressor** -- full RFC 7932 decoder handling all Brotli features:
 - All block types (uncompressed, compressed, metadata)

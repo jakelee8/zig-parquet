@@ -844,6 +844,7 @@ pub fn readColumns(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const columns = try buildSchemaTree(arena.allocator(), metadata.schema);
+    const leaves = try format.leafColumns(arena.allocator(), metadata.schema);
 
     const col_indices = options.columns;
     const num_cols = if (col_indices) |ci| ci.len else columns.len;
@@ -860,6 +861,7 @@ pub fn readColumns(
         .allocator = allocator,
         .source = source,
         .metadata = metadata,
+        .leaves = leaves,
         .rg = rg,
         .columns = columns,
         .col_indices = col_indices,
@@ -887,6 +889,7 @@ const ColumnTask = struct {
     allocator: Allocator,
     source: SeekableReader,
     metadata: format.FileMetaData,
+    leaves: []const format.ColumnInfo,
     rg: *const format.RowGroup,
     columns: []const Node,
     col_indices: ?[]const usize,
@@ -898,9 +901,9 @@ const ColumnTask = struct {
     fn run(self: *const ColumnTask, i: usize) ReaderError!void {
         const column = &self.columns[if (self.col_indices) |ci| ci[i] else i];
         self.arrays[i] = if (column.kind == .leaf)
-            try readColumnAsArrow(self.allocator, self.source, self.metadata, self.rg, column.physical_start, self.limits)
+            try readColumnAsArrow(self.allocator, self.source, self.leaves, self.rg, column.physical_start, self.limits)
         else
-            try readNestedColumn(self.allocator, self.source, self.metadata, self.rg, column, self.io, self.limits);
+            try readNestedColumn(self.allocator, self.source, self.metadata.schema, self.leaves, self.rg, column, self.io, self.limits);
         self.built[i] = true;
     }
 };
@@ -988,10 +991,7 @@ pub const ArrowBatchReader = struct {
     };
 
     const LeafInfo = struct {
-        max_def: u32,
-        max_rep: u32,
-        /// The leaf's column chunk index.
-        col_idx: usize,
+        column: format.ColumnInfo,
         /// Whether the leaf is part of a list, map or struct column, which needs its levels.
         nested: bool,
         /// `leaf_decoder.Options.slot_level` of the leaf (see `slotLevels`).
@@ -1057,6 +1057,7 @@ pub const ArrowBatchReader = struct {
         var leaf_count: usize = 0;
         for (columns) |c| leaf_count += tree[c].physical_count;
         const leaf_info = try a.alloc(LeafInfo, leaf_count);
+        const leaves = try format.leafColumns(a, metadata.schema);
         var k: usize = 0;
         for (columns) |c| {
             const node = &tree[c];
@@ -1065,11 +1066,9 @@ pub const ArrowBatchReader = struct {
             slotLevels(node, node.physical_start, slot_levels);
             for (0..node.physical_count) |j| {
                 const col_idx = node.physical_start + j;
-                const info = metadata.columnInfo(col_idx) orelse return error.InvalidSchema;
+                if (col_idx >= leaves.len) return error.InvalidSchema;
                 leaf_info[k] = .{
-                    .max_def = info.max_def_level,
-                    .max_rep = info.max_rep_level,
-                    .col_idx = col_idx,
+                    .column = leaves[col_idx],
                     .nested = node.kind != .leaf,
                     .slot_level = slot_levels[j],
                 };
@@ -1239,7 +1238,7 @@ pub const ArrowBatchReader = struct {
             const job: RowGroupJob = .{
                 .allocator = self.allocator,
                 .source = self.source,
-                .metadata = &self.metadata,
+                .schema = self.metadata.schema,
                 .rg = rg,
                 .tree = self.tree,
                 .columns = self.columns,
@@ -1288,7 +1287,7 @@ pub const ArrowBatchReader = struct {
     const RowGroupJob = struct {
         allocator: Allocator,
         source: SeekableReader,
-        metadata: *const format.FileMetaData,
+        schema: []const format.SchemaElement,
         rg: *const format.RowGroup,
         tree: []const Node,
         columns: []const usize,
@@ -1310,8 +1309,8 @@ pub const ArrowBatchReader = struct {
             // Each row has at least one entry in every leaf, so a row count above a chunk's
             // value count is wrong.
             for (job.leaf_info) |info| {
-                if (info.col_idx >= job.rg.columns.len) return error.InvalidArgument;
-                const meta = job.rg.columns[info.col_idx].meta_data orelse return error.InvalidArgument;
+                if (info.column.column_index >= job.rg.columns.len) return error.InvalidArgument;
+                const meta = job.rg.columns[info.column.column_index].meta_data orelse return error.InvalidArgument;
                 const values = safe.castTo(usize, meta.num_values) catch return error.InvalidRowCount;
                 if (num_rows > values) return error.InvalidRowCount;
             }
@@ -1366,7 +1365,7 @@ pub const ArrowBatchReader = struct {
             for (parts) |*part| try part.ensureTotalCapacity(allocator, 1);
             const assembly: Assembly = .{
                 .allocator = allocator,
-                .schema = job.metadata.schema,
+                .schema = job.schema,
                 .tree = job.tree,
                 .columns = job.columns,
                 .leaf_info = job.leaf_info,
@@ -1401,7 +1400,7 @@ pub const ArrowBatchReader = struct {
             const job = self.job;
             const allocator = job.allocator;
             const info = job.leaf_info[k];
-            var cursor = openCursor(allocator, job.source, job.metadata, job.rg, info, job.large_offsets, job.batch_rows, job.limits) catch |e|
+            var cursor = openCursor(allocator, job.source, job.rg, info, job.large_offsets, job.batch_rows, job.limits) catch |e|
                 return asErrorOf(ReaderError, e);
             defer cursor.deinit();
             var out: std.ArrayList(leaf_decoder.Leaf) = .empty;
@@ -1432,21 +1431,19 @@ pub const ArrowBatchReader = struct {
     fn openCursor(
         allocator: Allocator,
         source: SeekableReader,
-        metadata: *const format.FileMetaData,
         rg: *const format.RowGroup,
         info: LeafInfo,
         large_offsets: bool,
         batch_rows: ?usize,
         limits: parquet_reader.AllocationLimits,
     ) !leaf_decoder.ColumnCursor {
-        if (info.col_idx >= rg.columns.len) return error.InvalidArgument;
-        const chunk = &rg.columns[info.col_idx];
+        if (info.column.column_index >= rg.columns.len) return error.InvalidArgument;
+        const chunk = &rg.columns[info.column.column_index];
         const meta = chunk.meta_data orelse return error.InvalidArgument;
-        const col_info = metadata.columnInfo(info.col_idx) orelse return error.InvalidArgument;
         const range = try parquet_reader.columnChunkRange(chunk);
         const pages = leaf_decoder.PageReader.fromSource(allocator, source, range.start, range.size);
         const reserve = @min(batch_rows orelse std.math.maxInt(usize), leaf_decoder.reservedEntries(meta.num_values));
-        return leaf_decoder.ColumnCursor.init(allocator, pages, meta, col_info, .{
+        return leaf_decoder.ColumnCursor.init(allocator, pages, meta, info.column, .{
             .keep_levels = info.nested,
             .large_offsets = large_offsets,
             .slot_level = if (info.nested) info.slot_level else 0,
@@ -1543,8 +1540,8 @@ pub const ArrowBatchReader = struct {
                 l.leaf = leaf_decoder.concatLeaves(allocator, p.items) catch |e| return asErrorOf(ReaderError, e);
             }
             l.entries = levelCount(&l.leaf);
-            l.max_def = levels.max_def;
-            l.max_rep = levels.max_rep;
+            l.max_def = levels.column.max_def_level;
+            l.max_rep = levels.column.max_rep_level;
             joined = k + 1;
         }
         if (node.kind == .leaf) return leafToArrow(allocator, leaves[0].leaf.buffers.takeAll(), schema_elems[node.schema_idx]);
@@ -1573,7 +1570,7 @@ pub const ArrowBatchReader = struct {
                 allocator.free(leaves);
             }
             for (leaves, self.leaf_info[first_leaf..][0..leaves.len], 0..) |*l, info, k| {
-                const cursor = try openCursor(allocator, self.source, &self.metadata, rg, info, self.large_offsets, self.batch_rows, self.limits);
+                const cursor = try openCursor(allocator, self.source, rg, info, self.large_offsets, self.batch_rows, self.limits);
                 l.* = .{ .cursor = cursor };
                 leaf_count = k + 1;
             }
@@ -1627,7 +1624,8 @@ const NestedLeaf = struct {
 fn readNestedColumn(
     allocator: Allocator,
     source: SeekableReader,
-    metadata: format.FileMetaData,
+    schema: []const format.SchemaElement,
+    leaf_columns: []const format.ColumnInfo,
     rg: *const format.RowGroup,
     node: *const Node,
     io: ?std.Io,
@@ -1647,7 +1645,7 @@ fn readNestedColumn(
     const task: NestedLeafTask = .{
         .allocator = allocator,
         .source = source,
-        .metadata = metadata,
+        .leaf_columns = leaf_columns,
         .rg = rg,
         .first = node.physical_start,
         .slot_levels = slot_levels,
@@ -1656,14 +1654,14 @@ fn readNestedColumn(
         .limits = limits,
     };
     parallel.forEach(io, allocator, leaves.len, &task, NestedLeafTask.run) catch |e| return asErrorOf(ReaderError, e);
-    return assembleNode(allocator, metadata.schema, node, leaves, node.physical_start);
+    return assembleNode(allocator, schema, node, leaves, node.physical_start);
 }
 
 /// Decodes leaf `first + k` of a nested column, with levels, into `leaves[k]`.
 const NestedLeafTask = struct {
     allocator: Allocator,
     source: SeekableReader,
-    metadata: format.FileMetaData,
+    leaf_columns: []const format.ColumnInfo,
     rg: *const format.RowGroup,
     first: usize,
     slot_levels: []const u32,
@@ -1678,7 +1676,8 @@ const NestedLeafTask = struct {
         const meta = chunk.meta_data orelse return error.InvalidArgument;
         const page_data = try parquet_reader.readColumnChunkData(allocator, self.source, chunk);
         defer allocator.free(page_data);
-        const info = self.metadata.columnInfo(col_idx) orelse return error.InvalidArgument;
+        if (col_idx >= self.leaf_columns.len) return error.InvalidArgument;
+        const info = self.leaf_columns[col_idx];
         const l = &self.leaves[k];
         l.leaf = leaf_decoder.decodeLeaf(allocator, page_data, meta, info, .{ .keep_levels = true, .slot_level = self.slot_levels[k], .limits = self.limits }) catch |e|
             return asErrorOf(ReaderError, e);
@@ -2003,7 +2002,7 @@ fn buildStructArray(
 fn readColumnAsArrow(
     allocator: Allocator,
     source: SeekableReader,
-    metadata: format.FileMetaData,
+    leaf_columns: []const format.ColumnInfo,
     rg: *const format.RowGroup,
     col_idx: usize,
     limits: parquet_reader.AllocationLimits,
@@ -2013,7 +2012,8 @@ fn readColumnAsArrow(
     const meta = chunk.meta_data orelse return error.InvalidArgument;
     const page_data = try parquet_reader.readColumnChunkData(allocator, source, chunk);
     defer allocator.free(page_data);
-    const column_info = metadata.columnInfo(col_idx) orelse return error.InvalidArgument;
+    if (col_idx >= leaf_columns.len) return error.InvalidArgument;
+    const column_info = leaf_columns[col_idx];
 
     const leaf = leaf_decoder.decodeLeaf(allocator, page_data, meta, column_info, .{ .limits = limits }) catch |e|
         return asErrorOf(ReaderError, e);

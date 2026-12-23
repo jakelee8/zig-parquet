@@ -25,6 +25,7 @@ All notable changes to this project will be documented in this file.
 - The C gzip decoder (`c-gzip`) refused pages that compress more than 1000 times and pages above 256 MiB.
 - Min and max statistics and the ColumnIndex of unsigned integers, FLOAT16 and decimals stored as bytes were in the order of the stored bytes, and readers skipped rows that match a filter. They are now left out when that order differs from the type's. Zero bounds of FLOAT and DOUBLE are written as -0.0 and +0.0, and a column with a page of only NaN has no ColumnIndex.
 - Arrow uint32 columns could not be written with a schema from `importSchemaFromArrow`, and uint64 values above 2^63 - 1 returned an error, also for unsigned columns. Columns that are not unsigned take the values as numbers, and one out of range is an error. Nested integers lost their width and sign.
+- The documents claimed compression ratios for the Zig brotli encoder, which stores data uncompressed. Two encoders that were never used and wrote invalid data are removed.
 - Closing a WASM reader or writer opened on callbacks leaked their context.
 - `TimestampInt96.fromMicros`, `fromMillis` and `fromSeconds` saturate; large values overflowed.
 - Reading files with thousands of columns, `pqi stats` and `pqi column` looked up each column by walking the whole schema.

@@ -429,7 +429,7 @@ All major Parquet compression codecs are supported, individually selectable at b
 | gzip | Pure Zig | zlib 1.3.1 | Zig: level-9 deflate compressor + stdlib decompressor |
 | snappy | Pure Zig | snappy 1.2.2 (C++) | Full Snappy block format |
 | lz4 | Pure Zig | lz4 1.10.0 | Full LZ4 raw block format |
-| brotli | Pure Zig | brotli 1.2.0 | Zig: quality-0 compressor + full decompressor |
+| brotli | Pure Zig | brotli 1.2.0 | Zig: stores data uncompressed, full decompressor |
 
 C backends available via `-Dcodecs=c-only` for maximum compression performance.
 

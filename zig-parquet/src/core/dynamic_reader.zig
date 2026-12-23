@@ -423,6 +423,8 @@ pub const DynamicReader = struct {
         row_group_index: usize,
         /// Set by `readRowsFiltered`: only the pages and rows it selects are read.
         filter: ?*const FilteredRead = null,
+        /// The leaf columns of the schema.
+        leaves: []const format.ColumnInfo,
     };
 
     const StorageScope = struct {
@@ -477,9 +479,10 @@ pub const DynamicReader = struct {
         if (num_rows == 0 or num_leaf_columns == 0) {
             return try self.allocator.alloc(Row, 0);
         }
-        const src: RowSource = .{ .row_group_index = row_group_index, .filter = filter };
-
         const schema = self.metadata.schema;
+        const leaves = try format.leafColumns(self.allocator, schema);
+        defer self.allocator.free(leaves);
+        const src: RowSource = .{ .row_group_index = row_group_index, .filter = filter, .leaves = leaves };
         const num_top: usize = if (schema.len > 0)
             safe.castTo(usize, schema[0].num_children orelse 0) catch 0
         else
@@ -601,7 +604,8 @@ pub const DynamicReader = struct {
         if (leaf_idx >= rg.columns.len) return error.InvalidArgument;
         const chunk = &rg.columns[leaf_idx];
         const meta = chunk.meta_data orelse return error.InvalidArgument;
-        const info = self.metadata.columnInfo(leaf_idx) orelse return error.InvalidArgument;
+        if (leaf_idx >= src.leaves.len) return error.InvalidArgument;
+        const info = src.leaves[leaf_idx];
         const physical = info.element.type_ orelse return error.InvalidSchema;
         const options: leaf_decoder.Options = .{
             .keep_levels = keep_levels,

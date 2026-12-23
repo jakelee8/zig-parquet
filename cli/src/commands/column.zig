@@ -32,10 +32,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
     defer reader.deinit();
 
     const schema = reader.getSchema();
-    const num_columns = helpers.countLeafColumns(schema);
+    const leaves = try parquet.format.leafColumns(allocator, schema);
+    defer allocator.free(leaves);
 
     if (column_names.len == 0) {
-        try printAllColumnsSummary(stdout, &reader, num_columns);
+        try printAllColumnsSummary(stdout, &reader, leaves);
     } else {
         for (column_names, 0..) |name, i| {
             const col_idx = helpers.findColumnIndex(schema, name) orelse {
@@ -44,7 +45,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
                 std.process.exit(1);
             };
 
-            try printColumnDetail(stdout, &reader, col_idx);
+            try printColumnDetail(stdout, &reader, leaves, col_idx);
 
             if (i + 1 < column_names.len) {
                 try stdout.writeAll("\n");
@@ -58,12 +59,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
 fn printAllColumnsSummary(
     stdout: *std.Io.Writer,
     reader: *parquet.DynamicReader,
-    num_columns: usize,
+    leaves: []const parquet.format.ColumnInfo,
 ) !void {
     var logical_type_buf: [64]u8 = undefined;
 
-    for (0..num_columns) |col_idx| {
-        const elem = (reader.metadata.columnInfo(col_idx) orelse continue).element;
+    for (leaves, 0..) |leaf, col_idx| {
+        const elem = leaf.element;
 
         try stdout.print("{f}: {s}", .{
             helpers.text(elem.name),
@@ -114,9 +115,10 @@ fn printAllColumnsSummary(
 fn printColumnDetail(
     stdout: *std.Io.Writer,
     reader: *parquet.DynamicReader,
+    leaves: []const parquet.format.ColumnInfo,
     col_idx: usize,
 ) !void {
-    const elem = (reader.metadata.columnInfo(col_idx) orelse return).element;
+    const elem = leaves[col_idx].element;
 
     var logical_type_buf: [64]u8 = undefined;
 

@@ -54,6 +54,7 @@ pub const BoundaryOrder = page_index.BoundaryOrder;
 // Schema utilities
 pub const ColumnInfo = schema_utils.ColumnInfo;
 pub const getColumnInfo = schema_utils.getColumnInfo;
+pub const leafColumns = schema_utils.leafColumns;
 pub const maxDefinitionLevel = schema_utils.maxDefinitionLevel;
 pub const maxRepetitionLevel = schema_utils.maxRepetitionLevel;
 pub const computeBitWidth = schema_utils.computeBitWidth;

@@ -5,7 +5,6 @@ const safe = @import("../safe.zig");
 const thrift = @import("../thrift/mod.zig");
 const schema_mod = @import("schema.zig");
 const row_group_mod = @import("row_group.zig");
-const schema_utils = @import("schema_utils.zig");
 
 pub const SchemaElement = schema_mod.SchemaElement;
 pub const RowGroup = row_group_mod.RowGroup;
@@ -19,24 +18,8 @@ pub const FileMetaData = struct {
     row_groups: []RowGroup = &.{},
     key_value_metadata: ?[]KeyValue = null,
     created_by: ?[]const u8 = null,
-    /// The leaf columns of `schema`, set by `parse`; empty in metadata built in
-    /// code. Clear it when you replace `schema`.
-    leaf_levels: []const schema_utils.LeafLevels = &.{},
 
     const Self = @This();
-
-    /// Information about a leaf column by its index, or null when the schema has no such leaf.
-    pub fn columnInfo(self: *const Self, column_index: usize) ?schema_utils.ColumnInfo {
-        if (self.leaf_levels.len == 0) return schema_utils.getColumnInfo(self.schema, column_index);
-        if (column_index >= self.leaf_levels.len) return null;
-        const leaf = self.leaf_levels[column_index];
-        return .{
-            .element = self.schema[leaf.schema_index],
-            .max_def_level = leaf.max_def_level,
-            .max_rep_level = leaf.max_rep_level,
-            .column_index = column_index,
-        };
-    }
 
     pub fn parse(allocator: std.mem.Allocator, reader: *thrift.CompactReader) !Self {
         var meta = Self{};
@@ -75,7 +58,6 @@ pub const FileMetaData = struct {
             }
         }
 
-        meta.leaf_levels = try schema_utils.leafLevels(allocator, meta.schema);
         return meta;
     }
 

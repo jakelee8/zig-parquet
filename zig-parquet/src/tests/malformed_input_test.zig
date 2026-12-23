@@ -185,7 +185,6 @@ test "the values of a row read are limited over all its columns" {
         var chunks: [columns]format.ColumnChunk = undefined;
         @memset(&chunks, reader.metadata.row_groups[0].columns[0]);
         reader.metadata.schema = &schema;
-        reader.metadata.leaf_levels = &.{};
         reader.metadata.row_groups[0].columns = &chunks;
         if (limit == columns * rows) {
             freeRows(testing.allocator, try reader.readAllRows(0));
