@@ -71,6 +71,23 @@ const FlattenContext = struct {
     column_index: usize,
 };
 
+/// Whether the schema is within the depth that `flattenValue` and assembly accept.
+pub fn depthSupported(node: *const SchemaNode) bool {
+    return depthSupportedFrom(node, 0);
+}
+
+fn depthSupportedFrom(node: *const SchemaNode, depth: u32) bool {
+    if (depth > max_nesting_depth) return false;
+    return switch (node.*) {
+        .optional, .list => |child| depthSupportedFrom(child, depth + 1),
+        .map => |m| depthSupportedFrom(m.key, depth + 1) and depthSupportedFrom(m.value, depth + 1),
+        .struct_ => |s| for (s.fields) |f| {
+            if (!depthSupportedFrom(f.node, depth + 1)) break false;
+        } else true,
+        else => true,
+    };
+}
+
 /// Flatten a nested Value according to its schema into flat columns with levels.
 ///
 /// This is the inverse of `assembleValue` - it takes a nested structure and

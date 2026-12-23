@@ -86,6 +86,36 @@ pub const AllocationLimits = struct {
     };
 };
 
+/// The parsed metadata may take this many bytes, plus `max_metadata_ratio` for each byte of the
+/// footer. A list element of one byte parses to a struct of hundreds of bytes, so a footer of
+/// some megabytes could take many gigabytes. Footers of the test files stay below 20.
+const min_metadata_bytes: usize = 16 * 1024 * 1024;
+const max_metadata_ratio: usize = 64;
+
+/// Hands out memory of an arena, `left` bytes at most. The arena frees it.
+const LimitedAllocator = struct {
+    arena: std.mem.Allocator,
+    left: usize,
+    exceeded: bool = false,
+
+    fn allocator(self: *LimitedAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = std.mem.Allocator.noFree,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LimitedAllocator = @ptrCast(@alignCast(ctx));
+        self.exceeded = len > self.left;
+        if (self.exceeded) return null;
+        self.left -= len;
+        return self.arena.rawAlloc(len, alignment, ret_addr);
+    }
+};
+
 /// Result of parsing a Parquet file footer
 pub const FooterInfo = struct {
     metadata: format.FileMetaData,
@@ -137,8 +167,10 @@ pub fn parseFooter(allocator: std.mem.Allocator, source: SeekableReader) ReaderE
     }
 
     // Parse the Thrift-encoded metadata
+    var limited: LimitedAllocator = .{ .arena = a, .left = min_metadata_bytes +| footer_data.len *| max_metadata_ratio };
     var thrift_reader = thrift.CompactReader.init(footer_data);
-    const metadata = try format.FileMetaData.parse(a, &thrift_reader);
+    const metadata = format.FileMetaData.parse(limited.allocator(), &thrift_reader) catch |e|
+        return if (limited.exceeded) error.FooterTooLarge else e;
 
     return .{
         .metadata = metadata,

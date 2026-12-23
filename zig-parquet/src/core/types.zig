@@ -331,17 +331,17 @@ pub const TimestampInt96 = struct {
 
     /// Create from microseconds since Unix epoch
     pub fn fromMicros(micros: i64) TimestampInt96 {
-        return .{ .value = micros * 1000 };
+        return .{ .value = saturatingMul(micros, 1000) };
     }
 
     /// Create from milliseconds since Unix epoch
     pub fn fromMillis(millis: i64) TimestampInt96 {
-        return .{ .value = millis * 1_000_000 };
+        return .{ .value = saturatingMul(millis, 1_000_000) };
     }
 
     /// Create from seconds since Unix epoch
     pub fn fromSeconds(secs: i64) TimestampInt96 {
-        return .{ .value = secs * 1_000_000_000 };
+        return .{ .value = saturatingMul(secs, 1_000_000_000) };
     }
 
     /// Convert to Int96 format for encoding

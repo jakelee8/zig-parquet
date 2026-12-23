@@ -35,10 +35,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     }
 
     // Resize to actual compressed size
-    const resized = allocator.realloc(dst, encoded_size) catch {
-        return dst[0..encoded_size];
-    };
-    return resized;
+    return allocator.realloc(dst, encoded_size) catch return error.OutOfMemory;
 }
 
 /// Decompress Brotli-compressed data

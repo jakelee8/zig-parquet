@@ -9,9 +9,8 @@
 //! nothing else changes at this layer.
 //!
 //! A column opts out of `ColumnIndex` emission (via `is_sort_order_valid = false`)
-//! when the Parquet spec doesn't define a total ordering for its physical /
-//! logical type — GEOMETRY, GEOGRAPHY, INTERVAL (fixed-len 12), and the legacy
-//! unsigned-stored-as-signed case. `OffsetIndex` is always safe to emit.
+//! when its bounds are not in the order that the Parquet spec defines for its type
+//! (see `removeMisorderedBounds`). `OffsetIndex` is always safe to emit.
 
 const std = @import("std");
 const safe = @import("safe.zig");
@@ -41,8 +40,7 @@ pub const PageEntry = struct {
 pub const PageIndexBuilder = struct {
     allocator: std.mem.Allocator,
     physical_type: format.PhysicalType,
-    /// Whether this column emits a ColumnIndex. Set to false for
-    /// GEOMETRY/GEOGRAPHY/INTERVAL/legacy-unsigned types.
+    /// Whether this column emits a ColumnIndex (see `removeMisorderedBounds`).
     is_sort_order_valid: bool,
     entries: std.ArrayListUnmanaged(PageEntry) = .empty,
 
@@ -122,6 +120,10 @@ pub const PageIndexBuilder = struct {
     pub fn buildColumnIndex(self: *const Self, allocator: std.mem.Allocator) !?format.ColumnIndex {
         if (!self.is_sort_order_valid) return null;
         if (self.entries.items.len == 0) return null;
+        // A page whose values are all NaN has no bounds, and the format then allows no ColumnIndex.
+        if (self.physical_type == .float or self.physical_type == .double) {
+            for (self.entries.items) |entry| if (!entry.all_null and entry.min_bytes.len == 0) return null;
+        }
 
         const n = self.entries.items.len;
 
@@ -234,29 +236,83 @@ pub const PageIndexBuilder = struct {
     }
 };
 
-/// True when a column's physical+logical type has a total order defined by
-/// the Parquet spec. Columns for which it isn't should skip ColumnIndex
-/// emission (but still emit OffsetIndex).
-pub fn isSortOrderValid(schema_element: *const format.SchemaElement) bool {
-    // GEOMETRY / GEOGRAPHY logical types: no well-defined total order.
-    if (schema_element.logical_type) |lt| {
-        switch (lt) {
-            .geometry, .geography => return false,
-            else => {},
+/// How the bounds that the writers compute relate to the order that the Parquet format defines
+/// for the column's type (TYPE_ORDER). The writers compare INT32 and INT64 as signed integers,
+/// FLOAT and DOUBLE as numbers, and bytes as unsigned bytes from first to last.
+const BoundOrder = enum {
+    same,
+    /// Unsigned integers: the same order as long as the sign bits of all values are equal.
+    unsigned_int,
+    /// Big-endian two's complement bytes: the same order as long as all signs are equal.
+    signed_bytes,
+    /// Another order, or none.
+    other,
+
+    fn of(leaf: format.SchemaElement) BoundOrder {
+        if (format.isUnsigned(leaf.logical_type, leaf.converted_type)) return .unsigned_int;
+        if (leaf.logical_type) |logical| return switch (logical) {
+            .geometry, .geography, .float16 => .other,
+            .decimal => decimal(leaf.type_),
+            else => .same,
+        };
+        return switch (leaf.converted_type orelse return if (leaf.type_ == .int96) .other else .same) {
+            format.ConvertedType.INTERVAL => .other,
+            format.ConvertedType.DECIMAL => decimal(leaf.type_),
+            else => .same,
+        };
+    }
+
+    fn decimal(physical: ?format.PhysicalType) BoundOrder {
+        return switch (physical orelse return .other) {
+            .int32, .int64 => .same,
+            .fixed_len_byte_array => .signed_bytes,
+            else => .other, // the values of a BYTE_ARRAY decimal have different lengths
+        };
+    }
+
+    /// Whether `min` and `max`, as the writers compute them, are the bounds in the column's
+    /// order too. `negative` is the sign that all earlier bounds of the column chunk had.
+    fn holds(self: BoundOrder, min: []const u8, max: []const u8, negative: *?bool) bool {
+        std.debug.assert(self != .same); // `removeMisorderedBounds` keeps those bounds unseen
+        if (self == .other or min.len == 0 or max.len == 0) return false;
+        // The sign bit is in the last byte of a little-endian integer.
+        const min_byte = if (self == .unsigned_int) min[min.len - 1] else min[0];
+        const max_byte = if (self == .unsigned_int) max[max.len - 1] else max[0];
+        const min_negative = min_byte >= 0x80;
+        const expected = negative.* orelse min_negative;
+        negative.* = expected;
+        return min_negative == expected and (max_byte >= 0x80) == expected;
+    }
+};
+
+/// Removes the min and max of a column chunk, and its ColumnIndex, where the order of the
+/// leaf's type makes them wrong: a reader would skip data that matches its filter.
+pub fn removeMisorderedBounds(
+    allocator: std.mem.Allocator,
+    leaf: format.SchemaElement,
+    stats_opt: *?format.Statistics,
+    builder: ?*PageIndexBuilder,
+) void {
+    const order: BoundOrder = .of(leaf);
+    if (order == .same) return;
+    if (stats_opt.*) |*stats| {
+        var negative: ?bool = null;
+        const min = stats.min_value orelse &.{};
+        const max = stats.max_value orelse &.{};
+        if (!order.holds(min, max, &negative)) {
+            const null_count = stats.null_count;
+            stats.deinit(allocator);
+            stats.null_count = null_count;
         }
     }
-    // INTERVAL is fixed_len_byte_array(12) with converted_type = INTERVAL.
-    if (schema_element.converted_type) |ct| {
-        if (ct == format.ConvertedType.INTERVAL) return false;
+    if (builder) |b| {
+        var negative: ?bool = null;
+        for (b.entries.items) |entry| {
+            if (entry.all_null or order.holds(entry.min_bytes, entry.max_bytes, &negative)) continue;
+            b.is_sort_order_valid = false;
+            break;
+        }
     }
-    return true;
-}
-
-/// Is the sort-order-valid flag `false` for legacy-unsigned-as-signed
-/// situations we care about? (Kept as a separate predicate so writer callers
-/// can extend it for cases we haven't surfaced yet.)
-pub fn isLegacyUnsignedAsSigned(_: *const format.SchemaElement) bool {
-    return false;
 }
 
 // =============================================================================
@@ -367,22 +423,39 @@ test "PageIndexBuilder: suppresses ColumnIndex when sort order invalid" {
     try testing.expectEqual(@as(usize, 1), oi.page_locations.len);
 }
 
-test "isSortOrderValid: geometry / interval suppressed" {
-    var geom_el = format.SchemaElement{
-        .type_ = .byte_array,
-        .name = "g",
-        .logical_type = .{ .geometry = .{ .crs = null } },
+test "removeMisorderedBounds keeps bounds only in the order of the type" {
+    const Case = struct { leaf: format.SchemaElement, min: []const u8, max: []const u8, kept: bool };
+    const uint32: format.LogicalType = .{ .int = .{ .bit_width = 32, .is_signed = false } };
+    const decimal: format.LogicalType = .{ .decimal = .{ .precision = 20, .scale = 0 } };
+    const small = "\x05\x00\x00\x00";
+    const large = "\x06\x00\x00\x00";
+    const top = "\x00\x00\x00\x80";
+    const cases = [_]Case{
+        .{ .leaf = .{ .name = "", .type_ = .int32 }, .min = top, .max = large, .kept = true },
+        .{ .leaf = .{ .name = "", .type_ = .int32, .logical_type = uint32 }, .min = small, .max = large, .kept = true },
+        .{ .leaf = .{ .name = "", .type_ = .int32, .logical_type = uint32 }, .min = top, .max = large, .kept = false },
+        .{ .leaf = .{ .name = "", .type_ = .int32, .converted_type = format.ConvertedType.UINT_32 }, .min = top, .max = large, .kept = false },
+        .{ .leaf = .{ .name = "", .type_ = .fixed_len_byte_array, .logical_type = decimal }, .min = "\x00\x01", .max = "\x00\x02", .kept = true },
+        .{ .leaf = .{ .name = "", .type_ = .fixed_len_byte_array, .logical_type = decimal }, .min = "\x00\x01", .max = "\xff\xff", .kept = false },
+        .{ .leaf = .{ .name = "", .type_ = .byte_array, .logical_type = decimal }, .min = "\x01", .max = "\x02", .kept = false },
+        .{ .leaf = .{ .name = "", .type_ = .fixed_len_byte_array, .logical_type = .float16 }, .min = "\x00\x01", .max = "\x00\x02", .kept = false },
+        .{ .leaf = .{ .name = "", .type_ = .fixed_len_byte_array, .converted_type = format.ConvertedType.INTERVAL }, .min = "\x01", .max = "\x02", .kept = false },
+        .{ .leaf = .{ .name = "", .type_ = .byte_array, .logical_type = .{ .geometry = .{} } }, .min = "\x01", .max = "\x02", .kept = false },
     };
-    try testing.expect(!isSortOrderValid(&geom_el));
-
-    var interval_el = format.SchemaElement{
-        .type_ = .fixed_len_byte_array,
-        .type_length = 12,
-        .name = "i",
-        .converted_type = format.ConvertedType.INTERVAL,
-    };
-    try testing.expect(!isSortOrderValid(&interval_el));
-
-    var plain_el = format.SchemaElement{ .type_ = .int32, .name = "x" };
-    try testing.expect(isSortOrderValid(&plain_el));
+    for (cases) |case| {
+        var builder = PageIndexBuilder.init(testing.allocator, case.leaf.type_.?, true);
+        defer builder.deinit();
+        try builder.recordPage(0, 10, 0, 5, case.min, case.max, 1, false);
+        var stats: ?format.Statistics = .{
+            .min_value = try testing.allocator.dupe(u8, case.min),
+            .max_value = try testing.allocator.dupe(u8, case.max),
+            .null_count = 1,
+        };
+        defer stats.?.deinit(testing.allocator);
+        removeMisorderedBounds(testing.allocator, case.leaf, &stats, &builder);
+        try testing.expectEqual(case.kept, stats.?.min_value != null);
+        try testing.expectEqual(case.kept, stats.?.max_value != null);
+        try testing.expectEqual(1, stats.?.null_count);
+        try testing.expectEqual(case.kept, builder.is_sort_order_valid);
+    }
 }

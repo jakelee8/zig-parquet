@@ -1,7 +1,8 @@
 //! Brotli compression/decompression for Parquet (pure Zig)
 //!
 //! Implements RFC 7932 Brotli compressed data format.
-//! Compressor uses quality-0 one-pass encoding; decompressor handles all features.
+//! The compressor stores the data uncompressed, which every decoder reads; the decompressor
+//! handles all features.
 //! Reference: https://www.rfc-editor.org/rfc/rfc7932
 
 const std = @import("std");
@@ -36,18 +37,6 @@ const BitWriter = struct {
             try self.buf.append(self.allocator, byte);
             self.container >>= 8;
             self.bit_pos -= 8;
-        }
-    }
-
-    fn writeBitsWide(self: *BitWriter, bits: u64, nbits: u7) !void {
-        // Write up to 64 bits, in chunks of at most 25
-        var remaining = nbits;
-        var val = bits;
-        while (remaining > 0) {
-            const chunk: u5 = if (remaining > 25) 25 else @intCast(remaining);
-            try self.writeBits(@truncate(val), chunk);
-            val >>= chunk;
-            remaining -= chunk;
         }
     }
 
@@ -174,8 +163,6 @@ const HuffmanEntry = struct {
 
 const PRIMARY_TABLE_BITS: u4 = 8;
 const PRIMARY_TABLE_SIZE: usize = 1 << PRIMARY_TABLE_BITS;
-const MAX_HUFFMAN_TABLE_SIZE: usize = PRIMARY_TABLE_SIZE + (1 << 15); // worst case
-
 const HuffmanTable = struct {
     entries: []HuffmanEntry,
     allocator: std.mem.Allocator,
@@ -188,18 +175,14 @@ const HuffmanTable = struct {
         // Peek up to 8 bits for primary table index
         const available = reader.bitsAvailable();
         const peek_bits: u5 = if (available >= PRIMARY_TABLE_BITS) PRIMARY_TABLE_BITS else @intCast(available);
-        const idx = if (peek_bits > 0) try reader.peekBits(peek_bits) else 0;
-        const primary_idx = if (peek_bits < PRIMARY_TABLE_BITS) idx else idx;
+        const primary_idx = try reader.peekBits(peek_bits);
         if (primary_idx >= self.entries.len) return error.DecompressionError;
 
         const entry = self.entries[primary_idx];
 
         if (entry.bits <= PRIMARY_TABLE_BITS) {
-            if (entry.bits <= peek_bits) {
-                reader.dropBits(@intCast(entry.bits));
-            } else {
-                return error.DecompressionError;
-            }
+            if (entry.bits > peek_bits) return error.DecompressionError;
+            reader.dropBits(@intCast(entry.bits));
             return entry.value;
         }
 
@@ -207,11 +190,15 @@ const HuffmanTable = struct {
         // entry.value = absolute offset to secondary table start.
         reader.dropBits(PRIMARY_TABLE_BITS);
         const secondary_table_bits: u5 = @intCast(entry.bits - PRIMARY_TABLE_BITS);
-        const secondary_idx = try reader.peekBits(secondary_table_bits);
+        // The last code of a stream can be shorter than the table is wide: bits past the end
+        // read as 0, and the code itself must fit.
+        const remaining_bits = reader.bitsAvailable();
+        const secondary_idx = try reader.peekBits(@intCast(@min(secondary_table_bits, remaining_bits)));
         const table_offset = entry.value;
         const final_idx = table_offset + secondary_idx;
         if (final_idx >= self.entries.len) return error.DecompressionError;
         const secondary_entry = self.entries[final_idx];
+        if (secondary_entry.bits > remaining_bits) return error.DecompressionError;
         // Drop only the actual code length's secondary bits, not the full table width
         reader.dropBits(@intCast(secondary_entry.bits));
         return secondary_entry.value;
@@ -734,8 +721,16 @@ const brotli_dictionary = @embedFile("brotli_dictionary.bin");
 
 const kSizeBitsByLength = [32]u8{
     0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8,
-    7, 7, 8,  7, 7,  6,  5,  5,  5,  0,  0,  0,  0, 0, 0, 0,
+    7, 7, 8,  7, 7,  6,  6,  5,  5,  0,  0,  0,  0, 0, 0, 0,
 };
+
+comptime {
+    // The words of each length lie one after the other in the dictionary.
+    for (0..31) |len| {
+        const words: u32 = if (kSizeBitsByLength[len] == 0) 0 else 1 << kSizeBitsByLength[len];
+        std.debug.assert(kOffsetsByLength[len + 1] - kOffsetsByLength[len] == words * len);
+    }
+}
 
 const kOffsetsByLength = [32]u32{
     0,     0,     0,     0,     0,     4096,  9216,  21504,
@@ -820,12 +815,28 @@ fn getPrefixSuffixStr(idx: u8) []const u8 {
     return kPrefixSuffix[offset + 1 ..][0..len];
 }
 
-const kCutoffTransforms: [10]u8 = .{ 0, 12, 27, 23, 42, 63, 56, 48, 59, 64 };
+/// Changes the case of the UTF-8 character at the start of `text` as RFC 7932 section 8 does,
+/// which is a change of one bit pattern, not of the Unicode case. Returns the character's length.
+fn toUpperCase(text: []u8) usize {
+    if (text.len == 0) return 1;
+    if (text[0] < 0xC0) {
+        if (text[0] >= 'a' and text[0] <= 'z') text[0] ^= 32;
+        return 1;
+    }
+    if (text[0] < 0xE0) {
+        if (text.len > 1) text[1] ^= 32;
+        return 2;
+    }
+    if (text.len > 2) text[2] ^= 5;
+    return 3;
+}
 
+/// Writes the transformed word to `output` and returns its length. The longest prefix, word and
+/// suffix take less than 64 bytes.
 fn applyTransform(
     word: []const u8,
     transform_idx: usize,
-    output: []u8,
+    output: *[256]u8,
 ) usize {
     if (transform_idx >= NUM_TRANSFORMS) return 0;
 
@@ -839,12 +850,8 @@ fn applyTransform(
     var pos: usize = 0;
 
     // Write prefix
-    for (prefix) |c| {
-        if (pos < output.len) {
-            output[pos] = c;
-            pos += 1;
-        }
-    }
+    @memcpy(output[pos..][0..prefix.len], prefix);
+    pos += prefix.len;
 
     // Determine word slice after omit operations
     var word_start: usize = 0;
@@ -867,34 +874,19 @@ fn applyTransform(
     }
 
     // Write word
-    const word_slice = word[word_start..word_end];
-    for (word_slice, 0..) |c, i| {
-        if (pos < output.len) {
-            output[pos] = c;
-            // Apply uppercase transforms
-            if (transform_type == TRANSFORM_UPPERCASE_ALL) {
-                if (c >= 'a' and c <= 'z') {
-                    output[pos] = c - 32;
-                } else if (c >= 0xc3 and i + 1 < word_slice.len and word_slice[i + 1] >= 0xa0 and word_slice[i + 1] <= 0xbf) {
-                    // UTF-8 lowercase latin
-                    output[pos] = c;
-                }
-            } else if (transform_type == TRANSFORM_UPPERCASE_FIRST and i == 0) {
-                if (c >= 'a' and c <= 'z') {
-                    output[pos] = c - 32;
-                }
-            }
-            pos += 1;
-        }
+    const written = output[pos..][0 .. word_end - word_start];
+    @memcpy(written, word[word_start..word_end]);
+    pos += written.len;
+    if (transform_type == TRANSFORM_UPPERCASE_FIRST) {
+        _ = toUpperCase(written);
+    } else if (transform_type == TRANSFORM_UPPERCASE_ALL) {
+        var i: usize = 0;
+        while (i < written.len) i += toUpperCase(written[i..]);
     }
 
     // Write suffix
-    for (suffix) |c| {
-        if (pos < output.len) {
-            output[pos] = c;
-            pos += 1;
-        }
-    }
+    @memcpy(output[pos..][0..suffix.len], suffix);
+    pos += suffix.len;
 
     return pos;
 }
@@ -1090,18 +1082,6 @@ fn buildSimple4SymbolHuffmanTableDeep(allocator: std.mem.Allocator, symbols: *co
     return .{ .entries = entries, .allocator = allocator };
 }
 
-fn readComplexHuffmanCode(allocator: std.mem.Allocator, reader: *BitReader, alphabet_size: u16) Error!HuffmanTable {
-    // Read HSKIP (high 2 bits of `simple` were already read, but this is the non-simple path)
-    // The 2 bits read were `simple` != 1, so bits = 0, 2, or 3
-    // Actually, the 2-bit value was read as `simple`. For complex codes, the 2 bits form HSKIP:
-    // 0 means read all 18 code-length code-lengths
-    // 2 means skip first 2 (they are 0)
-    // 3 means skip first 3 (they are 0)
-    // This was a placeholder — actual implementation is readComplexHuffmanCodeWithSkip below
-    return readComplexHuffmanCodeWithSkip(allocator, reader, alphabet_size, 0);
-}
-
-// Actual complex Huffman code reading (replaces the above)
 fn readComplexHuffmanCodeWithSkip(allocator: std.mem.Allocator, reader: *BitReader, alphabet_size: u16, hskip: u32) Error!HuffmanTable {
     // Read code-length code lengths
     var cl_code_lengths: [18]u8 = @splat(0);
@@ -1185,6 +1165,7 @@ fn readComplexHuffmanCodeWithSkip(allocator: std.mem.Allocator, reader: *BitRead
         }
     }
 
+    if (code_space != 0) return error.DecompressionError;
     return buildHuffmanTable(allocator, code_lengths, alphabet_size);
 }
 
@@ -1241,20 +1222,19 @@ fn decodeWindowBits(reader: *BitReader) Error!u5 {
 
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
     if (compressed.len == 0) return error.DecompressionError;
+    if (compressed.len > std.math.maxInt(usize) / 8) return error.DecompressionError; // `BitReader` counts bits
 
     var reader = BitReader.init(compressed);
 
     // Parse WBITS
     const wbits = try decodeWindowBits(&reader);
-    const window_size: usize = @as(usize, 1) << wbits;
-    const ring_buf = allocator.alloc(u8, window_size) catch return error.OutOfMemory;
-    defer allocator.free(ring_buf);
+    // Distances past the window, or past the start of the output, address the dictionary.
+    const window_size: usize = (@as(usize, 1) << wbits) - 16;
 
-    var output: std.ArrayListUnmanaged(u8) = .empty;
-    output.ensureTotalCapacity(allocator, uncompressed_size) catch return error.OutOfMemory;
-    errdefer output.deinit(allocator);
+    const output = allocator.alloc(u8, uncompressed_size) catch return error.OutOfMemory;
+    errdefer allocator.free(output);
+    var pos: usize = 0;
 
-    var ring_pos: usize = 0;
     var dist_rb = [4]usize{ 16, 15, 11, 4 }; // distance ring buffer, initialized per spec
     var dist_rb_idx: usize = 0; // rolling index, matches C reference
 
@@ -1278,18 +1258,14 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
         if (mlen.is_metadata) {
             // Metadata block: skip
-            reader.alignToByte();
-            var skip: usize = 0;
-            while (skip < meta_block_len) : (skip += 1) {
-                _ = try reader.readByte();
-            }
+            _ = try reader.readBytes(meta_block_len);
             continue;
         }
 
         // A meta-block produces exactly `meta_block_len` bytes. Output past the page's
         // declared uncompressed size is an error, so a damaged or hostile stream cannot grow
         // it without limit.
-        if (meta_block_len > uncompressed_size -| output.items.len) return error.DecompressionError;
+        if (meta_block_len > output.len - pos) return error.DecompressionError;
 
         // ISUNCOMPRESSED bit is only present when ISLAST=0
         var is_uncompressed = false;
@@ -1299,13 +1275,8 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
         if (is_uncompressed) {
             // Uncompressed meta-block
-            reader.alignToByte();
-            for (0..meta_block_len) |_| {
-                const byte = try reader.readByte();
-                output.append(allocator, byte) catch return error.OutOfMemory;
-                ring_buf[ring_pos % window_size] = byte;
-                ring_pos += 1;
-            }
+            @memcpy(output[pos..][0..meta_block_len], try reader.readBytes(meta_block_len));
+            pos += meta_block_len;
             continue;
         }
 
@@ -1316,7 +1287,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         var lit_block_count_table: ?HuffmanTable = null;
         var lit_block_count: u32 = undefined;
         var lit_block_type: u32 = 0;
-        var lit_prev_block_type: u32 = 0;
+        var lit_prev_block_type: u32 = 1; // initial value per RFC 7932 section 6
         defer if (lit_block_type_table) |*t| t.deinit();
         defer if (lit_block_count_table) |*t| t.deinit();
 
@@ -1325,7 +1296,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         var cmd_block_count_table: ?HuffmanTable = null;
         var cmd_block_count: u32 = undefined;
         var cmd_block_type: u32 = 0;
-        var cmd_prev_block_type: u32 = 0;
+        var cmd_prev_block_type: u32 = 1; // initial value per RFC 7932 section 6
         defer if (cmd_block_type_table) |*t| t.deinit();
         defer if (cmd_block_count_table) |*t| t.deinit();
 
@@ -1334,7 +1305,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         var dist_block_count_table: ?HuffmanTable = null;
         var dist_block_count: u32 = undefined;
         var dist_block_type: u32 = 0;
-        var dist_prev_block_type: u32 = 0;
+        var dist_prev_block_type: u32 = 1; // initial value per RFC 7932 section 6
         defer if (dist_block_type_table) |*t| t.deinit();
         defer if (dist_block_count_table) |*t| t.deinit();
 
@@ -1440,8 +1411,8 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
 
         // Command loop
-        var meta_bytes_remaining: usize = meta_block_len;
-        while (meta_bytes_remaining > 0) {
+        const meta_block_end = pos + meta_block_len;
+        while (pos < meta_block_end) {
             // Check/switch command block type
             if (cmd_block_count == 0 and cmd_block_types >= 2) {
                 const new_type = try cmd_block_type_table.?.lookup(&reader);
@@ -1483,6 +1454,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
             }
 
             // Emit literals
+            if (insert_len > meta_block_end - pos) return error.DecompressionError;
             for (0..insert_len) |_| {
                 // Check/switch literal block type
                 if (lit_block_count == 0 and lit_block_types >= 2) {
@@ -1504,22 +1476,19 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
                 lit_block_count -|= 1;
 
                 // Context for literal
-                const p1: u8 = if (ring_pos > 0) ring_buf[(ring_pos - 1) % window_size] else 0;
-                const p2: u8 = if (ring_pos > 1) ring_buf[(ring_pos - 2) % window_size] else 0;
+                const p1: u8 = if (pos > 0) output[pos - 1] else 0;
+                const p2: u8 = if (pos > 1) output[pos - 2] else 0;
                 const context_id = getContextId(context_modes[lit_block_type], p1, p2);
                 const cm_idx = lit_block_type * 64 + context_id;
                 const htree_idx = if (cm_idx < lit_context_map.len) lit_context_map[cm_idx] else 0;
                 if (htree_idx >= num_lit_htrees) return error.DecompressionError;
                 const literal = try lit_htrees[htree_idx].lookup(&reader);
 
-                const byte: u8 = @intCast(literal & 0xff);
-                output.append(allocator, byte) catch return error.OutOfMemory;
-                ring_buf[ring_pos % window_size] = byte;
-                ring_pos += 1;
-                meta_bytes_remaining -|= 1;
+                output[pos] = @intCast(literal & 0xff);
+                pos += 1;
             }
 
-            if (meta_bytes_remaining == 0) break;
+            if (pos == meta_block_end) break;
 
             // Resolve distance
             var distance: usize = 0;
@@ -1566,27 +1535,22 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
             }
 
 
-            // Copy from ring buffer or dictionary
-            if (distance <= ring_pos) {
+            // Copy from the output or the dictionary
+            const max_distance = @min(pos, window_size);
+            if (distance <= max_distance) {
                 // Update distance ring buffer (C line 2304-2305, only for normal copies)
                 dist_rb[dist_rb_idx & 3] = distance;
                 dist_rb_idx +%= 1;
-                // Copy from ring buffer
-                for (0..copy_len) |_| {
-                    const src_pos = (ring_pos -% distance) % window_size;
-                    const byte = ring_buf[src_pos];
-                    output.append(allocator, byte) catch return error.OutOfMemory;
-                    ring_buf[ring_pos % window_size] = byte;
-                    ring_pos += 1;
-                    meta_bytes_remaining -|= 1;
-                }
+                if (copy_len > meta_block_end - pos) return error.DecompressionError;
+                // The source and destination overlap when `copy_len > distance`.
+                for (output[pos..][0..copy_len], output[pos - distance ..][0..copy_len]) |*to, from| to.* = from;
+                pos += copy_len;
             } else {
                 // Static dictionary reference — restore dist_rb_idx
                 // (C compensates via distance_context; no ring buffer write)
                 dist_rb_idx = saved_dist_rb_idx;
-                const dict_distance = distance - ring_pos - 1;
-                const copy_length = copy_len;
-                const word_len = copy_length;
+                const dict_distance = distance - max_distance - 1;
+                const word_len = copy_len;
                 if (word_len < 4 or word_len > 24) return error.DecompressionError;
                 const size_bits = kSizeBitsByLength[word_len];
                 if (size_bits == 0) return error.DecompressionError;
@@ -1601,18 +1565,15 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
                 var transformed: [256]u8 = undefined;
                 const tlen = applyTransform(word, transform_idx, &transformed);
 
-                for (0..tlen) |ti| {
-                    const byte = transformed[ti];
-                    output.append(allocator, byte) catch return error.OutOfMemory;
-                    ring_buf[ring_pos % window_size] = byte;
-                    ring_pos += 1;
-                    meta_bytes_remaining -|= 1;
-                }
+                if (tlen > meta_block_end - pos) return error.DecompressionError;
+                @memcpy(output[pos..][0..tlen], transformed[0..tlen]);
+                pos += tlen;
             }
         }
     }
 
-    return output.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    // `uncompressed_size` bounds the output; some files declare more than the data holds.
+    return allocator.realloc(output, pos) catch return error.OutOfMemory;
 }
 
 fn resolveDistance(dist_code: u16, dist_rb: *[4]usize, dist_rb_idx: *usize, npostfix: u32, ndirect: u32, reader: *BitReader) Error!usize {
@@ -1651,7 +1612,6 @@ fn resolveDistance(dist_code: u16, dist_rb: *[4]usize, dist_rb_idx: *usize, npos
 
 const MetaBlockLength = struct {
     len: usize,
-    is_uncompressed: bool,
     is_metadata: bool,
 };
 
@@ -1664,7 +1624,7 @@ fn readMetaBlockLength(reader: *BitReader) Error!MetaBlockLength {
         if (reserved != 0) return error.DecompressionError;
         const mskipbytes = try reader.readBits(2);
         if (mskipbytes == 0) {
-            return .{ .len = 0, .is_uncompressed = false, .is_metadata = true };
+            return .{ .len = 0, .is_metadata = true };
         }
         var metadata_len: usize = 0;
         for (0..mskipbytes) |i| {
@@ -1672,7 +1632,7 @@ fn readMetaBlockLength(reader: *BitReader) Error!MetaBlockLength {
             metadata_len |= @as(usize, byte) << @intCast(i * 8);
         }
         metadata_len += 1;
-        return .{ .len = metadata_len, .is_uncompressed = false, .is_metadata = true };
+        return .{ .len = metadata_len, .is_metadata = true };
     }
 
     const mnibbles: usize = mnibbles_raw + 4;
@@ -1683,24 +1643,16 @@ fn readMetaBlockLength(reader: *BitReader) Error!MetaBlockLength {
     }
     mlen += 1;
 
-    // Check ISUNCOMPRESSED
-    // NOTE: ISUNCOMPRESSED is only present for non-last meta-blocks,
-    // but the caller handles ISLAST separately. Actually per spec,
-    // ISUNCOMPRESSED bit is read after MLEN only if ISLAST is false.
-    // We need more context. Let me check: in the main loop, when ISLAST=1
-    // we've already handled ISEMPTY. For ISLAST=0, we read ISUNCOMPRESSED.
-    // For ISLAST=1, the meta-block is always compressed (no ISUNCOMPRESSED bit).
-    // But we don't know ISLAST here... let me restructure.
-    // For now, always try to read ISUNCOMPRESSED. The caller must handle this.
-    // Actually, we can't decide here. Let me just return the length and
-    // let the caller handle the ISUNCOMPRESSED bit.
-    return .{ .len = mlen, .is_uncompressed = false, .is_metadata = false };
+    // The caller reads ISUNCOMPRESSED, which only a meta-block with ISLAST=0 has.
+    return .{ .len = mlen, .is_metadata = false };
 }
 
 // =========================================================================
-// Encoder (quality 0)
+// Encoder
 // =========================================================================
 
+/// Writes valid brotli that stores `data` uncompressed.
+/// TODO: compress: write literal, command and distance prefix codes and LZ77 matches.
 pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
@@ -1718,7 +1670,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
         return buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
     }
 
-    // Emit data as compressed meta-blocks (max 65536 bytes each)
+    // Emit data as uncompressed meta-blocks (max 65536 bytes each)
     var pos: usize = 0;
     while (pos < data.len) {
         const remaining = data.len - pos;
@@ -1726,7 +1678,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
         const block = data[pos..][0..block_len];
         const is_final = (pos + block_len == data.len);
 
-        try emitCompressedMetaBlock(&writer, block, is_final, allocator);
+        try emitUncompressedMetaBlock(&writer, block, is_final);
 
         pos += block_len;
     }
@@ -1735,13 +1687,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     return buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
 }
 
-fn emitCompressedMetaBlock(writer: *BitWriter, block: []const u8, is_last: bool, allocator: std.mem.Allocator) Error!void {
-    // TODO: implement compressed encoding with LZ77 matching.
-    // For now, emit as uncompressed meta-blocks which are valid Brotli.
-    try emitUncompressedMetaBlock(writer, block, is_last, allocator);
-}
-
-fn emitUncompressedMetaBlock(writer: *BitWriter, block: []const u8, is_last: bool, _: std.mem.Allocator) Error!void {
+fn emitUncompressedMetaBlock(writer: *BitWriter, block: []const u8, is_last: bool) Error!void {
     // Can't emit is_last + uncompressed directly (ISUNCOMPRESSED only for ISLAST=0)
     // So emit as ISLAST=0 uncompressed, then add empty ISLAST=1 if needed
     try writer.writeBits(0, 1); // ISLAST=0
@@ -1755,480 +1701,6 @@ fn emitUncompressedMetaBlock(writer: *BitWriter, block: []const u8, is_last: boo
         try writer.writeBits(1, 1); // ISLAST=1
         try writer.writeBits(1, 1); // ISEMPTY=1
         try writer.byteAlign();
-    }
-}
-
-fn emitCompressedMetaBlockInner(writer: *BitWriter, block: []const u8, is_last: bool) Error!bool {
-    // --- Meta-block header ---
-    if (is_last) {
-        try writer.writeBits(1, 1); // ISLAST=1
-    } else {
-        try writer.writeBits(0, 1); // ISLAST=0
-    }
-    try writeMetaBlockLength(writer, block.len);
-    if (!is_last) {
-        try writer.writeBits(0, 1); // ISUNCOMPRESSED=0
-    }
-
-    // --- Block type info (trivial: 1 type each) ---
-    try writer.writeBits(0, 1); // NBLTYPESL: VarLenUint8 = 0 → 1 type
-    try writer.writeBits(0, 1); // NBLTYPESI: VarLenUint8 = 0 → 1 type
-    try writer.writeBits(0, 1); // NBLTYPESD: VarLenUint8 = 0 → 1 type
-
-    // --- Distance parameters ---
-    try writer.writeBits(0, 2); // NPOSTFIX = 0
-    try writer.writeBits(0, 4); // NDIRECT = 0
-
-    // --- Context mode for 1 literal block type ---
-    try writer.writeBits(0, 2); // CONTEXT_LSB6
-
-    // --- Context maps (1 tree each) ---
-    try writer.writeBits(0, 1); // Literal context map: VarLenUint8=0 → 1 tree
-    try writer.writeBits(0, 1); // Distance context map: VarLenUint8=0 → 1 tree
-
-    // --- Build literal Huffman code ---
-    var histogram: [256]u32 = @splat(0);
-    for (block) |byte| histogram[byte] += 1;
-
-    // Count distinct symbols
-    var num_distinct: u16 = 0;
-    var distinct_syms: [4]u16 = .{ 0, 0, 0, 0 };
-    for (0..256) |i| {
-        if (histogram[i] > 0) {
-            if (num_distinct < 4) distinct_syms[num_distinct] = @intCast(i);
-            num_distinct += 1;
-        }
-    }
-
-    // Build and emit literal Huffman tree
-    var lit_depths: [256]u8 = undefined;
-    var lit_codes: [256]u16 = undefined;
-
-    if (num_distinct <= 4) {
-        // Use simple prefix code
-        try emitSimplePrefixCode(writer, distinct_syms[0..@min(num_distinct, 4)], num_distinct, 256);
-        // Build matching codes for encoding
-        @memset(&lit_depths, 0);
-        @memset(&lit_codes, 0);
-        switch (num_distinct) {
-            1 => {
-                lit_depths[distinct_syms[0]] = 0; // single symbol, 0 bits
-            },
-            2 => {
-                lit_depths[distinct_syms[0]] = 1;
-                lit_codes[distinct_syms[0]] = 0;
-                lit_depths[distinct_syms[1]] = 1;
-                lit_codes[distinct_syms[1]] = 1;
-            },
-            3 => {
-                lit_depths[distinct_syms[0]] = 1;
-                lit_codes[distinct_syms[0]] = 0;
-                lit_depths[distinct_syms[1]] = 2;
-                lit_codes[distinct_syms[1]] = 0b10;
-                lit_depths[distinct_syms[2]] = 2;
-                lit_codes[distinct_syms[2]] = 0b11;
-            },
-            4 => {
-                // Use tree_select=0: all 4 symbols get 2-bit codes
-                lit_depths[distinct_syms[0]] = 2;
-                lit_codes[distinct_syms[0]] = 0b00;
-                lit_depths[distinct_syms[1]] = 2;
-                lit_codes[distinct_syms[1]] = 0b10;
-                lit_depths[distinct_syms[2]] = 2;
-                lit_codes[distinct_syms[2]] = 0b01;
-                lit_depths[distinct_syms[3]] = 2;
-                lit_codes[distinct_syms[3]] = 0b11;
-            },
-            else => {},
-        }
-    } else {
-        // Use complex prefix code
-        try buildAndEmitComplexCode(writer, &histogram, 256, &lit_depths, &lit_codes);
-    }
-
-    // --- Command Huffman tree: single symbol 8 (insert=1, copy=2, dist_code=0) ---
-    try emitSimplePrefixCode(writer, &[_]u16{8}, 1, 704);
-
-    // --- Distance Huffman tree: single symbol 0 ---
-    // Distance alphabet with NPOSTFIX=0, NDIRECT=0: size = 16 + 0 + 48 = 64
-    try emitSimplePrefixCode(writer, &[_]u16{0}, 1, 64);
-
-    // --- Emit commands ---
-    // Each iteration: emit command (0 bits, single symbol) + literal (Huffman coded)
-    // Command symbol 8: insert_len=1 (extra=0), copy_len=2 (extra=0), distance_code=0
-    // The decoder will insert 1 literal, then try copy 2 from last distance.
-    // But meta_block_remaining stops it after all inserts are consumed.
-    for (block) |byte| {
-        // Command: single-symbol tree, 0 bits needed
-        // Literal:
-        const depth = lit_depths[byte];
-        if (depth == 0 and num_distinct == 1) {
-            // Single symbol, 0 bits
-        } else {
-            try writer.writeBits(lit_codes[byte], @intCast(depth));
-        }
-    }
-
-    return true;
-}
-
-fn emitSimplePrefixCode(writer: *BitWriter, symbols: []const u16, num_symbols: u16, alphabet_size: u16) Error!void {
-    try writer.writeBits(1, 2); // HSKIP=1 (simple prefix code)
-    const nsym = @min(num_symbols, 4);
-    try writer.writeBits(@as(u32, nsym) - 1, 2); // NSYM-1
-
-    // Bits per symbol
-    const sym_bits: u5 = if (alphabet_size > 256) 10 else if (alphabet_size > 16) 8 else if (alphabet_size > 4) 4 else if (alphabet_size > 2) 2 else 1;
-
-    switch (nsym) {
-        1 => {
-            try writer.writeBits(symbols[0], sym_bits);
-        },
-        2 => {
-            // Sorted order
-            const s0 = @min(symbols[0], symbols[1]);
-            const s1 = @max(symbols[0], symbols[1]);
-            try writer.writeBits(s0, sym_bits);
-            try writer.writeBits(s1, sym_bits);
-        },
-        3 => {
-            try writer.writeBits(symbols[0], sym_bits);
-            try writer.writeBits(symbols[1], sym_bits);
-            try writer.writeBits(symbols[2], sym_bits);
-        },
-        4 => {
-            try writer.writeBits(symbols[0], sym_bits);
-            try writer.writeBits(symbols[1], sym_bits);
-            try writer.writeBits(symbols[2], sym_bits);
-            try writer.writeBits(symbols[3], sym_bits);
-            try writer.writeBits(0, 1); // tree_select=0 (all 2-bit codes)
-        },
-        else => {},
-    }
-}
-
-fn buildAndEmitComplexCode(
-    writer: *BitWriter,
-    histogram: *const [256]u32,
-    num_symbols: usize,
-    depths_out: *[256]u8,
-    codes_out: *[256]u16,
-) Error!void {
-    // Build code lengths from histogram
-    var code_lengths: [256]u8 = @splat(0);
-    buildCodeLengthsFromHistogram(histogram, &code_lengths, num_symbols);
-
-    // Build canonical codes
-    var bl_count: [16]u32 = @splat(0);
-    for (0..num_symbols) |i| {
-        if (code_lengths[i] > 0 and code_lengths[i] <= 15) {
-            bl_count[code_lengths[i]] += 1;
-        }
-    }
-
-    var next_code: [16]u32 = @splat(0);
-    {
-        var code: u32 = 0;
-        for (1..16) |bits| {
-            code = (code + bl_count[bits - 1]) << 1;
-            next_code[bits] = code;
-        }
-    }
-
-    @memset(depths_out, 0);
-    @memset(codes_out, 0);
-    for (0..num_symbols) |i| {
-        depths_out[i] = code_lengths[i];
-        if (code_lengths[i] > 0) {
-            codes_out[i] = @intCast(reverseBits(next_code[code_lengths[i]], code_lengths[i]));
-            next_code[code_lengths[i]] += 1;
-        }
-    }
-
-    // Now emit the complex prefix code
-    try writer.writeBits(0, 2); // HSKIP=0
-
-    // Build code-length histogram
-    var cl_histogram: [18]u32 = @splat(0);
-    for (0..num_symbols) |i| {
-        cl_histogram[code_lengths[i]] += 1;
-    }
-
-    // Build code-length code lengths (max 5 bits)
-    var cl_depths: [18]u8 = @splat(0);
-    buildClCodeLengthsSimple(&cl_histogram, &cl_depths);
-
-    // Emit code-length code lengths in specified order
-    var space: i32 = 32;
-    for (kCodeLengthCodeOrder) |idx| {
-        try emitClCodeLength(writer, cl_depths[idx]);
-        if (cl_depths[idx] > 0) {
-            space -= @as(i32, 32) >> @intCast(cl_depths[idx]);
-        }
-        if (space <= 0) break;
-    }
-
-    // Build canonical codes for code-length symbols
-    var cl_bl_count: [6]u32 = @splat(0);
-    for (0..18) |i| {
-        if (cl_depths[i] > 0 and cl_depths[i] <= 5) {
-            cl_bl_count[cl_depths[i]] += 1;
-        }
-    }
-    var cl_next_code: [6]u32 = @splat(0);
-    {
-        var code: u32 = 0;
-        for (1..6) |bits| {
-            code = (code + cl_bl_count[bits - 1]) << 1;
-            cl_next_code[bits] = code;
-        }
-    }
-    var cl_codes: [18]u32 = @splat(0);
-    for (0..18) |i| {
-        if (cl_depths[i] > 0) {
-            cl_codes[i] = @intCast(reverseBits(cl_next_code[cl_depths[i]], cl_depths[i]));
-            cl_next_code[cl_depths[i]] += 1;
-        }
-    }
-
-    // Emit symbol code lengths using code-length Huffman codes
-    for (0..num_symbols) |i| {
-        const cl = code_lengths[i];
-        try writer.writeBits(@intCast(cl_codes[cl]), @intCast(cl_depths[cl]));
-    }
-}
-
-fn buildCodeLengthsFromHistogram(histogram: *const [256]u32, code_lengths: *[256]u8, num_symbols: usize) void {
-    var total: u64 = 0;
-    for (0..num_symbols) |i| total += histogram[i];
-    if (total == 0) return;
-
-    // Assign code lengths based on log2 of inverse probability, clamped to [1, 15]
-    for (0..num_symbols) |i| {
-        if (histogram[i] == 0) {
-            code_lengths[i] = 0;
-        } else {
-            var cl: u8 = 1;
-            var threshold: u64 = total;
-            while (cl < 15) : (cl += 1) {
-                threshold = (threshold + 1) / 2;
-                if (histogram[i] >= threshold) break;
-            }
-            code_lengths[i] = cl;
-        }
-    }
-
-    // Fix Kraft inequality: sum(2^(15-cl)) must equal 2^15 = 32768
-    var kraft: i64 = 0;
-    const target: i64 = 1 << 15;
-    for (0..num_symbols) |i| {
-        if (code_lengths[i] > 0) {
-            kraft += @as(i64, 1) << @intCast(15 - code_lengths[i]);
-        }
-    }
-
-    // Iteratively adjust
-    var iterations: usize = 0;
-    while (kraft != target and iterations < 1000) : (iterations += 1) {
-        if (kraft > target) {
-            // Over-subscribed: find symbol with shortest code (biggest Kraft contribution) and increase it
-            var best: usize = 0;
-            var best_cl: u8 = 16;
-            for (0..num_symbols) |i| {
-                if (code_lengths[i] > 0 and code_lengths[i] < 15 and code_lengths[i] < best_cl) {
-                    best_cl = code_lengths[i];
-                    best = i;
-                }
-            }
-            if (best_cl >= 15) break;
-            kraft -= @as(i64, 1) << @intCast(15 - code_lengths[best]);
-            code_lengths[best] += 1;
-            kraft += @as(i64, 1) << @intCast(15 - code_lengths[best]);
-        } else {
-            // Under-subscribed: find symbol with longest code and decrease it
-            var best: usize = 0;
-            var best_cl: u8 = 0;
-            for (0..num_symbols) |i| {
-                if (code_lengths[i] > best_cl) {
-                    best_cl = code_lengths[i];
-                    best = i;
-                }
-            }
-            if (best_cl <= 1) break;
-            const freed = @as(i64, 1) << @intCast(15 - code_lengths[best]);
-            const gained = @as(i64, 1) << @intCast(15 - (code_lengths[best] - 1));
-            if (kraft - freed + gained > target) break; // would overshoot
-            kraft -= freed;
-            code_lengths[best] -= 1;
-            kraft += gained;
-        }
-    }
-}
-
-fn buildClCodeLengthsSimple(histogram: *const [18]u32, cl_depths: *[18]u8) void {
-    // Simple approach: count non-zero, assign equal-length codes
-    var nz: u32 = 0;
-    for (histogram) |h| {
-        if (h > 0) nz += 1;
-    }
-    if (nz == 0) return;
-    if (nz == 1) {
-        for (0..18) |i| {
-            cl_depths[i] = if (histogram[i] > 0) 1 else 0;
-        }
-        // Need at least 2 symbols for a valid code; add a dummy
-        for (0..18) |i| {
-            if (cl_depths[i] == 0) {
-                cl_depths[i] = 1;
-                break;
-            }
-        }
-        return;
-    }
-
-    // Use ceil(log2(nz)) bits for each used symbol, adjusted for Kraft
-    var bits: u8 = 1;
-    while ((@as(u32, 1) << @intCast(bits)) < nz) bits += 1;
-
-    for (0..18) |i| {
-        cl_depths[i] = if (histogram[i] > 0) bits else 0;
-    }
-
-    // Fix Kraft: sum(2^(5-depth)) must equal 2^5 = 32
-    var kraft: i32 = 0;
-    for (0..18) |i| {
-        if (cl_depths[i] > 0 and cl_depths[i] <= 5) {
-            kraft += @as(i32, 1) << @intCast(5 - cl_depths[i]);
-        }
-    }
-
-    // Adjust (simple: increase longest codes if over, decrease if under)
-    var adj_iter: usize = 0;
-    while (kraft != 32 and adj_iter < 100) : (adj_iter += 1) {
-        if (kraft > 32) {
-            for (0..18) |i| {
-                if (cl_depths[i] > 0 and cl_depths[i] < 5 and kraft > 32) {
-                    kraft -= @as(i32, 1) << @intCast(5 - cl_depths[i]);
-                    cl_depths[i] += 1;
-                    kraft += @as(i32, 1) << @intCast(5 - cl_depths[i]);
-                }
-            }
-        } else {
-            for (0..18) |i| {
-                if (cl_depths[i] > 1 and kraft < 32) {
-                    kraft -= @as(i32, 1) << @intCast(5 - cl_depths[i]);
-                    cl_depths[i] -= 1;
-                    kraft += @as(i32, 1) << @intCast(5 - cl_depths[i]);
-                    if (kraft > 32) {
-                        kraft -= @as(i32, 1) << @intCast(5 - cl_depths[i]);
-                        cl_depths[i] += 1;
-                        kraft += @as(i32, 1) << @intCast(5 - cl_depths[i]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn emitClCodeLength(writer: *BitWriter, depth: u8) Error!void {
-    // Inverse of readCodeLengthCodeLength, matching the static prefix code table:
-    //   kCodeLengthPrefixLength = {2,2,2,3,2,2,2,4,2,2,2,3,2,2,2,4}
-    //   kCodeLengthPrefixValue  = {0,4,3,2,0,4,3,1,0,4,3,2,0,4,3,5}
-    switch (depth) {
-        0 => try writer.writeBits(0, 2),   // 00
-        1 => try writer.writeBits(7, 4),   // 0111
-        2 => try writer.writeBits(3, 3),   // 011
-        3 => try writer.writeBits(2, 2),   // 10
-        4 => try writer.writeBits(1, 2),   // 01
-        5 => try writer.writeBits(15, 4),  // 1111
-        else => try writer.writeBits(0, 2), // treat as 0
-    }
-}
-
-
-fn compressMetaBlock(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayList(u8),
-    block: []const u8,
-    hash_table: []u32,
-    first_block: bool,
-    is_last: bool,
-    global_pos: usize,
-) Error!void {
-    var writer = BitWriter{ .buf = buf, .allocator = allocator };
-
-    // Write WBITS for first block
-    if (first_block) {
-        // Use wbits=16 (write a 0 bit)
-        try writer.writeBits(0, 1);
-    }
-
-    if (block.len == 0) {
-        // Empty last meta-block
-        try writer.writeBits(1, 1); // ISLAST=1
-        try writer.writeBits(1, 1); // ISEMPTY=1
-        try writer.flush();
-        return;
-    }
-
-    // Try to compress; fall back to uncompressed if it doesn't help
-    var comp_buf: std.ArrayList(u8) = .empty;
-    defer comp_buf.deinit(allocator);
-
-    const compressed_ok = compressBlockLZ77(allocator, &comp_buf, block, hash_table, global_pos) catch false;
-
-    if (compressed_ok and comp_buf.items.len < block.len) {
-        // Write compressed meta-block
-        try writer.writeBits(if (is_last) @as(u32, 1) else @as(u32, 0), 1); // ISLAST
-
-        // MNIBBLES + MLEN
-        try writeMetaBlockLength(&writer, block.len);
-
-        if (!is_last) {
-            try writer.writeBits(0, 1); // ISUNCOMPRESSED=0
-        }
-
-        // Write the compressed data as-is (it already includes block headers and Huffman data)
-        for (comp_buf.items) |byte| {
-            try writer.writeBits(byte, 8);
-        }
-
-        if (is_last) {
-            try writer.flush();
-        }
-    } else {
-        // Write uncompressed meta-block
-        try writer.writeBits(if (is_last) @as(u32, 1) else @as(u32, 0), 1); // ISLAST
-
-        // MNIBBLES + MLEN
-        try writeMetaBlockLength(&writer, block.len);
-
-        if (!is_last) {
-            try writer.writeBits(1, 1); // ISUNCOMPRESSED=1
-        } else {
-            // For last blocks, we can't use uncompressed mode directly
-            // Write as compressed with all literals instead
-            // Actually, ISLAST blocks can be uncompressed... but the spec says
-            // ISUNCOMPRESSED bit exists only when ISLAST=0.
-            // For ISLAST=1, we need to write a compressed block.
-            // Rewrite as compressed with trivial coding.
-        }
-
-        if (is_last) {
-            // For the last block, write as trivial compressed block
-            // Use very simple format: 1 block type each, simple Huffman codes
-            try writeTrivialCompressedBlock(&writer, block, allocator);
-        } else {
-            try writer.byteAlign();
-            // Write raw bytes
-            for (block) |byte| {
-                try writer.writeBits(byte, 8);
-            }
-        }
-
-        if (is_last) {
-            try writer.flush();
-        }
     }
 }
 
@@ -2258,540 +1730,47 @@ fn writeMetaBlockLength(writer: *BitWriter, len: usize) !void {
     }
 }
 
-fn writeTrivialCompressedBlock(writer: *BitWriter, block: []const u8, allocator: std.mem.Allocator) !void {
-    // Write trivial block type headers (all 1 block type, simple)
-    // NBLTYPESL=1 (VarLenUint8: 0 bit → value 0, so 1 type)
-    try writer.writeBits(0, 1); // literal block types: 0 → 1 type
-    // NBLTYPESI=1
-    try writer.writeBits(0, 1); // command block types: 0 → 1 type
-    // NBLTYPESD=1
-    try writer.writeBits(0, 1); // distance block types: 0 → 1 type
-
-    // NPOSTFIX=0, NDIRECT=0
-    try writer.writeBits(0, 2); // NPOSTFIX
-    try writer.writeBits(0, 4); // NDIRECT >> NPOSTFIX
-
-    // Context modes: 1 literal block type → 1 mode, use LSB6
-    try writer.writeBits(0, 2); // CONTEXT_LSB6
-
-    // Literal context map: num_htrees=1
-    try writer.writeBits(0, 1); // VarLenUint8=0 → num_htrees=1
-
-    // Distance context map: num_htrees=1
-    try writer.writeBits(0, 1); // VarLenUint8=0 → num_htrees=1
-
-    // Now write the Huffman codes
-    // 1. Literal Huffman code: build from histogram
-    var histogram: [256]u32 = @splat(0);
-    for (block) |byte| {
-        histogram[byte] += 1;
-    }
-
-    // Count distinct symbols
-    var num_symbols: u16 = 0;
-    var last_symbol: u16 = 0;
-    var second_symbol: u16 = 0;
-    for (0..256) |i| {
-        if (histogram[i] > 0) {
-            if (num_symbols == 0) {
-                last_symbol = @intCast(i);
-            } else if (num_symbols == 1) {
-                second_symbol = @intCast(i);
-            }
-            num_symbols += 1;
-        }
-    }
-
-    if (num_symbols <= 4) {
-        try writeSimpleLiteralCode(writer, &histogram, num_symbols, last_symbol, second_symbol);
-    } else {
-        try writeComplexLiteralCode(writer, &histogram, allocator);
-    }
-
-    // 2. Command Huffman code: we'll use a simple code with just one command
-    //    (insert literals, no copy). Command code for insert_len=block.len, copy_len=0.
-    //    Actually we need to emit commands. For trivial encoding:
-    //    Use one command that inserts all literals with distance 0 (implicit).
-    //    The simplest: use command code for insert+copy where insert_len covers everything.
-    //
-    //    For quality 0, we emit commands as insert-only.
-    //    Command code 1 = insert_len=1, copy_len=2 (but with distance_code=0, copy from ring buffer)
-    //    Let's use the simplest approach: emit N commands of insert_len=1, copy_len=0.
-    //
-    //    Actually, the simplest is to use command symbol 0: insert_len_offset=0, copy_len_offset=2
-    //    with extra bits. But we need: insert 1 literal, distance_code=0 (last distance), copy_len=2.
-    //
-    //    Hmm, this is getting complex. Let's use a very simple approach:
-    //    Command alphabet symbol 2 = insert 1, copy 2, distance_code=0 (from LUT cell 0)
-    //    Actually kCmdLut[0] = insert_offset=0, copy_offset=2, dist_code=0
-    //    kCmdLut[1] = insert_offset=1, copy_offset=2, dist_code=0
-
-    // Write simple command code: just symbol 0 (insert_len=0 + extra 0 = 0, copy_len=2)
-    // We need insert_len >= 1 for each literal.
-    // kCmdLut[8] has insert_offset=1, copy_offset=2, dist=0 (cell_idx=0, insert_code=1, copy_code=0)
-    // Actually let's just check: symbol 1 → cell_idx=0, cell_pos=0
-    //   copy_code = (0 << 3 & 0x18) | (1 & 7) = 1 → copy_offset = kCopyLengthOffsets[1] = 3
-    //   insert_code = (0 & 0x18) | ((1 >> 3) & 7) = 0 → insert_offset = 0
-    // That gives insert=0 which is not helpful.
-    //
-    // symbol 8: cell_idx=0, copy_code = 0, insert_code = 1 → insert_offset=1, copy_offset=2
-    // But copy_len=2 with distance 0 (last distance) will try to copy 2 bytes from a non-existent
-    // distance. This won't work for the first command.
-    //
-    // Better approach: Use a command that has implicit distance = -1 (from stream).
-    // cell_idx >= 2 → distance_code = -1, meaning read from distance stream.
-    // We can then provide distance code 0 = last distance = some safe value.
-    //
-    // Actually the simplest approach for a trivial encoder: encode ALL data as a single
-    // insert-only command. We need a command with insert_len = block.len and copy_len = implied minimum.
-    // Then we mark ISLAST so the decoder stops.
-    //
-    // For large inserts, we need large insert_len_offset + extra bits.
-    // But this is getting complex. Let me use a different, simpler strategy:
-    // Write multiple commands, each inserting 1 literal.
-
-    // Use command symbol 8: insert_len_offset=1, copy_len_offset=2,
-    //   insert_len_extra_bits=0, copy_len_extra_bits=0, distance_code=0
-    // This means: insert 1 literal, then copy 2 from last distance.
-    // Since distance is 0 (last distance defaults to some big value), this
-    // will try to copy from the past which may fail.
-
-    // Instead, let's use the strategy of writing a single insert command for all data.
-    // Use high insert_len with copy_len=0 (the minimum copy is 2, but we rely on
-    // the meta-block length to stop).
-    //
-    // Actually, let me think about this differently. The meta-block length tells
-    // the decoder exactly how many bytes to output. If we insert N literals,
-    // that's N bytes, and the decoder will stop when meta_bytes_remaining == 0.
-    // So we just need one command with insert_len >= N.
-
-    // Find a command code that gives us large insert_len.
-    // kCmdLut entries: we want large insert_len_offset with distance_code >= 0 (no distance to read).
-    // Cell_idx 0 and 1 have distance_code=0 (use last distance).
-    // For cell_idx=0: insert_code = 0..7, copy_code = 0..7 for symbols 0..63
-    // insert_code=7 gives insert_len_extra_bits=1, insert_len_offset=...
-    // Actually kInsertLengthOffsets[7] = kInsertLengthOffsets[6] + (1 << kInsertLengthExtraBits[6]) = ...
-    // Let me compute: offsets[0]=0, [1]=1, [2]=2, [3]=3, [4]=4, [5]=5, [6]=6, [7]=8
-    // That's still small. For insert_code >= 8 we need cell_pos with bit 3+ set.
-    // cell_idx=4 → cell_pos=8 → insert_code = (8 & 0x18) | ... = 8+...
-    // So symbols 256..319 (cell_idx=4) give insert_code starting at 8.
-    // insert_code=8: extra_bits=2, offset=kInsertLengthOffsets[8] = 8+2=10
-    // That's still too small for large blocks.
-
-    // For simplicity with the trivial encoder, let me use insert_len=1 per command
-    // and emit block.len commands. Each command: insert 1 literal, then the copy
-    // part gets ignored because meta_bytes_remaining hits 0 after the inserts.
-
-    // Command symbol for insert=1, copy=2, dist_code=0 is symbol 8:
-    // cell_idx=0, cell_pos=0
-    // symbol=8 → (symbol>>3)&7 = 1, symbol&7 = 0
-    // insert_code = (0&0x18) | 1 = 1 → offset=1, extra=0
-    // copy_code = (0<<3&0x18) | 0 = 0 → offset=2, extra=0
-    // distance_code=0
-    // Good. Use simple Huffman code with single symbol 8.
-
-    try writer.writeBits(1, 2); // Simple prefix code marker
-    try writer.writeBits(0, 2); // NSYM-1 = 0 → 1 symbol
-    // Symbol 8 needs ceil(log2(704)) = 10 bits
-    try writer.writeBits(8, 10); // symbol = 8
-
-    // 3. Distance Huffman code: won't be used (distance_code=0 means use last distance)
-    //    Write simple code with 1 symbol (symbol 0)
-    try writer.writeBits(1, 2); // Simple prefix code marker
-    try writer.writeBits(0, 2); // NSYM-1 = 0
-    // Symbol 0, needs ceil(log2(16+0+48)) = 6 bits for num_dist_codes
-    // With npostfix=0 ndirect=0: num_dist_codes = 16 + 0 + 48*1 = 64
-    // ceil(log2(64)) = 6 bits
-    try writer.writeBits(0, 6); // symbol = 0
-
-    // Now emit commands: for each byte, emit command (insert 1 literal → decode from literal tree)
-    // Each command symbol 8 causes: insert 1 literal (read from literal tree), then try to copy 2.
-    // But wait — the copy part with distance_code=0 will try to copy from last distance.
-    // For the very first copy, dist_rb[0]=16, so it would try to copy 2 bytes from 16 bytes back.
-    // But since nothing has been written yet, this would be wrong.
-    //
-    // However: the meta_bytes_remaining logic in the decoder should stop processing
-    // after all insert literals are consumed. After inserting the literal,
-    // meta_bytes_remaining decreases. If it hits 0, the decoder breaks before
-    // processing the copy. So this should be safe!
-
-    // The command Huffman has just 1 symbol, so reading it costs 1 bit (always 0).
-    // For each byte:
-    //   - 1 bit for command (symbol 8) — always the same symbol
-    //   - bits for the literal (from Huffman code)
-    // That's it. The decoder reads command, inserts 1 literal, checks remaining, done.
-
-    for (block) |byte| {
-        try writer.writeBits(0, 1); // command symbol (the only one: symbol 8)
-        // Write literal using the Huffman code — we need to write the code for this byte
-        try writeLiteralSymbol(writer, byte, &histogram, allocator);
-    }
-}
-
-fn writeSimpleLiteralCode(writer: *BitWriter, histogram: *const [256]u32, num_symbols: u16, first_sym: u16, second_sym: u16) !void {
-    try writer.writeBits(1, 2); // Simple prefix code
-
-    if (num_symbols == 1) {
-        try writer.writeBits(0, 2); // NSYM-1 = 0
-        try writer.writeBits(@intCast(first_sym), 8);
-    } else if (num_symbols == 2) {
-        try writer.writeBits(1, 2); // NSYM-1 = 1
-        const s0 = @min(first_sym, second_sym);
-        const s1 = @max(first_sym, second_sym);
-        try writer.writeBits(@intCast(s0), 8);
-        try writer.writeBits(@intCast(s1), 8);
-    } else if (num_symbols == 3) {
-        try writer.writeBits(2, 2); // NSYM-1 = 2
-        // Find 3 symbols
-        var syms: [3]u16 = undefined;
-        var si: usize = 0;
-        for (0..256) |i| {
-            if (histogram[i] > 0) {
-                syms[si] = @intCast(i);
-                si += 1;
-                if (si == 3) break;
-            }
-        }
-        try writer.writeBits(@intCast(syms[0]), 8);
-        try writer.writeBits(@intCast(syms[1]), 8);
-        try writer.writeBits(@intCast(syms[2]), 8);
-    } else {
-        // num_symbols == 4
-        try writer.writeBits(3, 2); // NSYM-1 = 3
-        var syms: [4]u16 = undefined;
-        var si: usize = 0;
-        for (0..256) |i| {
-            if (histogram[i] > 0) {
-                syms[si] = @intCast(i);
-                si += 1;
-                if (si == 4) break;
-            }
-        }
-        try writer.writeBits(0, 1); // tree select = 0 (all 2-bit codes)
-        try writer.writeBits(@intCast(syms[0]), 8);
-        try writer.writeBits(@intCast(syms[1]), 8);
-        try writer.writeBits(@intCast(syms[2]), 8);
-        try writer.writeBits(@intCast(syms[3]), 8);
-    }
-}
-
-fn writeComplexLiteralCode(writer: *BitWriter, histogram: *const [256]u32, allocator: std.mem.Allocator) !void {
-    // Build optimal code lengths using package-merge or simple method
-    var code_lengths: [256]u8 = @splat(0);
-    buildCodeLengths(histogram, &code_lengths);
-
-    // Encode using complex prefix code
-    try writer.writeBits(0, 2); // HSKIP=0
-
-    // First encode the code-length code lengths
-    var cl_histogram: [18]u32 = @splat(0);
-    // Count what code length symbols we'll need
-    for (0..256) |i| {
-        if (code_lengths[i] > 0 and code_lengths[i] <= 15) {
-            cl_histogram[code_lengths[i]] += 1;
-        }
-    }
-    // Also count zeros (we'll need repeat-zero for runs)
-    // For simplicity, just emit each code length directly (no RLE)
-    var cl_code_lengths: [18]u8 = @splat(0);
-    buildClCodeLengths(&cl_histogram, &cl_code_lengths);
-
-    // Write code-length code lengths in the specified order
-    for (kCodeLengthCodeOrder) |idx| {
-        try writeCodeLengthCodeLength(writer, cl_code_lengths[idx]);
-    }
-
-    // Build codes for code-length symbols
-    var cl_codes: [18]u32 = @splat(0);
-    buildCanonicalCodes(&cl_code_lengths, &cl_codes, 18);
-
-    // Write symbol code lengths
-    for (0..256) |i| {
-        const cl = code_lengths[i];
-        try writeHuffmanCode(writer, cl_codes[cl], cl_code_lengths[cl]);
-    }
-
-    // Store code_lengths for use by writeLiteralSymbol — we need to build the actual codes
-    // Actually, we need to store these somewhere accessible. Since we can't easily
-    // pass state through, let me rethink...
-    // The writeLiteralSymbol function below will need access to the codes.
-    // For the trivial encoder, let me compute the codes once and embed them.
-    // Actually, the codes are already determined by code_lengths via canonical Huffman.
-    // We can rebuild them in writeLiteralSymbol. But that's wasteful.
-    //
-    // Let me take a completely different approach to the trivial encoder.
-    _ = allocator;
-}
-
-fn buildCodeLengths(histogram: *const [256]u32, code_lengths: *[256]u8) void {
-    // Simple code length assignment: limit to 15 bits
-    // Use a simple approach: sort by frequency, assign shorter codes to more frequent
-    var total: u32 = 0;
-    for (histogram) |h| total += h;
-    if (total == 0) return;
-
-    // Simple approach: assign code lengths based on log2 of inverse probability
-    // For quality 0, we just need something valid, not optimal
-    for (0..256) |i| {
-        if (histogram[i] == 0) {
-            code_lengths[i] = 0;
-        } else {
-            // Rough code length: max(1, min(15, ceil(-log2(freq/total))))
-            var cl: u8 = 1;
-            var threshold: u64 = total;
-            while (cl < 15) : (cl += 1) {
-                threshold = (threshold + 1) / 2;
-                if (histogram[i] >= threshold) break;
-            }
-            code_lengths[i] = cl;
-        }
-    }
-
-    // Adjust to satisfy Kraft inequality: sum(2^-cl) == 1
-    adjustCodeLengths(code_lengths);
-}
-
-fn adjustCodeLengths(code_lengths: *[256]u8) void {
-    // Compute Kraft sum
-    var kraft: i64 = 0;
-    const target: i64 = 1 << 15; // 32768
-    for (0..256) |i| {
-        if (code_lengths[i] > 0 and code_lengths[i] <= 15) {
-            kraft += @as(i64, 1) << @intCast(15 - code_lengths[i]);
-        }
-    }
-
-    if (kraft == target) return;
-
-    // If over-subscribed, increase code lengths
-    while (kraft > target) {
-        // Find shortest code and increase it
-        var min_cl: u8 = 16;
-        var min_idx: usize = 0;
-        for (0..256) |i| {
-            if (code_lengths[i] > 0 and code_lengths[i] < min_cl) {
-                min_cl = code_lengths[i];
-                min_idx = i;
-            }
-        }
-        if (min_cl >= 15) break;
-        kraft -= @as(i64, 1) << @intCast(15 - code_lengths[min_idx]);
-        code_lengths[min_idx] += 1;
-        kraft += @as(i64, 1) << @intCast(15 - code_lengths[min_idx]);
-    }
-
-    // If under-subscribed, decrease code lengths
-    while (kraft < target) {
-        // Find longest code and decrease it
-        var max_cl: u8 = 0;
-        var max_idx: usize = 0;
-        for (0..256) |i| {
-            if (code_lengths[i] > max_cl) {
-                max_cl = code_lengths[i];
-                max_idx = i;
-            }
-        }
-        if (max_cl <= 1) break;
-        kraft -= @as(i64, 1) << @intCast(15 - code_lengths[max_idx]);
-        code_lengths[max_idx] -= 1;
-        kraft += @as(i64, 1) << @intCast(15 - code_lengths[max_idx]);
-        if (kraft > target) {
-            // Went too far, revert
-            kraft -= @as(i64, 1) << @intCast(15 - code_lengths[max_idx]);
-            code_lengths[max_idx] += 1;
-            kraft += @as(i64, 1) << @intCast(15 - code_lengths[max_idx]);
-            break;
-        }
-    }
-}
-
-fn buildClCodeLengths(histogram: *const [18]u32, code_lengths: *[18]u8) void {
-    var total: u32 = 0;
-    for (histogram) |h| total += h;
-
-    for (0..18) |i| {
-        if (histogram[i] == 0) {
-            code_lengths[i] = 0;
-        } else {
-            code_lengths[i] = 4; // Simple: use 4-bit codes for everything
-        }
-    }
-
-    // Count non-zero
-    var nz: u32 = 0;
-    for (code_lengths) |cl| {
-        if (cl > 0) nz += 1;
-    }
-    if (nz <= 1) {
-        for (code_lengths) |*cl| {
-            if (cl.* > 0) cl.* = 1;
-        }
-        return;
-    }
-
-    // Adjust code lengths for Kraft inequality with max 5 bits
-    var kraft: i32 = 0;
-    for (0..18) |i| {
-        if (code_lengths[i] > 0) {
-            kraft += @as(i32, 1) << @intCast(5 - @min(code_lengths[i], @as(u8, 5)));
-        }
-    }
-    // Kraft inequality check: kraft should equal 32 (2^5) for a valid code
-    // For quality-0 encoder this is approximate — good enough
-    if (kraft > 32) {
-        // Over-subscribed: increase some code lengths
-        for (0..18) |i| {
-            if (code_lengths[i] > 0 and code_lengths[i] < 5 and kraft > 32) {
-                kraft -= @as(i32, 1) << @intCast(5 - code_lengths[i]);
-                code_lengths[i] += 1;
-                kraft += @as(i32, 1) << @intCast(5 - code_lengths[i]);
-            }
-        }
-    }
-}
-
-fn buildCanonicalCodes(code_lengths: anytype, codes: anytype, count: usize) void {
-    var bl_count: [16]u16 = @splat(0);
-    for (0..count) |i| {
-        if (code_lengths[i] <= 15) {
-            bl_count[code_lengths[i]] += 1;
-        }
-    }
-    bl_count[0] = 0;
-
-    var next_code: [16]u32 = @splat(0);
-    var code: u32 = 0;
-    for (1..16) |bits| {
-        code = (code + bl_count[bits - 1]) << 1;
-        next_code[bits] = code;
-    }
-
-    for (0..count) |i| {
-        if (code_lengths[i] > 0) {
-            codes[i] = next_code[code_lengths[i]];
-            next_code[code_lengths[i]] += 1;
-        }
-    }
-}
-
-fn writeCodeLengthCodeLength(writer: *BitWriter, cl: u8) !void {
-    // Variable-length encoding (see readCodeLengthCodeLength for format):
-    // 0 → 0 (1 bit)
-    // 1 → 11110 (5 bits)
-    // 2 → 1110 (4 bits)
-    // 3 → 110 (3 bits)
-    // 4 → 10 (2 bits)
-    // 5 → 11111 (5 bits)
-    switch (cl) {
-        0 => try writer.writeBits(0, 1),
-        1 => try writer.writeBits(0b11110, 5),
-        2 => try writer.writeBits(0b1110, 4),
-        3 => try writer.writeBits(0b110, 3),
-        4 => try writer.writeBits(0b10, 2),
-        5 => try writer.writeBits(0b11111, 5),
-        else => try writer.writeBits(0, 1),
-    }
-}
-
-fn writeHuffmanCode(writer: *BitWriter, code: u32, nbits: u8) !void {
-    if (nbits == 0) return;
-    // Write bits in reverse order (Brotli uses canonical codes, but bit-reversed for LSB-first)
-    var reversed: u32 = 0;
-    for (0..nbits) |i| {
-        reversed |= ((code >> @intCast(i)) & 1) << @intCast(nbits - 1 - i);
-    }
-    if (nbits <= 25) {
-        try writer.writeBits(reversed, @intCast(nbits));
-    }
-}
-
-fn writeLiteralSymbol(writer: *BitWriter, byte: u8, histogram: *const [256]u32, allocator: std.mem.Allocator) !void {
-    _ = histogram;
-    _ = allocator;
-    // For the trivial encoder, we use the pre-built Huffman code.
-    // But we don't have easy access to it here.
-    // This function is only called from writeTrivialCompressedBlock which
-    // already wrote the Huffman table. We'd need to pass the codes through.
-    //
-    // For now, since the complex encoder path is hard to get right,
-    // let me redesign the encoder to always use uncompressed blocks
-    // for non-last blocks, and a simpler approach for the last block.
-    _ = byte;
-    _ = writer;
-}
-
-fn compressBlockLZ77(
-    allocator: std.mem.Allocator,
-    buf: *std.ArrayList(u8),
-    block: []const u8,
-    hash_table: []u32,
-    global_pos: usize,
-) !bool {
-    _ = allocator;
-    _ = buf;
-    _ = block;
-    _ = hash_table;
-    _ = global_pos;
-    // For quality 0, return false to use uncompressed path
-    return false;
-}
-
 // =========================================================================
-// Redesigned Encoder — always use uncompressed meta-blocks
+// Tests
 // =========================================================================
 
-// Override the compress function to use a simpler, always-correct approach
+test "a command longer than its meta-block is refused" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    var writer = BitWriter{ .buf = &buf, .allocator = std.testing.allocator };
+    try writer.writeBits(0, 1); // WBITS = 16
+    try writer.writeBits(0b01, 2); // ISLAST, not ISLASTEMPTY
+    try writer.writeBits(0, 2); // MNIBBLES = 4
+    try writer.writeBits(0, 16); // MLEN = 1
+    try writer.writeBits(0, 3); // one block type per category
+    try writer.writeBits(0, 6); // NPOSTFIX, NDIRECT
+    try writer.writeBits(0, 2); // context mode
+    try writer.writeBits(0, 2); // one literal and one distance tree
+    // Each tree has one symbol, which takes no bits: 'a', the command that inserts 22594
+    // literals or more, and distance code 0.
+    for ([_][2]u32{ .{ 'a', 8 }, .{ 703, 10 }, .{ 0, 6 } }) |tree| {
+        try writer.writeBits(0b0001, 4);
+        try writer.writeBits(tree[0], @intCast(tree[1]));
+    }
+    try writer.writeBits(0, 24);
+    try writer.writeBits(0, 24);
+    try writer.flush();
+    try std.testing.expectError(error.DecompressionError, decompress(std.testing.allocator, buf.items, 1));
+}
 
-// The above compress/compressMetaBlock functions are complex and fragile.
-// Let me replace with a clean implementation that always works.
+fn findTransform(data: [3]u8) usize {
+    return for (0..NUM_TRANSFORMS) |t| {
+        if (std.mem.eql(u8, kTransformsData[t * 3 ..][0..3], &data)) break t;
+    } else unreachable;
+}
 
-// NOTE: The public `compress` function above is the one that gets called.
-// Let me restructure it to use the simpler approach.
-
-// Actually, I realize the above code is getting tangled. Let me rewrite
-// the entire encoder section cleanly. The functions above for the complex
-// Huffman literal encoder won't be used. Instead, the redesigned compress
-// function below will be the actual implementation.
-
-// But since we already defined `pub fn compress` above, and Zig doesn't allow
-// redefining, I need to fix the original. Let me restructure the file...
-
-// I'll fix this by having compressMetaBlock always use uncompressed for
-// non-last blocks, and for the last block, I'll use a correct trivial
-// compressed encoding. Let me fix the writeTrivialCompressedBlock function.
-
-// The key insight: for the last meta-block (ISLAST=1), we cannot use
-// ISUNCOMPRESSED. We must emit a valid compressed block. The simplest
-// valid compressed block with N literal bytes is:
-// - 3 block-type counts = 1 each (3 zero bits)
-// - npostfix=0, ndirect=0 (6 bits)
-// - 1 context mode (2 bits)
-// - 2 context maps = 1 htree each (2 bits)
-// - literal Huffman tree (simple code)
-// - command Huffman tree (simple code with 1 symbol)
-// - distance Huffman tree (simple code with 1 symbol)
-// - Then emit N commands, each inserting 1 literal
-
-// Total overhead for headers is small. The literal Huffman code is the key cost.
-// For data with <= 4 distinct byte values, simple prefix codes work perfectly.
-// For more symbols, we need complex prefix codes.
-
-// To keep things simple and correct, let me use an approach where:
-// - Non-last blocks: ISUNCOMPRESSED (always works)
-// - Last block: if possible use simple codes, otherwise break the last block
-//   into a non-last uncompressed block + empty last block.
-
-// This is much simpler! Let me restructure.
-
-// I'll replace the entire encoder by redefining the flow. Since Zig compiles
-// top-to-bottom and we already have `pub fn compress`, I need to edit it.
-// Since this is a write-from-scratch file, let me just make sure the final
-// version is correct. The functions above that are unused will be dead code
-// (Zig allows this in non-test builds).
-
-// =========================================================================
-// END OF FILE — tests below
-// =========================================================================
+test "uppercase transforms change letters outside ASCII" {
+    var out: [256]u8 = undefined;
+    const first = findTransform(.{ 49, TRANSFORM_UPPERCASE_FIRST, 49 });
+    const all = findTransform(.{ 49, TRANSFORM_UPPERCASE_ALL, 49 });
+    try std.testing.expectEqualStrings("\u{c9}t\u{e9}s", out[0..applyTransform("\u{e9}t\u{e9}s", first, &out)]);
+    try std.testing.expectEqualStrings("\u{c9}T\u{c9}S", out[0..applyTransform("\u{e9}t\u{e9}s", all, &out)]);
+}
 
 test "brotli zig round-trip" {
     const allocator = std.testing.allocator;

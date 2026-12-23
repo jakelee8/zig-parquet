@@ -7,7 +7,6 @@
 const std = @import("std");
 const parquet = @import("parquet");
 const helpers = @import("../helpers.zig");
-const cat = @import("cat.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, column_names: []const []const u8) !void {
     var stdout_buf: [8192]u8 = undefined;
@@ -32,20 +31,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
     };
     defer reader.deinit();
 
-    const schema = reader.getSchema();
-    const num_columns = helpers.countLeafColumns(schema);
+    const leaves = try parquet.format.leafColumns(allocator, reader.getSchema());
+    defer allocator.free(leaves);
 
     if (column_names.len == 0) {
-        try printAllColumnsSummary(stdout, &reader, schema, num_columns, allocator);
+        try printAllColumnsSummary(stdout, &reader, leaves);
     } else {
         for (column_names, 0..) |name, i| {
-            const col_idx = helpers.findColumnIndex(schema, name) orelse {
+            const leaf = for (leaves) |leaf| {
+                if (std.mem.eql(u8, leaf.element.name, name)) break leaf;
+            } else {
                 try stderr.print("Error: Column '{s}' not found\n", .{name});
                 try stderr.flush();
                 std.process.exit(1);
             };
 
-            try printColumnDetail(stdout, &reader, schema, col_idx, allocator);
+            try printColumnDetail(stdout, &reader, leaf);
 
             if (i + 1 < column_names.len) {
                 try stdout.writeAll("\n");
@@ -59,21 +60,15 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
 fn printAllColumnsSummary(
     stdout: *std.Io.Writer,
     reader: *parquet.DynamicReader,
-    schema: []const parquet.format.SchemaElement,
-    num_columns: usize,
-    allocator: std.mem.Allocator,
+    leaves: []const parquet.format.ColumnInfo,
 ) !void {
-    const col_names = cat.getTopLevelColumnNames(allocator, reader.getSchema()) catch &.{};
-    defer allocator.free(col_names);
-
     var logical_type_buf: [64]u8 = undefined;
 
-    for (0..num_columns) |col_idx| {
-        const elem = helpers.getLeafElement(schema, col_idx) orelse continue;
-        const col_name = if (col_idx < col_names.len) col_names[col_idx] else "?";
+    for (leaves, 0..) |leaf, col_idx| {
+        const elem = leaf.element;
 
         try stdout.print("{f}: {s}", .{
-            helpers.text(col_name),
+            helpers.text(elem.name),
             helpers.physicalTypeToString(elem.type_.?),
         });
 
@@ -121,19 +116,13 @@ fn printAllColumnsSummary(
 fn printColumnDetail(
     stdout: *std.Io.Writer,
     reader: *parquet.DynamicReader,
-    schema: []const parquet.format.SchemaElement,
-    col_idx: usize,
-    allocator: std.mem.Allocator,
+    leaf: parquet.format.ColumnInfo,
 ) !void {
-    const col_names = cat.getTopLevelColumnNames(allocator, reader.getSchema()) catch &.{};
-    defer allocator.free(col_names);
-
-    const elem = helpers.getLeafElement(schema, col_idx) orelse return;
-    const col_name = if (col_idx < col_names.len) col_names[col_idx] else "?";
+    const elem = leaf.element;
 
     var logical_type_buf: [64]u8 = undefined;
 
-    try stdout.print("Column: {f}\n", .{helpers.text(col_name)});
+    try stdout.print("Column: {f}\n", .{helpers.text(elem.name)});
     try stdout.print("  Physical type: {s}\n", .{helpers.physicalTypeToString(elem.type_.?)});
     if (elem.logical_type) |lt| {
         try stdout.print("  Logical type:  {f}\n", .{helpers.text(lt.toDetailedString(&logical_type_buf))});
@@ -147,8 +136,8 @@ fn printColumnDetail(
 
     // Per-row-group detail
     for (reader.metadata.row_groups, 0..) |rg, rg_idx| {
-        if (col_idx >= rg.columns.len) continue;
-        const meta = rg.columns[col_idx].meta_data orelse continue;
+        if (leaf.column_index >= rg.columns.len) continue;
+        const meta = rg.columns[leaf.column_index].meta_data orelse continue;
 
         try stdout.print("\n  Row Group {}:\n", .{rg_idx});
 

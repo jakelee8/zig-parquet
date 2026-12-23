@@ -70,6 +70,24 @@ pub fn getColumnInfo(schema: []const SchemaElement, column_index: usize) ?Column
     return state.result;
 }
 
+/// `getColumnInfo` of every leaf column for which it is not null, in one walk of the schema.
+/// The caller frees the slice.
+pub fn leafColumns(allocator: std.mem.Allocator, schema: []const SchemaElement) error{OutOfMemory}![]ColumnInfo {
+    var count: usize = 0;
+    for (schema) |elem| count += @intFromBool(isLeaf(elem));
+    if (count == 0) return &.{};
+    // A schema whose root is itself the leaf has no children to walk.
+    if (schema[0].num_children == null) {
+        const root = getColumnInfo(schema, 0) orelse return &.{};
+        return allocator.dupe(ColumnInfo, &.{root});
+    }
+    var leaves: std.ArrayList(ColumnInfo) = try .initCapacity(allocator, count);
+    errdefer leaves.deinit(allocator);
+    var state: TraversalState = .{ .schema = schema, .target_leaf_index = std.math.maxInt(usize), .leaves = &leaves };
+    _ = traverseChildren(&state, 1, safe.cast(schema[0].num_children.?) catch 0, 0, 0, 0);
+    return leaves.toOwnedSlice(allocator);
+}
+
 /// Compute max definition level for a column by its index
 pub fn maxDefinitionLevel(schema: []const SchemaElement, column_index: usize) u8 {
     if (getColumnInfo(schema, column_index)) |info| {
@@ -132,6 +150,8 @@ const TraversalState = struct {
     target_leaf_index: usize,
     current_leaf_index: usize = 0,
     result: ?ColumnInfo = null,
+    /// Takes each leaf passed; it has room for all of them.
+    leaves: ?*std.ArrayList(ColumnInfo) = null,
 };
 
 /// Groups nested deeper than this end the traversal (see `schema_tree.max_schema_depth`).
@@ -162,14 +182,14 @@ fn traverseChildren(
 
         if (isLeaf(elem)) {
             // This is a leaf column
-            if (state.current_leaf_index == state.target_leaf_index) {
-                state.result = ColumnInfo{
-                    .element = elem,
-                    .max_def_level = def_level,
-                    .max_rep_level = rep_level,
-                    .column_index = state.current_leaf_index,
-                };
-            }
+            const info: ColumnInfo = .{
+                .element = elem,
+                .max_def_level = def_level,
+                .max_rep_level = rep_level,
+                .column_index = state.current_leaf_index,
+            };
+            if (state.leaves) |leaves| leaves.appendAssumeCapacity(info);
+            if (state.current_leaf_index == state.target_leaf_index) state.result = info;
             state.current_leaf_index += 1;
             idx += 1;
         } else if (elem.num_children) |nc| {
@@ -198,6 +218,33 @@ fn levelContribution(rep_type: ?RepetitionType, for_definition: bool) u8 {
 // =============================================================================
 // Tests
 // =============================================================================
+
+test "leafColumns gives what getColumnInfo gives for every leaf" {
+    const allocator = std.testing.allocator;
+    const nested = [_]SchemaElement{
+        .{ .name = "root", .num_children = 3 },
+        .{ .name = "a", .type_ = .int32, .repetition_type = .optional },
+        .{ .name = "l", .num_children = 1, .repetition_type = .optional },
+        .{ .name = "list", .num_children = 2, .repetition_type = .repeated },
+        .{ .name = "x", .type_ = .int64, .repetition_type = .optional },
+        .{ .name = "y", .type_ = .double, .repetition_type = .required },
+        .{ .name = "b", .type_ = .byte_array, .repetition_type = .required },
+    };
+    // A chain deeper than the walk goes, between two leaves.
+    var deep: [max_traversal_depth + 5]SchemaElement = @splat(.{ .name = "g", .num_children = 1, .repetition_type = .required });
+    deep[0].num_children = 3;
+    deep[1] = nested[1];
+    deep[deep.len - 2] = nested[1];
+    deep[deep.len - 1] = nested[1];
+    for ([_][]const SchemaElement{ &nested, &deep, nested[1..2], &.{} }) |schema| {
+        const leaves = try leafColumns(allocator, schema);
+        defer allocator.free(leaves);
+        for (leaves, 0..) |leaf, i| {
+            try std.testing.expectEqualDeep(getColumnInfo(schema, i).?, leaf);
+        }
+        try std.testing.expectEqual(null, getColumnInfo(schema, leaves.len));
+    }
+}
 
 test "computeBitWidth" {
     try std.testing.expectEqual(@as(u5, 0), computeBitWidth(0));

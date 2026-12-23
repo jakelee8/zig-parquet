@@ -31,13 +31,12 @@ const HASH_SIZE: usize = 1 << HASH_LOG;
 pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     // LZ4 worst case: inputSize + (inputSize / 255) + 16
     const max_out = data.len + (data.len / 255) + 16;
-    var dst = allocator.alloc(u8, if (max_out < 1) 1 else max_out) catch return error.OutOfMemory;
+    const dst = allocator.alloc(u8, max_out) catch return error.OutOfMemory;
     errdefer allocator.free(dst);
 
     const written = lz4CompressBlock(data, dst);
 
-    const result = allocator.realloc(dst, written) catch return dst[0..written];
-    return result;
+    return allocator.realloc(dst, written) catch return error.OutOfMemory;
 }
 
 /// Decompress LZ4 raw block format (pure Zig)
@@ -52,11 +51,8 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
     const written = lz4DecompressBlock(compressed, dst) catch return error.DecompressionError;
 
-    if (written < uncompressed_size) {
-        return allocator.realloc(dst, written) catch return error.OutOfMemory;
-    }
-
-    return dst;
+    // `uncompressed_size` bounds the output; some files declare more than the data holds.
+    return allocator.realloc(dst, written) catch return error.OutOfMemory;
 }
 
 // =========================================================================
@@ -74,20 +70,12 @@ fn lz4DecompressBlock(src: []const u8, dst: []u8) error{DecompressionError}!usiz
 
         // Decode literal length
         var lit_len: usize = token >> ML_BITS;
-        if (lit_len == 15) {
-            while (true) {
-                if (sp >= src.len) return error.DecompressionError;
-                const extra = src[sp];
-                sp += 1;
-                lit_len += extra;
-                if (extra != 255) break;
-            }
-        }
+        if (lit_len == 15) lit_len += try readLengthExtension(src, &sp, dst.len);
 
         // Copy literals
         if (lit_len > 0) {
-            if (sp + lit_len > src.len) return error.DecompressionError;
-            if (dp + lit_len > dst.len) return error.DecompressionError;
+            if (lit_len > src.len - sp) return error.DecompressionError;
+            if (lit_len > dst.len - dp) return error.DecompressionError;
             @memcpy(dst[dp..][0..lit_len], src[sp..][0..lit_len]);
             sp += lit_len;
             dp += lit_len;
@@ -106,18 +94,10 @@ fn lz4DecompressBlock(src: []const u8, dst: []u8) error{DecompressionError}!usiz
 
         // Decode match length
         var match_len: usize = (token & ML_MASK) + MINMATCH;
-        if ((token & ML_MASK) == ML_MASK) {
-            while (true) {
-                if (sp >= src.len) return error.DecompressionError;
-                const extra = src[sp];
-                sp += 1;
-                match_len += extra;
-                if (extra != 255) break;
-            }
-        }
+        if ((token & ML_MASK) == ML_MASK) match_len += try readLengthExtension(src, &sp, dst.len);
 
         // Copy match (handle overlapping copies)
-        if (dp + match_len > dst.len) return error.DecompressionError;
+        if (match_len > dst.len - dp) return error.DecompressionError;
         const match_pos = dp - offset;
         if (offset >= match_len) {
             @memcpy(dst[dp..][0..match_len], dst[match_pos..][0..match_len]);
@@ -130,6 +110,21 @@ fn lz4DecompressBlock(src: []const u8, dst: []u8) error{DecompressionError}!usiz
     }
 
     return dp;
+}
+
+/// The sum of the length bytes at `src[sp.*..]`, up to and including the first that is not 255.
+/// A length above `max`, which cannot fit the output, is an error; the check keeps the sum in
+/// range where `usize` has 32 bits.
+fn readLengthExtension(src: []const u8, sp: *usize, max: usize) error{DecompressionError}!usize {
+    var len: usize = 0;
+    while (true) {
+        if (sp.* >= src.len) return error.DecompressionError;
+        const extra = src[sp.*];
+        sp.* += 1;
+        if (extra > max - len) return error.DecompressionError;
+        len += extra;
+        if (extra != 255) return len;
+    }
 }
 
 // =========================================================================

@@ -10,7 +10,7 @@ zig-parquet supports all major Parquet compression codecs. Codecs are individual
 | gzip | Pure Zig | zlib 1.3.1 | Zig: level-9 deflate compressor + stdlib decompressor |
 | snappy | Pure Zig | snappy 1.2.2 (C++) | Full Snappy block format |
 | lz4 | Pure Zig | lz4 1.10.0 | Full LZ4 raw block format |
-| brotli | Pure Zig | brotli 1.2.0 | Zig: quality-0 compressor + full RFC 7932 decompressor; C: quality 11 |
+| brotli | Pure Zig | brotli 1.2.0 | Zig: stores data uncompressed, full RFC 7932 decompressor; C: quality 11 |
 
 ## Build Sizes
 
@@ -173,11 +173,11 @@ Cross-implementation tests validate interoperability between C libLZ4 and the Zi
 
 Pure Zig implementation of Brotli (RFC 7932) with no C dependencies.
 
-**Compressor** -- targets quality 0 (one-pass):
-- Uncompressed meta-block encoding (valid Brotli bitstream, no LZ77 compression)
-- Multi-block support (blocks up to 64KB)
+**Compressor** -- stores the data uncompressed:
+- Meta-blocks of up to 64KB with ISUNCOMPRESSED set, which every decoder reads
+- The output is a few bytes larger than the input
 
-**Why quality 0:** The C backend (`-Dcodecs=c-brotli`) compresses at quality 11 (maximum). A quality-11 encoder is ~25,000 lines of C (Zopfli-style optimal parsing, binary tree hashers, block splitting, context modeling) — larger than all other Zig codecs combined. Quality 0 is a self-contained ~500-line one-pass encoder that produces valid streams any decoder can read. Compression ratios are reasonable for typical Parquet data, trailing quality 11 by 4–10 percentage points (e.g., timestamps: 50% vs 40%, dictionary indices: 30% vs 21%). Users needing maximum compression can use the C backend (`-Dcodecs=c-brotli`); the Zig backend is for environments where no-C-dependency matters more than ratio.
+For smaller files, use the C backend (`-Dcodecs=c-brotli`), which compresses at quality 11, or another codec. `ROADMAP.md` lists a compressing encoder.
 
 **Decompressor** -- full RFC 7932 decoder handling all Brotli features:
 - All block types (uncompressed, compressed, metadata)
@@ -198,7 +198,7 @@ Pure Zig implementation of gzip (RFC 1952) with deflate compression (RFC 1951) a
 - Lazy LZ77 matching with hash chains (max_chain=4096, good_length=32)
 - RLE-encoded tree descriptors per RFC 1951
 
-**Decompressor** -- uses `std.compress.flate` from Zig's standard library. Handles all compression levels.
+**Decompressor** -- uses `std.compress.flate` from Zig's standard library and checks each member's CRC-32 and length. Handles all compression levels.
 
 Cross-implementation tests validate interoperability between C zlib and the Zig implementation. Build with `-Dcodecs=c-gzip,gzip` to enable them.
 
@@ -215,7 +215,7 @@ Pure Zig implementation with no C dependencies.
 
 **Why level 1:** Zstd level 1 already delivers strong compression on Parquet's columnar data — repetitive values, run-length patterns, and dictionary-encoded columns compress well even with greedy matching. Level 1 is the default for Apache Arrow's C++ and Go Parquet writers (DuckDB and Spark default to level 3). Higher levels add Huffman-coded literals, optimal parsing, and longer match searches for diminishing returns on typical Parquet pages.
 
-**Decompressor** -- uses `std.compress.zstd` from Zig's standard library. Handles all compression levels.
+**Decompressor** -- uses `std.compress.zstd` from Zig's standard library. Handles all compression levels and window sizes, and checks a frame's checksum when it has one.
 
 ### Testing
 

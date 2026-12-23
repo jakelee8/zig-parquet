@@ -137,7 +137,9 @@ pub fn compress(
     }
 }
 
-/// Decompress data based on the codec
+/// Decompress data based on the codec. Data that holds more than `uncompressed_size`
+/// bytes returns `error.DecompressionError`. The Zig codecs return data that holds fewer as it
+/// is, because some files declare too much; the C codecs refuse it.
 pub fn decompress(
     allocator: std.mem.Allocator,
     compressed: []const u8,

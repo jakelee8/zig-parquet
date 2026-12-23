@@ -42,4 +42,6 @@ test {
     _ = @import("writer_options_test.zig");
     _ = @import("corrupt_read_test.zig");
     _ = @import("malformed_input_test.zig");
+    _ = @import("codec_edge_test.zig");
+    _ = @import("unsigned_test.zig");
 }

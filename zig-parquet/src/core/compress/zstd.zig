@@ -456,10 +456,10 @@ fn encodeBlock(allocator: std.mem.Allocator, src: []const u8) Error!?[]u8 {
         return null;
     }
 
-    const result = allocator.realloc(block_buf, out_pos) catch {
-        return block_buf[0..out_pos];
+    return allocator.realloc(block_buf, out_pos) catch {
+        allocator.free(block_buf);
+        return error.OutOfMemory;
     };
-    return result;
 }
 
 fn encodeSequences(sequences: []const Sequence, bitstream_buf: []u8) ?usize {
@@ -596,10 +596,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     }
 
     // Resize to actual size
-    const result = allocator.realloc(frame_buf, pos) catch {
-        return frame_buf[0..pos];
-    };
-    return result;
+    return allocator.realloc(frame_buf, pos) catch return error.OutOfMemory;
 }
 
 fn writeFrameHeader(dst: []u8, content_size: usize) usize {
@@ -646,35 +643,51 @@ fn writeBlockHeader(dst: []u8, size: usize, block_type: u2, is_last: bool) void 
 // Decompression (pure Zig via std.compress.zstd)
 // =========================================================================
 
+/// Bytes from the start of a frame to its Frame_Header_Descriptor.
+const descriptor_offset = 4;
+const content_checksum_flag: u8 = 1 << 2;
+
+/// Decompress a page of zstd frames that hold at most `uncompressed_size` bytes together.
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
     if (compressed.len == 0) return error.DecompressionError;
 
-    var out: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(allocator, uncompressed_size) catch return error.OutOfMemory;
+    // std's decoder asks for room for a whole block, however few bytes the block holds. With
+    // that room past the output, the writer never grows.
+    const capacity = std.math.add(usize, uncompressed_size, BLOCK_SIZE_MAX) catch return error.OutOfMemory;
+    var out: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(allocator, capacity) catch return error.OutOfMemory;
     errdefer out.deinit();
 
     var in: std.Io.Reader = .fixed(compressed);
-    var zstd_stream: std.compress.zstd.Decompress = .init(&in, &.{}, .{});
+    // The writer keeps all output, so each frame can use a window of any size.
+    var stream: zstd_lib.Decompress = .init(&in, &.{}, .{ .window_len = std.math.maxInt(u32) });
 
-    _ = try streamAtMost(&zstd_stream.reader, &out.writer, uncompressed_size);
-
-    return out.toOwnedSlice() catch return error.OutOfMemory;
-}
-
-/// Streams `r` into `w` until the end of the stream, or until more than `max` bytes would be
-/// written: then `error.DecompressionError`. A page's output is bounded by its declared
-/// uncompressed size, so a damaged or hostile stream cannot grow it without limit.
-fn streamAtMost(r: *std.Io.Reader, w: *std.Io.Writer, max: usize) Error!usize {
-    var total: usize = 0;
+    var frame_start: usize = 0;
+    var has_checksum = false;
     while (true) {
-        // One byte past `max` tells a stream that is too long from one that ends at `max`.
-        const room = (max - total) +| 1;
-        const n = r.stream(w, .limited(room)) catch |e| switch (e) {
-            error.EndOfStream => return total,
+        if (stream.state == .new_frame) {
+            frame_start = out.written().len;
+            const frame = compressed[in.seek..];
+            has_checksum = frame.len > descriptor_offset and
+                std.mem.readInt(u32, frame[0..4], .little) == ZSTD_MAGIC and
+                frame[descriptor_offset] & content_checksum_flag != 0;
+        }
+        // One byte past the declared size tells a stream that is too long from one that ends
+        // there. A damaged or hostile stream cannot grow the output past one block more.
+        const room = uncompressed_size - out.written().len + 1;
+        _ = stream.reader.stream(&out.writer, .limited(room)) catch |e| switch (e) {
+            error.EndOfStream => break,
             else => return error.DecompressionError,
         };
-        total += n;
-        if (total > max) return error.DecompressionError;
+        if (out.written().len > uncompressed_size) return error.DecompressionError;
+        if (has_checksum and stream.state == .new_frame) {
+            // std's decoder reads the checksum, the frame's last 4 bytes, without checking it.
+            const expected = std.mem.readInt(u32, compressed[in.seek - 4 ..][0..4], .little);
+            const actual: u32 = @truncate(std.hash.XxHash64.hash(0, out.written()[frame_start..]));
+            if (actual != expected) return error.DecompressionError;
+        }
     }
+    // `uncompressed_size` bounds the output; some files declare more than the data holds.
+    return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
 // =========================================================================

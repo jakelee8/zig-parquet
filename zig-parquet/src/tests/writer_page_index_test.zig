@@ -548,8 +548,8 @@ test "writer page index: nested leaf with a value of another type is an error" {
         try writer.appendNestedValue(0, .{ .int32_val = 1 });
         try writer.appendNestedValue(0, .{ .int64_val = 2 });
         try writer.endList(0);
-        try writer.addRow();
-        try std.testing.expectError(error.InvalidData, writer.close());
+        try std.testing.expectError(error.InvalidData, writer.addRow());
+        try writer.close();
     }
 
     // Typed Writer: the same through writeNestedColumn.

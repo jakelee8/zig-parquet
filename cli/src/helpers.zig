@@ -286,32 +286,3 @@ pub fn countLeafColumns(schema: []const parquet.format.SchemaElement) usize {
     }
     return count;
 }
-
-/// Find the leaf column index for a given column name. Returns null if not found.
-pub fn findColumnIndex(schema: []const parquet.format.SchemaElement, name: []const u8) ?usize {
-    var leaf_idx: usize = 0;
-    for (schema) |elem| {
-        if (elem.type_ != null and elem.num_children == null) {
-            if (std.mem.eql(u8, elem.name, name)) {
-                return leaf_idx;
-            }
-            leaf_idx += 1;
-        }
-    }
-    return null;
-}
-
-/// Get schema element for a leaf column by index.
-pub fn getLeafElement(schema: []const parquet.format.SchemaElement, column_index: usize) ?parquet.format.SchemaElement {
-    var leaf_idx: usize = 0;
-    for (schema) |elem| {
-        if (elem.type_ != null and elem.num_children == null) {
-            if (leaf_idx == column_index) {
-                return elem;
-            }
-            leaf_idx += 1;
-        }
-    }
-    return null;
-}
-

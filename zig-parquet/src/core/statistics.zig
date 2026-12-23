@@ -84,10 +84,16 @@ pub fn StatisticsBuilder(comptime T: type) type {
                 return null;
             }
 
-            const min_bytes = try encodeValue(allocator, self.min.?);
+            // A zero bound stands for both zeros, which compare equal here but not in every reader:
+            // the format has -0.0 as the minimum and +0.0 as the maximum.
+            const is_float = T == f32 or T == f64;
+            const min = if (is_float and self.min.? == 0) -0.0 else self.min.?;
+            const max = if (is_float and self.max.? == 0) 0.0 else self.max.?;
+
+            const min_bytes = try encodeValue(allocator, min);
             errdefer allocator.free(min_bytes);
 
-            const max_bytes = try encodeValue(allocator, self.max.?);
+            const max_bytes = try encodeValue(allocator, max);
             errdefer allocator.free(max_bytes);
 
             // Duplicate for deprecated fields (both point to same encoded value)

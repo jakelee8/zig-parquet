@@ -33,10 +33,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     }
 
     // Resize to actual compressed size
-    const resized = allocator.realloc(dst, safe.castTo(usize, compressed_size) catch return error.CompressionError) catch {
-        return dst[0..safe.castTo(usize, compressed_size) catch return error.CompressionError];
-    };
-    return resized;
+    return allocator.realloc(dst, safe.castTo(usize, compressed_size) catch return error.CompressionError) catch return error.OutOfMemory;
 }
 
 /// Decompress LZ4-compressed data (raw block format)

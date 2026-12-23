@@ -2644,10 +2644,9 @@ test "round-trip statistics fixed byte array logical types" {
             const stats = reader.getColumnStatistics(1, 0);
             try std.testing.expect(stats != null);
             const s = stats.?;
-            const min_bytes = s.getMinBytes().?;
-            const max_bytes = s.getMaxBytes().?;
-            try std.testing.expect(min_bytes.len >= 2);
-            try std.testing.expect(max_bytes.len >= 2);
+            // The writer compares bytes, which is not the numeric order of FLOAT16.
+            try std.testing.expectEqual(null, s.getMinBytes());
+            try std.testing.expectEqual(null, s.getMaxBytes());
             try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
         }
 

@@ -84,8 +84,14 @@ pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []con
 
     // Step 4: Validate each row group by reading all data
     var all_valid = true;
+    var all_read = true;
     for (0..num_row_groups) |rg_idx| {
         const num_rows = readRowGroup(allocator, &reader, rg_idx) catch |err| {
+            if (err == error.AllocationLimitExceeded) {
+                try stdout.print("  Row group {}: NOT CHECKED (larger than pqi reads at once)\n", .{rg_idx});
+                all_read = false;
+                continue;
+            }
             try stdout.print("  Row group {}: FAILED ({s})\n", .{ rg_idx, @errorName(err) });
             all_valid = false;
             continue;
@@ -93,14 +99,10 @@ pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []con
         try stdout.print("  Row group {}: OK ({} rows, {} columns)\n", .{ rg_idx, num_rows, num_columns });
     }
 
-    if (all_valid) {
-        try stdout.writeAll("Valid\n");
-        try stdout.flush();
-    } else {
-        try stdout.writeAll("Invalid\n");
-        try stdout.flush();
-        std.process.exit(1);
-    }
+    const verdict = if (!all_valid) "Invalid\n" else if (!all_read) "Incomplete: some row groups were not checked\n" else "Valid\n";
+    try stdout.writeAll(verdict);
+    try stdout.flush();
+    if (!all_valid or !all_read) std.process.exit(1);
 }
 
 /// Decodes every column of a row group and returns its number of rows. A column with another

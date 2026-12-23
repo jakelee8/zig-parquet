@@ -40,10 +40,7 @@ pub fn compressWithLevel(allocator: std.mem.Allocator, data: []const u8, level: 
         return error.CompressionError;
     }
 
-    const resized = allocator.realloc(dst, result) catch {
-        return dst[0..result];
-    };
-    return resized;
+    return allocator.realloc(dst, result) catch return error.OutOfMemory;
 }
 
 /// Decompress zstd-compressed data

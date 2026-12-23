@@ -37,6 +37,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("Row groups: {}\n", .{num_row_groups});
     std.debug.print("Total duration: {d:.1} seconds\n", .{@as(f64, @floatFromInt(total_rows)) / 250.0});
 
+    if (num_row_groups == 0) return error.NoRowGroups;
     var prng = std.Random.DefaultPrng.init(@intCast(std.Io.Timestamp.now(io, .awake).nanoseconds));
     const random = prng.random();
     const row_group_idx = random.intRangeAtMost(usize, 0, num_row_groups - 1);
