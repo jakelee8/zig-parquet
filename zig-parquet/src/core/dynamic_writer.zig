@@ -609,8 +609,65 @@ pub const DynamicWriter = struct {
     pub fn setValue(self: *DynamicWriter, col: usize, val: Value) DynamicWriterError!void {
         if (!self.began) return error.InvalidState;
         if (col >= self.num_columns) return error.InvalidArgument;
+        // `addRow` checks nested columns, whose values can also come from the builders.
+        if (self.column_types[col].toPhysicalType()) |physical| {
+            if (if (val == .null_val) self.column_required[col] else !leafFits(physical, self.column_type_lengths[col], val))
+                return error.InvalidArgument;
+        }
         self.current_row[col] = val;
         self.row_set[col] = true;
+    }
+
+    /// Whether a non-null value can be written to a leaf column.
+    fn leafFits(physical: format.PhysicalType, type_length: ?i32, val: Value) bool {
+        return switch (physical) {
+            .boolean => val == .bool_val,
+            .int32 => val == .int32_val,
+            .int64 => val == .int64_val,
+            .float => val == .float_val,
+            .double => val == .double_val,
+            .byte_array => if (val.asBytes()) |b| b.len <= std.math.maxInt(i32) else false,
+            .fixed_len_byte_array => if (val.asBytes()) |b| type_length != null and b.len == type_length.? else false,
+            .int96 => false,
+        };
+    }
+
+    /// Whether `nested.flattenValue` and the column writer accept the value for `node`. A null
+    /// list or map without an optional node around it is written as empty.
+    fn nestedFits(node: *const SchemaNode, val: Value) bool {
+        const is_null = val == .null_val;
+        switch (node.*) {
+            .optional => |child| return is_null or nestedFits(child, val),
+            .list => |element| {
+                if (is_null) return true;
+                for (val.asList() orelse return false) |item| if (!nestedFits(element, item)) return false;
+                return true;
+            },
+            .map => |m| {
+                if (is_null) return true;
+                for (val.asMap() orelse return false) |entry| {
+                    if (!nestedFits(m.key, entry.key) or !nestedFits(m.value, entry.value)) return false;
+                }
+                return true;
+            },
+            .struct_ => |s| {
+                const fields: []const Value.FieldValue = if (is_null) &.{} else val.asStruct() orelse return false;
+                for (s.fields) |schema_field| {
+                    const field_val: Value = for (fields) |f| {
+                        if (std.mem.eql(u8, f.name, schema_field.name)) break f.value;
+                    } else .null_val;
+                    if (!nestedFits(schema_field.node, field_val)) return false;
+                }
+                return true;
+            },
+            .boolean => return leafFits(.boolean, null, val),
+            .int32 => return leafFits(.int32, null, val),
+            .int64 => return leafFits(.int64, null, val),
+            .float => return leafFits(.float, null, val),
+            .double => return leafFits(.double, null, val),
+            .byte_array => return leafFits(.byte_array, null, val),
+            .fixed_len_byte_array => |f| return if (val.asBytes()) |b| b.len == f.len else false,
+        }
     }
 
     // -- Nested value builders --
@@ -785,13 +842,18 @@ pub const DynamicWriter = struct {
 
     // -- Row finalization --
 
-    /// Adds the current row. A required column that is not set returns `error.InvalidArgument`;
-    /// the row then stays current and nothing is added.
+    /// Adds the current row. A required column that is not set returns `error.InvalidArgument`,
+    /// and a nested value that does not fit its column's schema `error.InvalidData`; the row
+    /// then stays current and nothing is added.
     pub fn addRow(self: *DynamicWriter) DynamicWriterError!void {
         if (!self.began) return error.InvalidState;
         // Nothing below fails, so the columns' buffers always hold the same number of rows.
         for (self.row_set, self.column_required) |set, required| {
             if (required and !set) return error.InvalidArgument;
+        }
+        for (self.row_set, self.column_schema_nodes, self.current_row) |set, maybe_node, val| {
+            const node = maybe_node orelse continue;
+            if (set and !nestedFits(node, val)) return error.InvalidData;
         }
         for (self.column_buffers) |*buffer| {
             buffer.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
@@ -1320,11 +1382,30 @@ pub const DynamicWriter = struct {
         if (self.column_buffers.len > 0 and self.column_buffers[0].items.len > 0) {
             try self.flush();
         }
+        const schema = try self.buildSchema();
+        defer self.allocator.free(schema);
+        self.removeMisorderedBounds(schema);
         if (self.write_page_index) {
             try self.writePageIndexes();
         }
-        try self.writeFooter();
+        try self.writeFooter(schema);
         self.target_writer.target.close() catch return error.WriteError;
+    }
+
+    /// The columns of a row group are the leaves of `schema`, in order.
+    fn removeMisorderedBounds(self: *DynamicWriter, schema: []const format.SchemaElement) void {
+        for (self.row_groups.items, 0..) |rg, rg_idx| {
+            const builders: []?page_index_writer.PageIndexBuilder =
+                if (rg_idx < self.page_index_builders.items.len) self.page_index_builders.items[rg_idx] else &.{};
+            var leaf_idx: usize = 0;
+            for (schema) |element| {
+                if (element.type_ == null) continue;
+                defer leaf_idx += 1;
+                const meta = if (rg.columns[leaf_idx].meta_data) |*m| m else continue;
+                const builder = if (leaf_idx < builders.len) (if (builders[leaf_idx]) |*b| b else null) else null;
+                page_index_writer.removeMisorderedBounds(self.allocator, element, &meta.statistics, builder);
+            }
+        }
     }
 
     /// Serialize ColumnIndex then OffsetIndex blobs for every row-group /
@@ -1389,9 +1470,9 @@ pub const DynamicWriter = struct {
         self.target_writer.flush() catch return error.WriteError;
     }
 
-    fn writeFooter(self: *DynamicWriter) DynamicWriterError!void {
+    fn writeFooter(self: *DynamicWriter, schema: []format.SchemaElement) DynamicWriterError!void {
         const allocator = self.allocator;
-        const footer_bytes = try self.buildSerializedFooter();
+        const footer_bytes = try self.buildSerializedFooter(schema);
         defer allocator.free(footer_bytes);
 
         const writer = self.target_writer.writer();
@@ -1405,7 +1486,8 @@ pub const DynamicWriter = struct {
         self.target_writer.flush() catch return error.WriteError;
     }
 
-    fn buildSerializedFooter(self: *DynamicWriter) DynamicWriterError![]u8 {
+    /// The caller frees the slice; the names stay owned by the writer.
+    fn buildSchema(self: *DynamicWriter) DynamicWriterError![]format.SchemaElement {
         const allocator = self.allocator;
         const n = self.num_columns;
 
@@ -1419,7 +1501,7 @@ pub const DynamicWriter = struct {
         }
 
         const schema = allocator.alloc(format.SchemaElement, total_elements) catch return error.OutOfMemory;
-        defer allocator.free(schema);
+        errdefer allocator.free(schema);
 
         schema[0] = .{
             .type_ = null,
@@ -1469,7 +1551,11 @@ pub const DynamicWriter = struct {
                 idx += 1;
             }
         }
+        return schema;
+    }
 
+    fn buildSerializedFooter(self: *DynamicWriter, schema: []format.SchemaElement) DynamicWriterError![]u8 {
+        const allocator = self.allocator;
         var total_rows: i64 = 0;
         for (self.row_groups.items) |rg| {
             total_rows = std.math.add(i64, total_rows, rg.num_rows) catch return error.IntegerOverflow;

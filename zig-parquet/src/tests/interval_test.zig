@@ -295,8 +295,9 @@ test "INTERVAL statistics are not written" {
         // Get statistics for the INTERVAL column
         const stats = reader.getColumnStatistics(0, 0);
 
-        // Statistics should be null for INTERVAL columns
-        try std.testing.expect(stats == null);
+        // INTERVAL has no sort order, so it has no min and max.
+        try std.testing.expectEqual(null, stats.?.getMinBytes());
+        try std.testing.expectEqual(null, stats.?.getMaxBytes());
     }
 }
 

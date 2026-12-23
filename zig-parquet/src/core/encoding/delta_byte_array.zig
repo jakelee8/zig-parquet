@@ -79,7 +79,8 @@ pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values:
         if (len < 0) {
             return error.InvalidSuffixLength;
         }
-        total_suffix_bytes += safe.castTo(usize, len) catch return error.InvalidSuffixLength;
+        const bytes = safe.castTo(usize, len) catch return error.InvalidSuffixLength;
+        total_suffix_bytes = std.math.add(usize, total_suffix_bytes, bytes) catch return error.InsufficientData;
     }
     
     const suffix_data_start = std.math.add(usize, prefix_decoder.pos, suffix_decoder.pos) catch return error.InsufficientData;
@@ -117,9 +118,9 @@ pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values:
         }
         
         // Allocate space for this value
-        const value_len = prefix_length + suffix_length;
+        const value_len = std.math.add(usize, prefix_length, suffix_length) catch return error.OutputTooLarge;
+        if (value_len > max_bytes - decoded_bytes) return error.OutputTooLarge;
         decoded_bytes += value_len;
-        if (decoded_bytes > max_bytes) return error.OutputTooLarge;
         const value = allocator.alloc(u8, value_len) catch return error.OutOfMemory;
         errdefer allocator.free(value);
         

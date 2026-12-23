@@ -77,6 +77,8 @@ pub fn selectPages(
     // Pages cover rows `first_row_index[0]..rg_num_rows`; rows before the first page would
     // be in no page.
     if (locations[0].first_row_index != 0) return error.InvalidPageIndex;
+    // Pages and ranges are both in row order: ranges that end before a page are passed for good.
+    var ranges = wanted.ranges;
     for (locations, 0..) |loc, i| {
         if (loc.offset < 0 or loc.compressed_page_size < 0 or loc.first_row_index < 0) {
             return error.InvalidPageIndex;
@@ -90,7 +92,8 @@ pub fn selectPages(
         if (end < first) return error.InvalidPageIndex;
         if (end == first) continue; // empty page — shouldn't happen but skip safely
 
-        if (!rangeIntersects(wanted, first, end)) continue;
+        while (ranges.len > 0 and ranges[0].last <= first) ranges = ranges[1..];
+        if (ranges.len == 0 or ranges[0].first >= end) continue;
 
         // A page holds at least its header.
         if (loc.compressed_page_size == 0) return error.InvalidPageIndex;
@@ -142,15 +145,6 @@ pub fn selectPages(
     const owned_spans = try spans.toOwnedSlice(allocator);
     errdefer allocator.free(owned_spans);
     return .{ .spans = owned_spans, .selected = try selected.toOwnedSlice(allocator) };
-}
-
-fn rangeIntersects(wanted: RowRanges, first: u64, end: u64) bool {
-    if (wanted.isEmpty()) return false;
-    for (wanted.ranges) |r| {
-        if (r.first >= end) break; // ranges sorted — no further overlap possible
-        if (r.last > first) return true;
-    }
-    return false;
 }
 
 // =============================================================================

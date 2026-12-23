@@ -86,6 +86,60 @@ pub const AllocationLimits = struct {
     };
 };
 
+/// The parsed metadata may take this many bytes, plus `max_metadata_ratio` for each byte of the
+/// footer. A list element of one byte parses to a struct of hundreds of bytes, so a footer of
+/// some megabytes could take many gigabytes. Footers with real column chunks stay below 20.
+const min_metadata_bytes: usize = 16 * 1024 * 1024;
+const max_metadata_ratio: usize = 64;
+
+/// Fails allocations once `left` bytes are used up.
+const LimitedAllocator = struct {
+    child: std.mem.Allocator,
+    left: usize,
+    exceeded: bool = false,
+
+    fn allocator(self: *LimitedAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn take(self: *LimitedAllocator, n: usize) bool {
+        if (n > self.left) {
+            self.exceeded = true;
+            return false;
+        }
+        self.left -= n;
+        return true;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *LimitedAllocator = @ptrCast(@alignCast(ctx));
+        if (!self.take(len)) return null;
+        return self.child.rawAlloc(len, alignment, ret_addr) orelse {
+            self.left += len;
+            return null;
+        };
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *LimitedAllocator = @ptrCast(@alignCast(ctx));
+        const more = new_len -| memory.len;
+        if (more > self.left) return false; // the arena then asks for a new block
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.left -= more;
+        return true;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *LimitedAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.left += memory.len;
+    }
+};
+
 /// Result of parsing a Parquet file footer
 pub const FooterInfo = struct {
     metadata: format.FileMetaData,
@@ -137,8 +191,14 @@ pub fn parseFooter(allocator: std.mem.Allocator, source: SeekableReader) ReaderE
     }
 
     // Parse the Thrift-encoded metadata
+    // The arena allocates through `limited` for the parse only: it frees with `allocator`.
+    var limited: LimitedAllocator = .{ .child = allocator, .left = min_metadata_bytes +| footer_data.len *| max_metadata_ratio };
+    arena.child_allocator = limited.allocator();
+    defer arena.child_allocator = allocator;
     var thrift_reader = thrift.CompactReader.init(footer_data);
-    const metadata = try format.FileMetaData.parse(a, &thrift_reader);
+    const metadata = format.FileMetaData.parse(arena.allocator(), &thrift_reader) catch |e|
+        return if (limited.exceeded) error.FooterTooLarge else e;
+    arena.child_allocator = allocator;
 
     return .{
         .metadata = metadata,

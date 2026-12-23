@@ -105,9 +105,7 @@ pub const WkbBuffer = struct {
         visitor: *Visitor,
     ) WkbError!void {
         const coord_size = dims.coordCount() * 8;
-        const total_bytes = @as(usize, n_coords) * coord_size;
-
-        if (self.pos + total_bytes > self.data.len) return error.UnexpectedEndOfData;
+        if (n_coords > (self.data.len - self.pos) / coord_size) return error.UnexpectedEndOfData;
 
         for (0..n_coords) |_| {
             const x = try self.readF64(swap);

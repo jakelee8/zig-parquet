@@ -313,17 +313,13 @@ fn Dictionary(comptime kind: Kind) type {
         /// Builds the dictionary, or returns null when it exceeds the size or cardinality
         /// limit in `opts`.
         fn build(allocator: Allocator, vals: []const Elem(kind), opts: NestedEncodingOpts) ColumnWriteError!?@This() {
-            const Map = if (comptime isBytes(kind))
-                std.StringHashMap(u32)
-            else
-                std.HashMap(Elem(kind), u32, column_writer.DictHashContext(Elem(kind)), std.hash_map.default_max_load_percentage);
-            var map = Map.init(allocator);
-            defer map.deinit();
             var entries: std.ArrayListUnmanaged(Elem(kind)) = .empty;
             defer entries.deinit(allocator);
 
             const indices = try allocator.alloc(u32, vals.len);
             errdefer allocator.free(indices);
+            var map = column_writer.DictMap(Elem(kind)).initContext(allocator, .init(indices.ptr));
+            defer map.deinit();
 
             var byte_count: usize = 0;
             for (vals, 0..) |v, i| {
@@ -333,6 +329,10 @@ fn Dictionary(comptime kind: Kind) type {
                     gop.value_ptr.* = try safe.castTo(u32, entries.items.len);
                     try entries.append(allocator, v);
                     byte_count += if (comptime isBytes(kind)) 4 + v.len else @sizeOf(Elem(kind));
+                    if (opts.dictionary_size_limit) |limit| if (byte_count > limit) {
+                        allocator.free(indices);
+                        return null;
+                    };
                 }
                 indices[i] = gop.value_ptr.*;
 
@@ -344,10 +344,6 @@ fn Dictionary(comptime kind: Kind) type {
                     }
                 };
             }
-            if (opts.dictionary_size_limit) |limit| if (byte_count > limit) {
-                allocator.free(indices);
-                return null;
-            };
 
             const n = entries.items.len;
             const bit_width: u5 = if (n <= 1) 0 else try safe.castTo(u5, std.math.log2_int(usize, n - 1) + 1);

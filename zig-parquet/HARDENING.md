@@ -93,6 +93,7 @@ A count from the file sizes an allocation only after a check against the data:
 - **Decoded entries** (`src/core/leaf_decoder.zig`): run-length levels and dictionary indices expand without bound, so `AllocationLimits.max_decoded_size` limits the decoded bytes held for a column and `max_row_values` the values (rows times columns) of a row read. Both return `AllocationLimitExceeded`. No limit covers the decoded bytes of all columns of a read together.
 - **Schema children** (`format.topLevelIndices`, `src/core/schema_tree.zig`, `src/core/schema.zig`): a child count above the elements left returns `InvalidSchema`, and each recursion has a depth limit.
 - **Dictionary values, page index blobs, Thrift lists**: checked against the page, the file and the bytes left.
+- **Footer structs** (`parseFooter` in `src/core/parquet_reader.zig`): a list element of one byte parses to a struct of hundreds of bytes, so the parsed metadata is limited to 16 MiB plus 64 times the footer's size. More returns `FooterTooLarge`.
 
 `src/tests/malformed_input_test.zig` has a case for each.
 
@@ -121,10 +122,9 @@ Extreme nanosecond values produce day counts outside i32 range. Replaced `catch 
 
 ### Decompression Safety
 
-**Gzip decompression** (`src/compress/gzip.zig`):
-- Maximum decompression size limit (256MB)
-- Compression ratio limit (1000x)
-- Safe casts for C API parameters
+Each decoder in `src/core/compress/` writes at most the page's declared size and returns `DecompressionError` for more. The Zig decoders return data that is shorter than declared, because some files declare too much (`large_string_map.brotli.parquet`); the C bindings refuse it. The gzip and zstd decoders check the checksums that the data holds. The C gzip binding refuses a page that declares more than 1032 times its compressed size, deflate's best ratio, before it allocates the output.
+
+`malformed_input_test.zig` decodes damaged output of each encoder. What the C library accepts, the Zig decoder must decode to the same bytes.
 
 **Concatenated gzip** (`src/compress/gzip.zig`):
 Iterative decompression handles multiple concatenated gzip streams.
@@ -171,6 +171,10 @@ cd cli && ./validate-wild.sh        # Show failures only
 cd cli && ./validate-wild.sh --all  # Show all results
 cd zig-parquet && zig build test    # Unit tests
 ```
+
+### Hashing Written Values
+
+The dictionary encoder (`DictMap` in `src/core/column_writer.zig`) uses a keyed hash, because values chosen to collide in a fixed hash make it quadratic. The key comes from memory addresses, so it is not secret on WebAssembly or where address space randomization is off.
 
 ## Remaining Work
 

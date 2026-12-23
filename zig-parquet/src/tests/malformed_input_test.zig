@@ -185,6 +185,7 @@ test "the values of a row read are limited over all its columns" {
         var chunks: [columns]format.ColumnChunk = undefined;
         @memset(&chunks, reader.metadata.row_groups[0].columns[0]);
         reader.metadata.schema = &schema;
+        reader.metadata.leaf_levels = &.{};
         reader.metadata.row_groups[0].columns = &chunks;
         if (limit == columns * rows) {
             freeRows(testing.allocator, try reader.readAllRows(0));
@@ -494,41 +495,73 @@ test "PageIterator frees a header's statistics once when a page is rejected" {
 
 test "every codec returns an error or at most the requested size on damaged input" {
     @setEvalBranchQuota(10_000);
-    const plain = "abcabcabcabc the quick brown fox abcabcabc jumps over the lazy dog" ++ "0123456789abcdef";
+    // Text with matches, literals of uneven frequency and words of brotli's dictionary, so that
+    // the encoders use most of what their formats offer.
+    var plain: [3000]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x7ea);
+    const words = [_][]const u8{ "the government ", "abcabcabc", "University ", "\u{e9}t\u{e9} ", "0123456789" };
+    var len: usize = 0;
+    while (len < plain.len) {
+        const word = words[prng.random().uintLessThan(usize, words.len)];
+        const n = @min(word.len, plain.len - len);
+        @memcpy(plain[len..][0..n], word[0..n]);
+        len += n;
+        if (len < plain.len) plain[len] = prng.random().int(u8) >> 3;
+        len = @min(len + 1, plain.len);
+    }
     inline for (.{ "zstd", "snappy", "gzip", "lz4", "brotli" }) |name| {
-        inline for (.{ "", "zig_" }) |prefix| {
-            if (@field(build_options, "enable_" ++ prefix ++ name)) {
-                try decompressDamaged(@field(compress, prefix ++ name), plain);
-            }
-        }
+        const codec = @field(format.CompressionCodec, if (std.mem.eql(u8, name, "lz4")) "lz4_raw" else name);
+        const c_built = @field(build_options, "enable_" ++ name);
+        const zig_built = @field(build_options, "enable_zig_" ++ name);
+        const c_codec = if (c_built) @field(compress, name) else void;
+        const zig_codec = if (zig_built) @field(compress, "zig_" ++ name) else void;
+        if (c_built) try decompressDamaged(codec, true, c_codec, zig_codec, &plain);
+        if (zig_built) try decompressDamaged(codec, false, zig_codec, c_codec, &plain);
     }
 }
 
-fn decompressDamaged(codec: type, plain: []const u8) !void {
+/// Damages the output of `Encoder` and decodes it with each codec that is not void. What the C
+/// codec accepts, the Zig codec must decode to the same bytes.
+fn decompressDamaged(codec: format.CompressionCodec, comptime encoder_is_c: bool, Encoder: type, Other: type, plain: []const u8) !void {
     const allocator = testing.allocator;
-    const good = try codec.compress(allocator, plain);
+    const good = try Encoder.compress(allocator, plain);
     defer allocator.free(good);
+    const buf = try allocator.alloc(u8, @max(good.len, 24));
+    defer allocator.free(buf);
 
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const random = prng.random();
-    var buf: [256]u8 = undefined;
-    for (0..6000) |round| {
+    for (0..damaged_rounds) |round| {
         // A damaged or cut copy of valid data, or a few random bytes.
-        const input = if (round % 2 == 0) blk: {
+        const input = if (round % 4 != 0) blk: {
             const copy = buf[0..good.len];
             @memcpy(copy, good);
             for (0..random.intRangeAtMost(usize, 1, 4)) |_| copy[random.uintLessThan(usize, copy.len)] = random.int(u8);
-            break :blk copy[0..random.intRangeAtMost(usize, 1, copy.len)];
+            break :blk if (round % 4 == 1) copy[0..random.intRangeAtMost(usize, 1, copy.len)] else copy;
         } else blk: {
             const bytes = buf[0..random.intRangeAtMost(usize, 1, 24)];
             random.bytes(bytes);
             break :blk bytes;
         };
-        const out = codec.decompress(allocator, input, plain.len) catch continue;
-        defer allocator.free(out);
-        try testing.expect(out.len <= plain.len);
+        const first = Encoder.decompress(allocator, input, plain.len) catch null;
+        defer if (first) |out| allocator.free(out);
+        if (first) |out| try testing.expect(out.len <= plain.len);
+        if (Other == void) continue;
+        const second = Other.decompress(allocator, input, plain.len) catch null;
+        defer if (second) |out| allocator.free(out);
+        if (second) |out| try testing.expect(out.len <= plain.len);
+        const c_out = (if (encoder_is_c) first else second) orelse continue;
+        const zig_out = (if (encoder_is_c) second else first) orelse {
+            // The C decoder accepts a match offset of 0, which the LZ4 format forbids.
+            if (codec == .lz4_raw) continue;
+            std.debug.print("{t}: round {d}, {d} bytes\n", .{ codec, round, input.len });
+            return error.TestZigCodecRefusedValidData;
+        };
+        try testing.expectEqualSlices(u8, c_out, zig_out);
     }
 }
+
+const damaged_rounds = 3000;
 
 // =============================================================================
 // Arrow input
@@ -564,7 +597,8 @@ fn leafSchema(fmt: [*:0]const u8, name: [*:0]const u8) parquet.ArrowSchema {
 }
 
 test "a list value out of range fails the write without freeing unset rows" {
-    var values = [_]u64{ 1, 2, 1 << 63, 4 };
+    // Timestamps in seconds; the third is too large in milliseconds, which Parquet stores.
+    var values = [_]i64{ 1, 2, 1 << 62, 4 };
     var offsets = [_]i32{ 0, 2, 3, 4 };
     var child_buffers = [_]?*anyopaque{ null, &values };
     var child = leafArray(values.len, &child_buffers);
@@ -574,7 +608,7 @@ test "a list value out of range fails the write without freeing unset rows" {
     array.n_children = 1;
     array.children = &children;
 
-    var child_schema = leafSchema("L", "element");
+    var child_schema = leafSchema("tss:", "element");
     var schema_children = [_]*parquet.ArrowSchema{&child_schema};
     var schema = leafSchema("+l", "l");
     schema.n_children = 1;
@@ -804,4 +838,73 @@ test "Uuid.parse rejects digits in place of hyphens" {
     try testing.expectError(error.InvalidUuidFormat, Uuid.parse("0123456789abcdef0123456789abcdef0123"));
     const uuid = try Uuid.parse("01234567-89ab-cdef-0123-456789abcdef");
     try testing.expectEqual(0xef, uuid.bytes[15]);
+}
+
+test "a nested value of the wrong type is refused with its row" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    const element = try writer.allocSchemaNode(.{ .int32 = .{} });
+    try writer.addColumnNested("l", try writer.allocSchemaNode(.{ .list = element }), .{});
+    try writer.addColumn("n", .int32, .{});
+    try writer.begin();
+    try testing.expectError(error.InvalidArgument, writer.setValue(1, .{ .int64_val = 1 }));
+    for ([_]Value{ .{ .int32_val = 7 }, .{ .int64_val = 7 }, .{ .null_val = {} }, .{ .int32_val = 8 } }) |v| {
+        try writer.setInt32(1, 1);
+        try writer.beginList(0);
+        try writer.appendNestedValue(0, v);
+        try writer.endList(0);
+        if (v == .int32_val) try writer.addRow() else try testing.expectError(error.InvalidData, writer.addRow());
+    }
+    try writer.close();
+    const file = try writer.toOwnedSlice();
+    defer testing.allocator.free(file);
+    var reader = try parquet.openBufferDynamic(testing.allocator, file, .{});
+    defer reader.deinit();
+    try testing.expectEqual(2, reader.getTotalNumRows());
+}
+
+test "a small footer cannot expand to a large structure" {
+    // One row group whose 1 MiB list of columns holds empty structs of one byte each.
+    const columns = 1 << 20;
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(testing.allocator);
+    try file.appendSlice(testing.allocator, "PAR1");
+    try file.appendSlice(testing.allocator, &.{ 0x49, 0x1c, 0x19, 0xfc, 0x80, 0x80, 0x40 });
+    try file.appendNTimes(testing.allocator, 0, columns);
+    try file.appendSlice(testing.allocator, &.{ 0, 0 });
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(file.items.len - 4), .little);
+    try file.appendSlice(testing.allocator, &len);
+    try file.appendSlice(testing.allocator, "PAR1");
+    try testing.expectError(error.FooterTooLarge, parquet.openBufferDynamic(testing.allocator, file.items, .{}));
+}
+
+test "dictionary strings that collide in an unkeyed hash are told apart in linear time" {
+    // Wyhash multiplies the first 8 bytes, xored with this constant, into the 8 after them. An
+    // unkeyed or seeded Wyhash gives all these strings one hash, and the write takes minutes.
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    writer.setDictionarySizeLimit(null);
+    try writer.addColumn("s", .string, .{});
+    try writer.begin();
+    var value: [32]u8 = @splat('x');
+    std.mem.writeInt(u64, value[0..8], 0xe7037ed1a0b428db, .little);
+    const count = 100_000;
+    for (0..count) |i| {
+        std.mem.writeInt(u64, value[8..16], i, .little);
+        try writer.setBytes(0, &value);
+        try writer.addRow();
+    }
+    try writer.close();
+    const file = try writer.toOwnedSlice();
+    defer testing.allocator.free(file);
+    var reader = try parquet.openBufferDynamic(testing.allocator, file, .{});
+    defer reader.deinit();
+    const rows = try reader.readRowsProjected(0, &.{0});
+    defer {
+        for (rows) |row| row.deinit();
+        testing.allocator.free(rows);
+    }
+    try testing.expectEqual(count, rows.len);
+    try testing.expectEqualSlices(u8, &value, rows[count - 1].values[0].bytes_val);
 }

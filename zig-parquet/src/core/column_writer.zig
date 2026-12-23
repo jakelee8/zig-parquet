@@ -20,18 +20,34 @@ const build_options = @import("build_options");
 
 const Optional = types.Optional;
 
-/// Hash context for dictionary keys that supports float types by bitcasting to integers.
-/// std.AutoHashMap rejects f32/f64; this context hashes their bit patterns instead.
-pub fn DictHashContext(comptime K: type) type {
+/// Maps the values of a dictionary under construction to their indices.
+pub fn DictMap(comptime K: type) type {
+    return std.HashMap(K, u32, DictHashContext(K), std.hash_map.default_max_load_percentage);
+}
+
+/// Hash context for dictionary keys. Values can come from untrusted input, so the hash is keyed:
+/// with a fixed hash, chosen values that collide make the dictionary quadratic in their number.
+/// Floats are hashed and compared by their bits.
+fn DictHashContext(comptime K: type) type {
     return struct {
-        pub fn hash(_: @This(), key: K) u64 {
-            return std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+        key: [16]u8,
+
+        /// The key is made of addresses, which are random where the system randomizes the
+        /// address space. On WebAssembly they are not, so it is not secret there.
+        pub fn init(allocation: *const anyopaque) @This() {
+            var on_stack: u8 = 0;
+            const addresses = [_]u64{ @intFromPtr(allocation), @intFromPtr(&on_stack) };
+            return .{ .key = @bitCast(addresses) };
+        }
+        pub fn hash(self: @This(), key: K) u64 {
+            // Wyhash is faster, but strings with one fixed prefix collide under every seed of it.
+            // At most one key of a number's width has that prefix.
+            if (K == []const u8) return std.hash.SipHash64(1, 3).toInt(key, &self.key);
+            const halves: [2]u64 = @bitCast(self.key);
+            return std.hash.Wyhash.hash(halves[0] ^ halves[1], std.mem.asBytes(&key));
         }
         pub fn eql(_: @This(), a: K, b: K) bool {
-            if (K == f32 or K == f64) {
-                return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
-            }
-            return a == b;
+            return if (K == []const u8) std.mem.eql(u8, a, b) else std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
         }
     };
 }
@@ -175,8 +191,6 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
     errdefer if (stats) |s| freeStatistics(allocator, s);
 
     // Build dictionary from non-null values
-    var unique_map = std.HashMap(T, u32, DictHashContext(T), std.hash_map.default_max_load_percentage).init(allocator);
-    defer unique_map.deinit();
     var dict_values: std.ArrayListUnmanaged(T) = .empty;
     defer dict_values.deinit(allocator);
 
@@ -187,46 +201,36 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
 
     var indices = allocator.alloc(u32, non_null_count) catch return error.OutOfMemory;
     defer allocator.free(indices);
+    var unique_map = DictMap(T).initContext(allocator, .init(indices.ptr));
+    defer unique_map.deinit();
 
     var idx: usize = 0;
-    for (values) |v| {
-        if (v != .null_value) {
-            const val = v.value;
-            if (unique_map.get(val)) |dict_idx| {
-                indices[idx] = dict_idx;
-            } else {
-                const new_idx: u32 = try safe.castTo(u32, dict_values.items.len);
-                unique_map.put(val, new_idx) catch return error.OutOfMemory;
-                dict_values.append(allocator, val) catch return error.OutOfMemory;
-                indices[idx] = new_idx;
-            }
-            idx += 1;
-
-            // Check cardinality threshold early abort
-            if (dictionary_cardinality_threshold) |threshold| {
-                if (idx >= 1024) {
-                    const ratio = @as(f32, @floatFromInt(dict_values.items.len)) / @as(f32, @floatFromInt(idx));
-                    if (ratio > threshold) {
-                        if (stats) |s| freeStatistics(allocator, s);
-                        stats = null;
-                        return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
-                    }
-                }
-            }
+    var dict_bytes: usize = 0;
+    // The dictionary is given up as soon as it exceeds a limit.
+    const within_limits = for (values) |v| {
+        if (v == .null_value) continue;
+        const val = v.value;
+        const entry = unique_map.getOrPut(val) catch return error.OutOfMemory;
+        if (!entry.found_existing) {
+            entry.value_ptr.* = try safe.castTo(u32, dict_values.items.len);
+            dict_values.append(allocator, val) catch return error.OutOfMemory;
+            dict_bytes += @sizeOf(T);
+            if (dictionary_size_limit) |limit| if (dict_bytes > limit) break false;
         }
+        indices[idx] = entry.value_ptr.*;
+        idx += 1;
+        if (dictionary_cardinality_threshold) |threshold| if (idx >= 1024) {
+            const ratio = @as(f32, @floatFromInt(dict_values.items.len)) / @as(f32, @floatFromInt(idx));
+            if (ratio > threshold) break false;
+        };
+    } else true;
+    if (!within_limits) {
+        if (stats) |s| freeStatistics(allocator, s);
+        stats = null;
+        return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
     }
 
     const dict_size = dict_values.items.len;
-
-    // Check dictionary size limit
-    const dict_bytes = dict_size * @sizeOf(T);
-    if (dictionary_size_limit) |limit| {
-        if (dict_bytes > limit) {
-            if (stats) |s| freeStatistics(allocator, s);
-            stats = null;
-            return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
-        }
-    }
 
     // Write dictionary page (PLAIN encoded)
     const bytes_per_value = @sizeOf(T);
@@ -447,8 +451,6 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
     errdefer if (stats) |s| freeStatistics(allocator, s);
 
     // Build dictionary from non-null values
-    var unique_map = std.StringHashMap(u32).init(allocator);
-    defer unique_map.deinit();
     var dict_values: std.ArrayListUnmanaged([]const u8) = .empty;
     defer dict_values.deinit(allocator);
 
@@ -459,47 +461,37 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
 
     var indices = allocator.alloc(u32, non_null_count) catch return error.OutOfMemory;
     defer allocator.free(indices);
+    var unique_map = DictMap([]const u8).initContext(allocator, .init(indices.ptr));
+    defer unique_map.deinit();
 
     var dict_bytes: usize = 0;
     var idx: usize = 0;
-    for (values) |v| {
-        if (v != .null_value) {
-            const val = v.value;
-            if (val.len > std.math.maxInt(i32)) return error.ValueTooLarge;
-            if (unique_map.get(val)) |dict_idx| {
-                indices[idx] = dict_idx;
-            } else {
-                const new_idx: u32 = try safe.castTo(u32, dict_values.items.len);
-                unique_map.put(val, new_idx) catch return error.OutOfMemory;
-                dict_values.append(allocator, val) catch return error.OutOfMemory;
-                dict_bytes += 4 + val.len;
-                indices[idx] = new_idx;
-            }
-            idx += 1;
-
-            if (dictionary_cardinality_threshold) |threshold| {
-                if (idx >= 1024) {
-                    const ratio = @as(f32, @floatFromInt(dict_values.items.len)) / @as(f32, @floatFromInt(idx));
-                    if (ratio > threshold) {
-                        if (stats) |s| freeStatistics(allocator, s);
-                        stats = null;
-                        return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
-                    }
-                }
-            }
+    // The dictionary is given up as soon as it exceeds a limit.
+    const within_limits = for (values) |v| {
+        if (v == .null_value) continue;
+        const val = v.value;
+        if (val.len > std.math.maxInt(i32)) return error.ValueTooLarge;
+        const entry = unique_map.getOrPut(val) catch return error.OutOfMemory;
+        if (!entry.found_existing) {
+            entry.value_ptr.* = try safe.castTo(u32, dict_values.items.len);
+            dict_values.append(allocator, val) catch return error.OutOfMemory;
+            dict_bytes += 4 + val.len;
+            if (dictionary_size_limit) |limit| if (dict_bytes > limit) break false;
         }
+        indices[idx] = entry.value_ptr.*;
+        idx += 1;
+        if (dictionary_cardinality_threshold) |threshold| if (idx >= 1024) {
+            const ratio = @as(f32, @floatFromInt(dict_values.items.len)) / @as(f32, @floatFromInt(idx));
+            if (ratio > threshold) break false;
+        };
+    } else true;
+    if (!within_limits) {
+        if (stats) |s| freeStatistics(allocator, s);
+        stats = null;
+        return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
     }
 
     const dict_size = dict_values.items.len;
-
-    // Check dictionary size limit
-    if (dictionary_size_limit) |limit| {
-        if (dict_bytes > limit) {
-            if (stats) |s| freeStatistics(allocator, s);
-            stats = null;
-            return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
-        }
-    }
 
     // Write dictionary page (length-prefixed byte arrays)
     const dict_data = allocator.alloc(u8, dict_bytes) catch return error.OutOfMemory;
