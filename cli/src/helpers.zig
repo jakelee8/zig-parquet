@@ -59,6 +59,50 @@ pub const CharIterator = struct {
     }
 };
 
+/// Values that `ColumnReads` reads at once: they take about 800 MB.
+const values_per_read = 32 * 1024 * 1024;
+
+/// Reads the first `num_columns` top-level columns of a row group a few at a time, so that a
+/// wide row group stays below the reader's limit on the values of one read.
+pub const ColumnReads = struct {
+    allocator: std.mem.Allocator,
+    reader: *parquet.DynamicReader,
+    row_group: usize,
+    num_columns: usize,
+    next_column: usize = 0,
+
+    /// The rows of the row group with some of its columns: column `first_column + i` is
+    /// `rows[r].values[i]`. Free it with `deinit`.
+    pub const Part = struct {
+        allocator: std.mem.Allocator,
+        first_column: usize,
+        rows: []parquet.Row,
+
+        pub fn deinit(self: Part) void {
+            for (self.rows) |row| row.deinit();
+            self.allocator.free(self.rows);
+        }
+    };
+
+    pub fn next(self: *ColumnReads) !?Part {
+        const left = self.num_columns - self.next_column;
+        if (left == 0) return null;
+        // A negative row count is an error of the read below.
+        const rows = parquet.safe.cast(self.reader.getRowGroupNumRows(self.row_group)) catch 0;
+        const limit = @min(values_per_read, self.reader.limits.max_row_values);
+        const indices = try self.allocator.alloc(usize, @min(left, @max(1, limit / @max(rows, 1))));
+        defer self.allocator.free(indices);
+        for (indices, self.next_column..) |*index, column| index.* = column;
+        const part: Part = .{
+            .allocator = self.allocator,
+            .first_column = self.next_column,
+            .rows = try self.reader.readRowsProjected(self.row_group, indices),
+        };
+        self.next_column += indices.len;
+        return part;
+    }
+};
+
 pub fn codecToString(codec: parquet.format.CompressionCodec) []const u8 {
     return switch (codec) {
         .uncompressed => "UNCOMPRESSED",

@@ -5,7 +5,11 @@ const parquet = @import("parquet");
 const helpers = @import("../helpers.zig");
 const safe = parquet.safe;
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json_mode: bool) !void {
+pub const default_max_values = (parquet.AllocationLimits{}).max_row_values;
+
+/// `max_values` limits the values (rows times columns) held at once: those of a row group in
+/// JSON mode, those of the file for a table.
+pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json_mode: bool, max_values: usize) !void {
     var stdout_buf: [16384]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
@@ -23,7 +27,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
     defer file.close(io);
 
     // Create dynamic reader — handles all types including INT96 and nested
-    var reader = parquet.openFileDynamic(allocator, file, io, .{}) catch |err| {
+    var reader = parquet.openFileDynamic(allocator, file, io, .{ .limits = .{ .max_row_values = max_values } }) catch |err| {
         try stderr.print("Error: Cannot read parquet file: {}\n", .{err});
         try stderr.flush();
         std.process.exit(1);
@@ -32,6 +36,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
 
     const column_names = try getTopLevelColumnNames(allocator, reader.getSchema());
     defer allocator.free(column_names);
+
+    var most_rows: i64 = if (json_mode) 0 else reader.getTotalNumRows();
+    if (json_mode) for (reader.metadata.row_groups) |rg| {
+        most_rows = @max(most_rows, rg.num_rows);
+    };
+    const values = (safe.cast(most_rows) catch 0) *| column_names.len;
+    if (values > max_values) {
+        try stderr.print("Error: {} values (rows times columns) would be held at once, more than the limit of {}. Raise it with --max-values.\n", .{ values, max_values });
+        try stderr.flush();
+        std.process.exit(1);
+    }
 
     if (json_mode) {
         try outputJson(allocator, &reader, column_names, stdout);
@@ -78,7 +93,7 @@ pub fn printTable(
     const total_rows: usize = safe.cast(reader.getTotalNumRows()) catch 0;
     const rows_to_show = @min(max_rows, total_rows);
 
-    if (rows_to_show == 0) {
+    if (rows_to_show == 0 or column_names.len == 0) {
         try writer.writeAll("(empty table)\n");
         return;
     }
@@ -107,22 +122,27 @@ pub fn printTable(
         width.* = shown.len;
     }
 
-    var iter = reader.rowIterator();
-    defer iter.deinit();
-
-    while (all_rows.items.len < rows_to_show) {
-        const row = try iter.next() orelse break;
-        const num_cols = @min(row.values.len, column_names.len);
-        var cells = try allocator.alloc([]const u8, column_names.len);
-        for (0..column_names.len) |col_idx| {
-            const cell = if (col_idx < num_cols)
-                try formatCellValue(allocator, row.values[col_idx])
-            else
-                try allocator.dupe(u8, "null");
-            cells[col_idx] = cell;
-            col_widths[col_idx] = @max(col_widths[col_idx], cell.len);
+    for (0..reader.getNumRowGroups()) |rg_idx| {
+        const first_row = all_rows.items.len;
+        if (first_row == rows_to_show) break;
+        var reads: helpers.ColumnReads = .{ .allocator = allocator, .reader = reader, .row_group = rg_idx, .num_columns = column_names.len };
+        while (try reads.next()) |part| {
+            defer part.deinit();
+            const shown = part.rows[0..@min(part.rows.len, rows_to_show - first_row)];
+            if (part.first_column == 0) for (shown) |_| {
+                try all_rows.ensureUnusedCapacity(allocator, 1);
+                const cells = try allocator.alloc([]const u8, column_names.len);
+                @memset(cells, "");
+                all_rows.appendAssumeCapacity(cells);
+            };
+            for (shown, all_rows.items[first_row..]) |row, cells| {
+                for (row.values, part.first_column..) |value, col_idx| {
+                    const cell = try formatCellValue(allocator, value);
+                    cells[col_idx] = cell;
+                    col_widths[col_idx] = @max(col_widths[col_idx], cell.len);
+                }
+            }
         }
-        try all_rows.append(allocator, cells);
     }
 
     // Print header

@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const parquet = @import("parquet");
+const helpers = @import("../helpers.zig");
 
 /// Options for the validate command
 pub const ValidateOptions = struct {
@@ -84,31 +85,12 @@ pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []con
     // Step 4: Validate each row group by reading all data
     var all_valid = true;
     for (0..num_row_groups) |rg_idx| {
-        const rows = reader.readAllRows(rg_idx) catch |err| {
+        const num_rows = readRowGroup(allocator, &reader, rg_idx) catch |err| {
             try stdout.print("  Row group {}: FAILED ({s})\n", .{ rg_idx, @errorName(err) });
             all_valid = false;
             continue;
         };
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        const expected_rows: usize = @intCast(reader.getRowGroupNumRows(rg_idx));
-        if (rows.len == expected_rows) {
-            try stdout.print("  Row group {}: OK ({} rows, {} columns)\n", .{
-                rg_idx,
-                rows.len,
-                num_columns,
-            });
-        } else {
-            try stdout.print("  Row group {}: FAILED (got {} rows, expected {})\n", .{
-                rg_idx,
-                rows.len,
-                expected_rows,
-            });
-            all_valid = false;
-        }
+        try stdout.print("  Row group {}: OK ({} rows, {} columns)\n", .{ rg_idx, num_rows, num_columns });
     }
 
     if (all_valid) {
@@ -119,6 +101,23 @@ pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []con
         try stdout.flush();
         std.process.exit(1);
     }
+}
+
+/// Decodes every column of a row group and returns its number of rows. A column with another
+/// number of rows is an error of the read.
+fn readRowGroup(allocator: std.mem.Allocator, reader: *parquet.DynamicReader, rg_idx: usize) !usize {
+    const top_level = try parquet.format.topLevelIndices(allocator, reader.getSchema());
+    defer allocator.free(top_level);
+    // The columns of a schema without a root group are the row group's chunks.
+    const num_columns = if (top_level.len > 0) top_level.len else reader.metadata.row_groups[rg_idx].columns.len;
+    var num_rows: usize = 0;
+    var reads: helpers.ColumnReads = .{ .allocator = allocator, .reader = reader, .row_group = rg_idx, .num_columns = num_columns };
+    while (try reads.next()) |part| {
+        defer part.deinit();
+        num_rows = part.rows.len;
+    }
+    if (num_rows != try parquet.safe.cast(reader.getRowGroupNumRows(rg_idx))) return error.InvalidRowCount;
+    return num_rows;
 }
 
 fn checkMagicBytes(file: std.Io.File, io: std.Io) !bool {

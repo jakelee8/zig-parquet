@@ -9,6 +9,7 @@ const test_file_basic = "../test-files-arrow/basic/basic_types_plain_uncompresse
 const test_file_multi_rg = "../test-files-arrow/structure/multiple_row_groups.parquet";
 
 const parquet = @import("parquet");
+const helpers = @import("helpers.zig");
 
 /// Writes `bytes` to a file in the build cache and returns its path.
 fn writeTemp(name: []const u8, bytes: []const u8) ![]const u8 {
@@ -78,6 +79,79 @@ test "pq prints no control characters from file text" {
     defer allocator.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
     defer parsed.deinit();
+}
+
+/// A file with 7 INT32 columns and 2 row groups of 3 rows; column c of row r holds 10 * r + c.
+fn wideFile() ![]u8 {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g" }) |name| try writer.addColumn(name, parquet.TypeInfo.int32, .{});
+    writer.setRowGroupSize(3);
+    try writer.begin();
+    for (0..6) |r| {
+        for (0..7) |c| try writer.setInt32(c, @intCast(10 * r + c));
+        try writer.addRow();
+    }
+    try writer.close();
+    return writer.toOwnedSlice();
+}
+
+test "ColumnReads stays below the reader's value limit" {
+    const allocator = testing.allocator;
+    const bytes = try wideFile();
+    defer allocator.free(bytes);
+    // Two of the seven columns fit in one read.
+    var reader = try parquet.openBufferDynamic(allocator, bytes, .{ .limits = .{ .max_row_values = 6 } });
+    defer reader.deinit();
+    try testing.expectError(error.AllocationLimitExceeded, reader.readAllRows(1));
+
+    var reads: helpers.ColumnReads = .{ .allocator = allocator, .reader = &reader, .row_group = 1, .num_columns = 7 };
+    var columns: usize = 0;
+    while (try reads.next()) |part| {
+        defer part.deinit();
+        try testing.expectEqual(columns, part.first_column);
+        try testing.expectEqual(3, part.rows.len);
+        for (part.rows, 3..) |row, r| for (row.values, columns..) |value, c| {
+            try testing.expectEqual(@as(i32, @intCast(10 * r + c)), value.int32_val);
+        };
+        columns += part.rows[0].values.len;
+    }
+    try testing.expectEqual(7, columns);
+}
+
+test "pq head and cat print rows across row groups, and cat has a value limit" {
+    const allocator = testing.allocator;
+    const bytes = try wideFile();
+    defer allocator.free(bytes);
+    const path = try writeTemp("wide.parquet", bytes);
+    defer allocator.free(path);
+
+    const head = try expectExit(&.{ "head", path, "-n", "4" }, 0);
+    defer allocator.free(head);
+    try testing.expectEqualStrings(
+        \\| a  | b  | c  | d  | e  | f  | g  |
+        \\|----|----|----|----|----|----|----|
+        \\| 0  | 1  | 2  | 3  | 4  | 5  | 6  |
+        \\| 10 | 11 | 12 | 13 | 14 | 15 | 16 |
+        \\| 20 | 21 | 22 | 23 | 24 | 25 | 26 |
+        \\| 30 | 31 | 32 | 33 | 34 | 35 | 36 |
+        \\
+        \\(4 of 6 rows shown)
+        \\
+    , head);
+
+    // A table holds the 42 values of the file, JSON the 21 of a row group.
+    const cases = [_]struct { args: []const []const u8, code: u8 }{
+        .{ .args = &.{ "cat", path, "--max-values", "42" }, .code = 0 },
+        .{ .args = &.{ "cat", path, "--max-values", "41" }, .code = 1 },
+        .{ .args = &.{ "cat", path, "--json", "--max-values", "21" }, .code = 0 },
+        .{ .args = &.{ "cat", path, "--json", "--max-values", "20" }, .code = 1 },
+    };
+    for (cases) |case| {
+        const out = try expectExit(case.args, case.code);
+        defer allocator.free(out);
+        try testing.expectEqual(case.code == 0, out.len > 0);
+    }
 }
 
 test "pq cat --json escapes map keys that are not strings" {
