@@ -559,3 +559,20 @@ test "pq schema without file shows error" {
     try testing.expect(result.term.exited != 0);
     try testing.expect(std.mem.containsAtLeast(u8, result.stderr, 1, "Error"));
 }
+
+test "pqi column finds only the leaves that the schema tree reaches" {
+    const allocator = testing.allocator;
+    // The root has one child, so `b` belongs to no group.
+    var schema = [_]parquet.format.SchemaElement{
+        .{ .name = "root", .num_children = 1 },
+        .{ .name = "a", .type_ = .int32, .repetition_type = .required },
+        .{ .name = "b", .type_ = .int32, .repetition_type = .required },
+    };
+    const bytes = try footerOnlyFile(&.{ .version = 1, .schema = &schema });
+    defer allocator.free(bytes);
+    const path = try writeTemp("unreachable_leaf.parquet", bytes);
+    defer allocator.free(path);
+    allocator.free(try expectExit(&.{ "column", path }, 0));
+    allocator.free(try expectExit(&.{ "column", path, "a" }, 0));
+    allocator.free(try expectExit(&.{ "column", path, "b" }, 1));
+}

@@ -31,21 +31,22 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
     };
     defer reader.deinit();
 
-    const schema = reader.getSchema();
-    const leaves = try parquet.format.leafColumns(allocator, schema);
+    const leaves = try parquet.format.leafColumns(allocator, reader.getSchema());
     defer allocator.free(leaves);
 
     if (column_names.len == 0) {
         try printAllColumnsSummary(stdout, &reader, leaves);
     } else {
         for (column_names, 0..) |name, i| {
-            const col_idx = helpers.findColumnIndex(schema, name) orelse {
+            const leaf = for (leaves) |leaf| {
+                if (std.mem.eql(u8, leaf.element.name, name)) break leaf;
+            } else {
                 try stderr.print("Error: Column '{s}' not found\n", .{name});
                 try stderr.flush();
                 std.process.exit(1);
             };
 
-            try printColumnDetail(stdout, &reader, leaves, col_idx);
+            try printColumnDetail(stdout, &reader, leaf);
 
             if (i + 1 < column_names.len) {
                 try stdout.writeAll("\n");
@@ -115,10 +116,9 @@ fn printAllColumnsSummary(
 fn printColumnDetail(
     stdout: *std.Io.Writer,
     reader: *parquet.DynamicReader,
-    leaves: []const parquet.format.ColumnInfo,
-    col_idx: usize,
+    leaf: parquet.format.ColumnInfo,
 ) !void {
-    const elem = leaves[col_idx].element;
+    const elem = leaf.element;
 
     var logical_type_buf: [64]u8 = undefined;
 
@@ -136,8 +136,8 @@ fn printColumnDetail(
 
     // Per-row-group detail
     for (reader.metadata.row_groups, 0..) |rg, rg_idx| {
-        if (col_idx >= rg.columns.len) continue;
-        const meta = rg.columns[col_idx].meta_data orelse continue;
+        if (leaf.column_index >= rg.columns.len) continue;
+        const meta = rg.columns[leaf.column_index].meta_data orelse continue;
 
         try stdout.print("\n  Row Group {}:\n", .{rg_idx});
 

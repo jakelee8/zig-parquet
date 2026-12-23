@@ -40,18 +40,6 @@ const BitWriter = struct {
         }
     }
 
-    fn writeBitsWide(self: *BitWriter, bits: u64, nbits: u7) !void {
-        // Write up to 64 bits, in chunks of at most 25
-        var remaining = nbits;
-        var val = bits;
-        while (remaining > 0) {
-            const chunk: u5 = if (remaining > 25) 25 else @intCast(remaining);
-            try self.writeBits(@truncate(val), chunk);
-            val >>= chunk;
-            remaining -= chunk;
-        }
-    }
-
     fn byteAlign(self: *BitWriter) !void {
         if (self.bit_pos > 0) {
             const pad: u5 = @intCast(@as(u6, 8) - self.bit_pos);
