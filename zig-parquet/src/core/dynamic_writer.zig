@@ -358,6 +358,7 @@ pub const DynamicWriter = struct {
         for (self.pending_columns.items) |col| {
             if (std.mem.eql(u8, col.name, name)) return error.DuplicateColumnName;
         }
+        if (!nested_mod.depthSupported(node)) return error.InvalidArgument;
         const duped = self.allocator.dupeSentinel(u8, name, 0) catch return error.OutOfMemory;
         errdefer self.allocator.free(duped);
         self.pending_columns.append(self.allocator, .{
@@ -843,8 +844,9 @@ pub const DynamicWriter = struct {
     // -- Row finalization --
 
     /// Adds the current row. A required column that is not set returns `error.InvalidArgument`,
-    /// and a nested value that does not fit its column's schema `error.InvalidData`; the row
-    /// then stays current and nothing is added.
+    /// and a nested value that does not fit its column's schema `error.InvalidData`. A nested
+    /// column that is not set is null, which its schema must allow. On error the row stays
+    /// current and nothing is added.
     pub fn addRow(self: *DynamicWriter) DynamicWriterError!void {
         if (!self.began) return error.InvalidState;
         // Nothing below fails, so the columns' buffers always hold the same number of rows.
@@ -853,7 +855,7 @@ pub const DynamicWriter = struct {
         }
         for (self.row_set, self.column_schema_nodes, self.current_row) |set, maybe_node, val| {
             const node = maybe_node orelse continue;
-            if (set and !nestedFits(node, val)) return error.InvalidData;
+            if (!nestedFits(node, if (set) val else .null_val)) return error.InvalidData;
         }
         for (self.column_buffers) |*buffer| {
             buffer.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
@@ -1038,7 +1040,10 @@ pub const DynamicWriter = struct {
 
         for (0..n) |row_idx| {
             const row_value = items[row_idx];
-            var row_columns = nested_mod.flattenValue(allocator, node, row_value) catch return error.OutOfMemory;
+            var row_columns = nested_mod.flattenValue(allocator, node, row_value) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NestingTooDeep => return error.InvalidData, // `addColumnNested` refuses such schemas
+            };
             defer row_columns.deinit();
 
             for (row_columns.columns.items, 0..) |rc, i| {

@@ -94,9 +94,19 @@ test "brotli reads every window size and quality of the C encoder" {
     // Words of brotli's static dictionary, some with letters outside ASCII, after more bytes
     // than the smallest windows hold.
     const words = [_][]const u8{
-        " the ",     "government", "University", "international", "Although",  "background",   "español",
-        "Русский",   "العربية",    "Português",  "information",   "DOCUMENT",  "http://www.",  "ИНФОРМАЦИИ",
-        "информации", "description", "Copyright", "которые",      "КОТОРЫЕ",   "Которые",      "Ünique",
+        " the ",       "government", "University",  "international", "Although", "background",
+        "español",
+        "Русский",
+        "العربية",
+        "Português",
+        "information", "DOCUMENT",   "http://www.",
+        "ИНФОРМАЦИИ",
+        "информации",
+        "description", "Copyright",
+        "которые",
+        "КОТОРЫЕ",
+        "Которые",
+        "Ünique",
     };
     var data: std.ArrayList(u8) = .empty;
     defer data.deinit(allocator);

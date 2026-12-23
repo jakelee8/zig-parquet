@@ -300,18 +300,3 @@ pub fn findColumnIndex(schema: []const parquet.format.SchemaElement, name: []con
     }
     return null;
 }
-
-/// Get schema element for a leaf column by index.
-pub fn getLeafElement(schema: []const parquet.format.SchemaElement, column_index: usize) ?parquet.format.SchemaElement {
-    var leaf_idx: usize = 0;
-    for (schema) |elem| {
-        if (elem.type_ != null and elem.num_children == null) {
-            if (leaf_idx == column_index) {
-                return elem;
-            }
-            leaf_idx += 1;
-        }
-    }
-    return null;
-}
-

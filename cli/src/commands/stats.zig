@@ -101,7 +101,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     // Print column statistics (for first row group)
     try stdout.writeAll("\nColumn Statistics:\n");
     for (0..num_columns) |col_idx| {
-        const elem = helpers.getLeafElement(reader.getSchema(), col_idx) orelse continue;
+        const elem = (reader.metadata.columnInfo(col_idx) orelse continue).element;
         const col_type = elem.type_;
         const stats = reader.getColumnStatistics(col_idx, 0);
 

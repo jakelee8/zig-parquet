@@ -863,6 +863,31 @@ test "a nested value of the wrong type is refused with its row" {
     try testing.expectEqual(2, reader.getTotalNumRows());
 }
 
+test "a nested column that is not set must allow null" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    const fields = try writer.allocSchemaFields(1);
+    fields[0] = .{ .name = "a", .node = try writer.allocSchemaNode(.{ .int32 = .{} }) };
+    const node = try writer.allocSchemaNode(.{ .struct_ = .{ .fields = fields } });
+    try writer.addColumnNested("required", node, .{});
+    try writer.addColumnNested("optional", try writer.allocSchemaNode(.{ .optional = node }), .{});
+    // Deeper than a value can be flattened.
+    var deep: *const SchemaNode = fields[0].node;
+    for (0..64) |_| deep = try writer.allocSchemaNode(.{ .list = deep });
+    try writer.addColumnNested("deepest", deep, .{});
+    try testing.expectError(error.InvalidArgument, writer.addColumnNested("too deep", try writer.allocSchemaNode(.{ .list = deep }), .{}));
+    try writer.begin();
+    try testing.expectError(error.InvalidData, writer.addRow());
+    try writer.beginStruct(0);
+    try writer.setStructField(0, 0, .{ .int32_val = 1 });
+    try writer.endStruct(0);
+    for (0..64) |_| try writer.beginList(2);
+    try writer.appendNestedValue(2, .{ .int32_val = 1 });
+    for (0..64) |_| try writer.endList(2);
+    try writer.addRow();
+    try writer.close();
+}
+
 test "a small footer cannot expand to a large structure" {
     // One row group whose 1 MiB list of columns holds empty structs of one byte each.
     const columns = 1 << 20;

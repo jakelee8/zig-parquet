@@ -120,6 +120,10 @@ pub const PageIndexBuilder = struct {
     pub fn buildColumnIndex(self: *const Self, allocator: std.mem.Allocator) !?format.ColumnIndex {
         if (!self.is_sort_order_valid) return null;
         if (self.entries.items.len == 0) return null;
+        // A page whose values are all NaN has no bounds, and the format then allows no ColumnIndex.
+        if (self.physical_type == .float or self.physical_type == .double) {
+            for (self.entries.items) |entry| if (!entry.all_null and entry.min_bytes.len == 0) return null;
+        }
 
         const n = self.entries.items.len;
 

@@ -10,7 +10,7 @@ All notable changes to this project will be documented in this file.
 - `pqi cat` refuses to hold more than 256 Mi values (rows times columns) at once: those of a row group with `--json`, those of the file for a table. Raise the limit with `--max-values`.
 - Arrow export writes 8-bit and 16-bit integer columns with 1 and 2 bytes per value, the width of their formats (`c`, `C`, `s`, `S`). Before, the buffers held 4-byte values, and Arrow consumers read wrong numbers. Zig code that read these buffers as `i32` must read the narrower type.
 - Arrow export ignores a logical or converted type that the Parquet format does not allow on the column's physical type, and exports the physical type.
-- `DynamicWriter.addRow` returns `error.InvalidData` for a nested value that does not fit its column's schema, and `setValue` returns `error.InvalidArgument` for a flat one. The row stays current, so it can be corrected. Before, `flush` and `close` failed, and no later row could be written.
+- `DynamicWriter.addRow` returns `error.InvalidData` for a nested value that does not fit its column's schema, also when a column whose schema does not allow null is not set. `addColumnNested` returns `error.InvalidArgument` for a schema deeper than 64 levels, and `setValue` returns `error.InvalidArgument` for a flat one. The row stays current, so it can be corrected. Before, `flush` and `close` failed, and no later row could be written.
 - A footer whose parsed metadata takes more than 16 MiB plus 64 times its size returns `error.FooterTooLarge`.
 - The Zig gzip and zstd decoders check the checksums in the data and return `error.DecompressionError` when they differ, as the C libraries do.
 - The schema of an Arrow export gives timestamps with a TIMESTAMP_MILLIS or TIMESTAMP_MICROS converted type the time zone `UTC` (`tsm:UTC`, `tsu:UTC`), as PyArrow does. On import, a timestamp with any time zone is adjusted to UTC; before, only `UTC` was.
@@ -22,11 +22,12 @@ All notable changes to this project will be documented in this file.
 - The Zig brotli decoder returned wrong data or an error for valid data: 22-letter dictionary words, uppercase transforms of letters outside ASCII, dictionary words after more output than the window holds, a first block switch to the previous type, and a last code near the end of the data.
 - The Zig zstd decoder refused pages with a window above 8 MiB, among them every page above 8 MiB that the Zig encoder writes.
 - The C gzip decoder (`c-gzip`) refused pages that compress more than 1000 times and pages above 256 MiB.
-- Min and max statistics and the ColumnIndex of unsigned integers, FLOAT16 and decimals stored as bytes were in the order of the stored bytes, and readers skipped rows that match a filter. They are now left out when that order differs from the type's.
-- Arrow uint32 columns could not be written with a schema from `importSchemaFromArrow`, and uint64 values above 2^63 - 1 returned an error. Nested integers lost their width and sign.
+- Min and max statistics and the ColumnIndex of unsigned integers, FLOAT16 and decimals stored as bytes were in the order of the stored bytes, and readers skipped rows that match a filter. They are now left out when that order differs from the type's. Zero bounds of FLOAT and DOUBLE are written as -0.0 and +0.0, and a column with a page of only NaN has no ColumnIndex.
+- Arrow uint32 columns could not be written with a schema from `importSchemaFromArrow`, and uint64 values above 2^63 - 1 returned an error, also for unsigned columns. Columns that are not unsigned take the values as numbers, and one out of range is an error. Nested integers lost their width and sign.
 - Closing a WASM reader or writer opened on callbacks leaked their context.
 - `TimestampInt96.fromMicros`, `fromMillis` and `fromSeconds` saturate; large values overflowed.
-- Reading files with thousands of columns looked up each column by walking the whole schema.
+- Reading files with thousands of columns, `pqi stats` and `pqi column` looked up each column by walking the whole schema.
+- `pqi column` printed the wrong names for the columns of files with nested columns.
 - In a list of structs, a list or map field with several items moved the next field's first value into the previous row on write (`DynamicWriter`).
 - DELTA_BINARY_PACKED encoding of integers whose differences overflow the column's type.
 - Import of large lists (`+L`) nested in another type read their offsets as 32-bit.

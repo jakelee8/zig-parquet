@@ -32,23 +32,9 @@ const data = try safe.slice(buffer, offset, length);
 
 Grep-verifiable: `rg "safe.cast" src/` audits all external data casts.
 
-### `@intCast` Elimination Status
+### `@intCast`
 
-All production code uses `safe.cast()` — zero `@intCast` remaining:
-
-| Area | Files | `@intCast` Count |
-|------|-------|-----------------|
-| Reader | `leaf_decoder.zig`, `parquet_reader.zig`, `dynamic_reader.zig`, `arrow_batch.zig`, `seekable_reader.zig` | 0 |
-| Writer | `writer.zig`, `column_writer.zig`, `column_write_*.zig`, `row_writer.zig` | 0 |
-| Encoding | `encoding/*.zig` | 0 |
-| Thrift | `thrift/*.zig` | 0 |
-| Format | `format/*.zig` | 0 |
-| Compress | `compress/*.zig` | 0 |
-| Arrow Batch | `arrow_batch.zig` | 0 |
-| C API | `api/c/*.zig` | 0 |
-| WASM API | `api/wasm/*.zig` | 0 |
-| Other | `types.zig`, `arrow.zig`, `schema.zig` | 0 |
-| Tests | `tests/*.zig`, `arrow_batch.zig` tests | ~96 (acceptable) |
+Values from files and callers go through `safe.cast()`. An `@intCast` in production code is for a value that a mask, a table or an earlier check bounds, and a comment names the bound where it is not visible in the expression. List them with `rg "@intCast" src/`.
 
 ### `catch unreachable` Policy
 
@@ -129,6 +115,10 @@ Each decoder in `src/core/compress/` writes at most the page's declared size and
 **Concatenated gzip** (`src/compress/gzip.zig`):
 Iterative decompression handles multiple concatenated gzip streams.
 
+### Hashing Written Values
+
+The dictionary encoder (`DictMap` in `src/core/column_writer.zig`) uses a keyed hash, because values chosen to collide in a fixed hash make it quadratic. The key comes from memory addresses, so it is not secret on WebAssembly or where address space randomization is off.
+
 ## Test Results
 
 ### Previously-Panicking Files
@@ -171,10 +161,6 @@ cd cli && ./validate-wild.sh        # Show failures only
 cd cli && ./validate-wild.sh --all  # Show all results
 cd zig-parquet && zig build test    # Unit tests
 ```
-
-### Hashing Written Values
-
-The dictionary encoder (`DictMap` in `src/core/column_writer.zig`) uses a keyed hash, because values chosen to collide in a fixed hash make it quadratic. The key comes from memory addresses, so it is not secret on WebAssembly or where address space randomization is off.
 
 ## Remaining Work
 
