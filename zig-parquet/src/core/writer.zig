@@ -750,7 +750,10 @@ pub const Writer = struct {
 
         // Flatten each row and append to columns
         for (rows) |row_value| {
-            var row_columns = nested_mod.flattenValue(self.allocator, node, row_value) catch return error.OutOfMemory;
+            var row_columns = nested_mod.flattenValue(self.allocator, node, row_value) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NestingTooDeep => return error.InvalidSchema,
+            };
             defer row_columns.deinit();
 
             for (row_columns.columns.items, 0..) |col, i| {

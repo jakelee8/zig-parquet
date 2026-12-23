@@ -117,7 +117,7 @@ Iterative decompression handles multiple concatenated gzip streams.
 
 ### Hashing Written Values
 
-The dictionary encoder (`DictMap` in `src/core/column_writer.zig`) uses a keyed hash, because values chosen to collide in a fixed hash make it quadratic. The key comes from memory addresses, so it is not secret on WebAssembly or where address space randomization is off.
+The dictionary encoder (`DictBuilder` in `src/core/column_writer.zig`) uses a keyed hash, because values chosen to collide in a fixed hash make it quadratic. The key comes from memory addresses, so it is not secret on WebAssembly or where address space randomization is off.
 
 ## Test Results
 

@@ -89,6 +89,25 @@ test "gzip refuses data that does not match its checksum" {
     try std.testing.expectError(error.DecompressionError, compress.decompress(allocator, packed_data, .gzip, data.len));
 }
 
+test "zstd refuses data that does not match its checksum" {
+    if (!build_options.supports_zstd) return;
+    // Two frames made with `zstd --check`, which ends each with a checksum, and between them a
+    // skippable frame of 3 bytes.
+    const first = "\x28\xb5\x2f\xfd\x04\x58\x59\x00\x00first frame\xcc\x22\x69\x2b";
+    const skipped = "\x50\x2a\x4d\x18\x03\x00\x00\x00abc";
+    const second = "\x28\xb5\x2f\xfd\x04\x58\x31\x00\x00second\x37\x00\x5e\x4d";
+    const plain = "first framesecond";
+    var frames = (first ++ skipped ++ second).*;
+    const out = try compress.decompress(allocator, &frames, .zstd, plain.len);
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings(plain, out);
+    for ([_]usize{ first.len - 1, frames.len - 1 }) |checksum_byte| {
+        frames[checksum_byte] ^= 1;
+        defer frames[checksum_byte] ^= 1;
+        try std.testing.expectError(error.DecompressionError, compress.decompress(allocator, &frames, .zstd, plain.len));
+    }
+}
+
 test "brotli reads every window size and quality of the C encoder" {
     if (!build_options.enable_brotli or !build_options.enable_zig_brotli) return;
     // Words of brotli's static dictionary, some with letters outside ASCII, after more bytes
