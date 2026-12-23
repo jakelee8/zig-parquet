@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const parquet = @import("parquet");
+const safe = parquet.safe;
 const helpers = @import("../helpers.zig");
 const cat = @import("cat.zig");
 
@@ -35,11 +36,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
         try stdout.print("Row Group {}: {} rows\n", .{ rg_idx, rg.num_rows });
 
         // Sizes and compression ratio
-        const compressed: u64 = if (rg.total_compressed_size) |cs|
-            if (cs > 0) @intCast(cs) else @as(u64, @intCast(rg.total_byte_size))
-        else
-            @intCast(rg.total_byte_size);
-        const uncompressed: u64 = @intCast(rg.total_byte_size);
+        const uncompressed = safe.castTo(u64, rg.total_byte_size) catch 0;
+        const declared = safe.castTo(u64, rg.total_compressed_size orelse 0) catch 0;
+        const compressed = if (declared > 0) declared else uncompressed;
 
         try stdout.writeAll("  Compressed: ");
         try helpers.printFileSize(stdout, compressed);
@@ -59,9 +58,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
             const meta = col.meta_data orelse continue;
 
             const col_name = if (col_idx < col_names.len) col_names[col_idx] else "?";
-            try stdout.print("    [{:>2}] {s} ({s}, {s})\n", .{
+            try stdout.print("    [{:>2}] {f} ({s}, {s})\n", .{
                 col_idx,
-                col_name,
+                helpers.text(col_name),
                 helpers.physicalTypeToString(meta.type_),
                 helpers.codecToString(meta.codec),
             });

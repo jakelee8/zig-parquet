@@ -133,7 +133,9 @@ pub const Uuid = struct {
 
             const high = try hexDigit(str[i]);
             const low = try hexDigit(str[i + 1]);
-            bytes[byte_idx] = (high << 4) | low;
+            // With fewer than 4 hyphens the digits hold more than 16 bytes.
+            if (byte_idx == bytes.len) return error.InvalidUuidFormat;
+            bytes[byte_idx] = (@as(u8, high) << 4) | low;
             byte_idx += 1;
             i += 1; // Skip the second hex digit
         }

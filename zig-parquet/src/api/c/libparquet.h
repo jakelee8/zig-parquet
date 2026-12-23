@@ -474,7 +474,9 @@ void zp_writer_free(zp_writer_t handle);
  *            -> close.
  *
  * Column values from the current row are borrowed from the handle and
- * are valid until the next read_row_group or close call.
+ * are valid until the next read_row_group, read_row_group_projected,
+ * next_all or close call. next_all frees the rows of the current row
+ * group when it moves to the next one, so copy the values you keep.
  * ======================================================================== */
 
 #define ZP_ROW_END          11  /* Returned by next() when no more rows */

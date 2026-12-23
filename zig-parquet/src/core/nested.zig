@@ -98,7 +98,7 @@ pub fn flattenValue(
         .column_index = 0,
     };
 
-    try flattenRecursive(node, value, &ctx, false, 0);
+    try flattenRecursive(node, value, &ctx, 0);
 
     return columns;
 }
@@ -107,7 +107,6 @@ fn flattenRecursive(
     node: *const SchemaNode,
     value: Value,
     ctx: *FlattenContext,
-    is_repeated: bool,
     depth: u32,
 ) !void {
     if (depth > max_nesting_depth) return error.NestingTooDeep;
@@ -118,7 +117,7 @@ fn flattenRecursive(
                 try writeNullToLeaves(child, ctx);
             } else {
                 ctx.current_def += 1;
-                try flattenRecursive(child, value, ctx, is_repeated, depth + 1);
+                try flattenRecursive(child, value, ctx, depth + 1);
                 ctx.current_def -= 1;
             }
         },
@@ -140,6 +139,8 @@ fn flattenRecursive(
                 // Empty list: def stays at current level (repeated group has no instances)
                 try writeNullToLeaves(element, ctx);
             } else {
+                // A sibling field after this list starts with the level this list started with.
+                const entry_rep = ctx.current_rep;
                 ctx.current_def += 1;
                 ctx.rep_depth += 1;
                 for (items.?, 0..) |item, i| {
@@ -147,14 +148,11 @@ fn flattenRecursive(
                         // Subsequent elements: rep=rep_depth (indicates repetition at this list level)
                         ctx.current_rep = ctx.rep_depth;
                     }
-                    try flattenRecursive(element, item, ctx, true, depth + 1);
+                    try flattenRecursive(element, item, ctx, depth + 1);
                 }
                 ctx.rep_depth -= 1;
                 ctx.current_def -= 1;
-                if (!is_repeated) {
-                    // Reset rep to 0 after processing list (ready for next top-level record)
-                    ctx.current_rep = 0;
-                }
+                ctx.current_rep = entry_rep;
             }
         },
         .map => |m| {
@@ -176,24 +174,23 @@ fn flattenRecursive(
                 try writeNullToLeaves(m.value, ctx);
                 ctx.column_index -= key_leaves;
             } else {
+                const entry_rep = ctx.current_rep;
                 ctx.current_def += 1;
                 ctx.rep_depth += 1;
                 for (entries.?, 0..) |entry, i| {
                     if (i > 0) {
                         ctx.current_rep = ctx.rep_depth;
                     }
-                    try flattenRecursive(m.key, entry.key, ctx, true, depth + 1);
+                    try flattenRecursive(m.key, entry.key, ctx, depth + 1);
                     ctx.column_index += key_leaves;
                     ctx.current_def += value_extra_def;
-                    try flattenRecursive(m.value, entry.value, ctx, true, depth + 1);
+                    try flattenRecursive(m.value, entry.value, ctx, depth + 1);
                     ctx.current_def -= value_extra_def;
                     ctx.column_index -= key_leaves;
                 }
                 ctx.rep_depth -= 1;
                 ctx.current_def -= 1;
-                if (!is_repeated) {
-                    ctx.current_rep = 0;
-                }
+                ctx.current_rep = entry_rep;
             }
         },
         .struct_ => |s| {
@@ -214,7 +211,7 @@ fn flattenRecursive(
                     var found = false;
                     for (fields.?) |value_field| {
                         if (std.mem.eql(u8, schema_field.name, value_field.name)) {
-                            try flattenRecursive(schema_field.node, value_field.value, ctx, is_repeated, depth + 1);
+                            try flattenRecursive(schema_field.node, value_field.value, ctx, depth + 1);
                             found = true;
                             break;
                         }

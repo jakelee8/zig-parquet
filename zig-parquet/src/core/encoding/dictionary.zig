@@ -22,6 +22,8 @@ pub const StringDictionary = struct {
 
     /// Create a dictionary from PLAIN-encoded byte arrays
     pub fn fromPlain(allocator: std.mem.Allocator, data: []const u8, num_values: usize) !Self {
+        // Each value has a 4-byte length; the count is checked before it sizes an allocation.
+        if (num_values > data.len / 4) return error.EndOfData;
         var values = try allocator.alloc([]const u8, num_values);
         var initialized: usize = 0;
         errdefer {

@@ -247,9 +247,9 @@ pub const Options = struct {
     /// level of its innermost list or map: the entries below it are empty or null lists and
     /// maps, which have no element. Needs `keep_levels`. 0 gives every entry a slot.
     slot_level: u32 = 0,
-    /// Largest decompressed page and dictionary accepted; larger ones return
-    /// `error.AllocationLimitExceeded`. Their sizes come from the page headers and are
-    /// allocated before the data is decoded.
+    /// Largest decompressed page, dictionary and decoded output held accepted; larger ones
+    /// return `error.AllocationLimitExceeded`. The page and dictionary sizes come from the
+    /// page headers and are allocated before the data is decoded.
     limits: parquet_reader.AllocationLimits = .{},
 };
 
@@ -563,6 +563,7 @@ pub const ColumnCursor = struct {
         var builder = Builder{
             .allocator = allocator,
             .large_offsets = options.large_offsets,
+            .max_bytes = options.limits.max_decoded_size,
             .kind = switch (physical) {
                 .boolean => .bits,
                 .int32, .float => .{ .fixed = 4 },
@@ -842,6 +843,8 @@ const Builder = struct {
     allocator: Allocator,
     kind: Kind,
     large_offsets: bool = false,
+    /// `AllocationLimits.max_decoded_size`; see `checkSize`.
+    max_bytes: usize = std.math.maxInt(usize),
     length: usize = 0,
     null_count: usize = 0,
     validity: BufferList = .empty,
@@ -876,6 +879,18 @@ const Builder = struct {
             .fixed => |w| try self.values.ensureTotalCapacity(self.allocator, try mulSize(total, w)),
             .bytes => try self.offsets.ensureTotalCapacity(self.allocator, try mulSize(total + 1, self.offsetWidth())),
         }
+    }
+
+    /// Checks the decoded size of `entries` entries, those held included, when `new_bytes`
+    /// bytes of byte-array data are added to those held. An entry counts as at least one byte.
+    fn checkSize(self: *const Builder, entries: usize, new_bytes: usize) error{AllocationLimitExceeded}!void {
+        const width: usize = switch (self.kind) {
+            .bits => 1,
+            .fixed => |w| @max(w, 1),
+            .bytes => self.offsetWidth(),
+        };
+        const data = if (self.kind == .bytes) self.values.items.len +| new_bytes else 0;
+        if (entries *| width +| data > self.max_bytes) return error.AllocationLimitExceeded;
     }
 
     /// Marks `n` more entries valid. Requires `reserve(n)`.
@@ -915,7 +930,7 @@ const Builder = struct {
 
     /// A new builder with copies of entries `start..start + n`.
     fn copyRange(self: *const Builder, start: usize, n: usize) !Builder {
-        var out = Builder{ .allocator = self.allocator, .kind = self.kind, .large_offsets = self.large_offsets };
+        var out = Builder{ .allocator = self.allocator, .kind = self.kind, .large_offsets = self.large_offsets, .max_bytes = self.max_bytes };
         errdefer out.deinit();
         try out.init(n);
         if (n == 0) return out;
@@ -1356,6 +1371,8 @@ const ChunkDecoder = struct {
         non_null: usize,
         encoding: format.Encoding,
     ) !void {
+        // Entries without a slot (`slot_level`) take room in the kept levels only.
+        try b.checkSize(@max(b.length + n, self.out_def.items.len, self.out_rep.items.len), 0);
         try b.reserve(n);
         // A page without nulls takes the same path as a required column.
         const lv = if (non_null == n) null else levels;
@@ -1655,6 +1672,7 @@ fn appendBytesDict(b: *Builder, dict: BytesDict, levels: ?[]const Level, n: usiz
         if (idx >= count) return error.InvalidPageData;
         total = std.math.add(usize, total, dict.offsets[idx + 1] - dict.offsets[idx]) catch return error.OutOfMemory;
     }
+    try b.checkSize(b.length + n, total);
     try b.values.ensureUnusedCapacity(b.allocator, std.math.add(usize, total, copy_block) catch return error.OutOfMemory);
     var out = b.values.items.len;
     const dst = b.values.items.ptr;

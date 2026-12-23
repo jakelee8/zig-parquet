@@ -46,6 +46,16 @@ pub const AllocationLimits = struct {
     /// Maximum string length in bytes (default: 16MB)
     max_string_length: usize = 16 * 1024 * 1024,
 
+    /// Maximum bytes of decoded entries held for one leaf column (default: 4 GiB, or 1 GiB
+    /// where `usize` has 32 bits): the values, or a byte array's bytes and offsets. A few
+    /// bytes of run-length levels or dictionary indices can stand for millions of entries, so
+    /// the size of a page does not bound what it decodes to.
+    max_decoded_size: usize = if (@bitSizeOf(usize) > 32) 4 * 1024 * 1024 * 1024 else 1024 * 1024 * 1024,
+
+    /// Maximum rows one row-API read returns (default: 128 Mi). Each value of a row takes
+    /// more memory than its decoded entry, down to one bit for a boolean.
+    max_rows: usize = 128 * 1024 * 1024,
+
     /// Check if a dictionary size is within limits
     pub fn checkDictionarySize(self: AllocationLimits, size: usize) ReaderError!void {
         if (size > self.max_dictionary_size) return error.AllocationLimitExceeded;
@@ -69,9 +79,10 @@ pub const AllocationLimits = struct {
         .max_dictionary_size = std.math.maxInt(usize),
         .max_page_size = std.math.maxInt(usize),
         .max_string_length = std.math.maxInt(usize),
+        .max_decoded_size = std.math.maxInt(usize),
+        .max_rows = std.math.maxInt(usize),
     };
 };
-
 
 /// Result of parsing a Parquet file footer
 pub const FooterInfo = struct {
@@ -272,10 +283,7 @@ pub const PageIterator = struct {
 
         // Get the compressed body
         const compressed_size = safe.cast(header.compressed_page_size) catch return error.IntegerOverflow;
-        if (header_end + compressed_size > self.page_data.len) {
-            freePageHeaderContents(self.allocator, &header);
-            return error.InvalidPageData;
-        }
+        if (compressed_size > self.page_data.len - header_end) return error.InvalidPageData;
 
         const body = try safe.slice(self.page_data, header_end, compressed_size);
         const next_pos = header_end + compressed_size;
@@ -284,12 +292,8 @@ pub const PageIterator = struct {
         if (self.checksum_options.validate_page_checksum) {
             if (header.crc) |expected_crc| {
                 const actual_crc = computePageCrc(body);
-                if (actual_crc != expected_crc) {
-                    freePageHeaderContents(self.allocator, &header);
-                    return error.PageChecksumMismatch;
-                }
+                if (actual_crc != expected_crc) return error.PageChecksumMismatch;
             } else if (self.checksum_options.strict_checksum) {
-                freePageHeaderContents(self.allocator, &header);
                 return error.MissingPageChecksum;
             }
         }

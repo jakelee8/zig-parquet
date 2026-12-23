@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Breaking changes
+- A column whose number of rows differs from its row group's returns `error.InvalidRowCount` in the row API, `readColumns` and batches with `read_ahead`. Before, the row API filled missing rows with nulls and dropped extra ones.
+- Reads refuse a column that decodes to more than 4 GiB (1 GiB on 32-bit targets) held at once, and row reads refuse more than 128 Mi rows per row group, with `error.AllocationLimitExceeded`. Raise the limits with `.limits`: `max_decoded_size` and `max_rows`.
+- Arrow export ignores a logical or converted type that the Parquet format does not allow on the column's physical type, and exports the physical type.
+- `pqi` prints control characters and invalid UTF-8 in file text as escapes (`\n`, `\u001b`, `\xff`); `pqi cat --json` replaces invalid UTF-8 with U+FFFD.
+
+### Fixed
+- In a list of structs, a list or map field with several items moved the next field's first value into the previous row on write (`DynamicWriter`).
+- DELTA_BINARY_PACKED encoding of integers whose differences overflow the column's type.
+- Import of large lists (`+L`) nested in another type read their offsets as 32-bit.
+- `DynamicWriter.addRow` adds nothing when a required column is not set; `flush` keeps the bytes of a row not yet added; `addColumn` copies the CRS of geometry and geography columns.
+- `SchemaNode.buildFromElements` reads a repeated group with several fields as the list's element.
+- `Uuid.parse` compiles.
+- `pqi stats` crashed on files with nested columns.
+
+### Security
+- Memory errors: the C and WASM row readers freed uninitialised column names; the C codecs freed the output twice on corrupt data (`c-only` and `c-<codec>` builds); the WASM row readers freed the callback adapter twice when an open failed; the Arrow list and map writers freed unset rows after a value out of range; `PageIterator` freed page statistics twice; Arrow export could describe more data than a buffer holds.
+- Panics and stack overflows: RLE runs of bit widths 25 to 31, damaged brotli data, nested LIST schemas, nested WKB collections, and malformed footers in `pqi`.
+- Allocations and time: row counts, batch lists, string dictionaries, page index blobs and schema child counts are checked against the data; Thrift lists of the `stop` type are rejected.
+- CI actions are pinned to commits, Python packages to `uv.lock`, and only the release job can write to the repository.
+
 ## [0.3.0] - 2026-11-12
 
 ### Breaking changes

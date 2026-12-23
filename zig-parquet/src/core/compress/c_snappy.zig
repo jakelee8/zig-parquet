@@ -29,7 +29,6 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     );
 
     if (status != c.SNAPPY_OK) {
-        allocator.free(dst);
         return error.CompressionError;
     }
 
@@ -54,12 +53,10 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     );
 
     if (status != c.SNAPPY_OK) {
-        allocator.free(result);
         return error.DecompressionError;
     }
 
     if (output_length != uncompressed_size) {
-        allocator.free(result);
         return error.DecompressionError;
     }
 

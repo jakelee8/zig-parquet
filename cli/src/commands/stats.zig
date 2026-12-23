@@ -3,7 +3,6 @@
 const std = @import("std");
 const parquet = @import("parquet");
 const helpers = @import("../helpers.zig");
-const cat = @import("cat.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !void {
     var stdout_buf: [8192]u8 = undefined;
@@ -73,7 +72,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
 
     // Print created_by if available
     if (reader.metadata.created_by) |created_by| {
-        try stdout.print("Created by: {s}\n", .{created_by});
+        try stdout.print("Created by: {f}\n", .{helpers.text(created_by)});
     }
 
     // Print version
@@ -83,7 +82,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     if (reader.metadata.key_value_metadata) |kvs| {
         try stdout.writeAll("\nMetadata:\n");
         for (kvs) |kv| {
-            try stdout.print("  {s}: {s}\n", .{ kv.key, kv.value orelse "(null)" });
+            try stdout.print("  {f}: {f}\n", .{ helpers.text(kv.key), helpers.text(kv.value orelse "(null)") });
         }
     }
 
@@ -101,20 +100,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
 
     // Print column statistics (for first row group)
     try stdout.writeAll("\nColumn Statistics:\n");
-    const col_names = cat.getTopLevelColumnNames(allocator, reader.getSchema()) catch {
-        try stdout.writeAll("  (unable to get column names)\n");
-        try stdout.flush();
-        return;
-    };
-    defer allocator.free(col_names);
-
     for (0..num_columns) |col_idx| {
-        const col_type: ?parquet.format.PhysicalType = if (reader.getLeafSchemaElement(col_idx)) |elem| elem.type_ else null;
+        const elem = helpers.getLeafElement(reader.getSchema(), col_idx) orelse continue;
+        const col_type = elem.type_;
         const stats = reader.getColumnStatistics(col_idx, 0);
 
-        try stdout.print("  [{:>2}] {s} ({s}): ", .{
+        try stdout.print("  [{:>2}] {f} ({s}): ", .{
             col_idx,
-            col_names[col_idx],
+            helpers.text(elem.name),
             if (col_type) |t| helpers.physicalTypeToString(t) else "?",
         });
 

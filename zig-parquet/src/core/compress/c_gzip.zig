@@ -57,7 +57,6 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
         c.Z_DEFAULT_STRATEGY, // strategy
     );
     if (result != c.Z_OK) {
-        allocator.free(dst);
         return error.CompressionError;
     }
 
@@ -65,7 +64,6 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     result = c.deflate(&stream, c.Z_FINISH);
     if (result != c.Z_STREAM_END) {
         _ = c.deflateEnd(&stream);
-        allocator.free(dst);
         return error.CompressionError;
     }
 
@@ -102,10 +100,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     errdefer allocator.free(dst);
 
     // Initialize zlib stream for gzip decompression
-    const avail_out = std.math.cast(c_uint, dst.len) orelse {
-        allocator.free(dst);
-        return error.DecompressionError;
-    };
+    const avail_out = std.math.cast(c_uint, dst.len) orelse return error.DecompressionError;
     var stream: c.z_stream = .{
         .next_in = @constCast(compressed.ptr),
         .avail_in = std.math.cast(c_uint, compressed.len) orelse return error.DecompressionError,
@@ -126,7 +121,6 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     // inflateInit2 with gzip format (windowBits = 15 + 16)
     var result = c.inflateInit2(&stream, GZIP_WINDOW_BITS);
     if (result != c.Z_OK) {
-        allocator.free(dst);
         return error.DecompressionError;
     }
 
@@ -145,13 +139,11 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
                 const reset_result = c.inflateReset(&stream);
                 if (reset_result != c.Z_OK) {
                     _ = c.inflateEnd(&stream);
-                    allocator.free(dst);
                     return error.DecompressionError;
                 }
             }
         } else if (result != c.Z_OK) {
             _ = c.inflateEnd(&stream);
-            allocator.free(dst);
             return error.DecompressionError;
         }
     }
@@ -162,7 +154,6 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
     // Verify output size matches expected
     if (decompressed_size != uncompressed_size) {
-        allocator.free(dst);
         return error.DecompressionError;
     }
 

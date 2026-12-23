@@ -527,9 +527,11 @@ pub const SchemaNode = union(enum) {
 
         if (elem.converted_type) |ct| {
             if (ct == format.ConvertedType.LIST) {
-                return buildListNode(allocator, schema, idx, elem, nc, depth);
+                if (nc != 1) return error.InvalidSchema;
+                return buildListNode(allocator, schema, idx, elem, depth);
             }
             if (ct == format.ConvertedType.MAP or ct == format.ConvertedType.MAP_KEY_VALUE) {
+                if (nc != 1) return error.InvalidSchema;
                 return buildMapNode(allocator, schema, idx, elem, depth);
             }
         }
@@ -542,24 +544,24 @@ pub const SchemaNode = union(enum) {
         schema: []const format.SchemaElement,
         idx: usize,
         container: format.SchemaElement,
-        nc: usize,
         depth: u16,
     ) BuildError!BuildResult {
-        if (nc != 1) return error.InvalidSchema;
         // LIST schema: container(LIST) -> list(REPEATED) -> element
         var inner_idx = idx + 1;
         if (inner_idx >= schema.len) return error.InvalidSchema;
 
         const repeated_group = schema[inner_idx];
-        if (repeated_group.num_children != null) {
+        if (repeated_group.num_children) |repeated_nc| {
+            if (repeated_nc < 1) return error.InvalidSchema;
             // Check if the repeated child is itself a LIST or MAP (2-level nested encoding).
-            // In this case the repeated group IS the element, not a 3-level wrapper.
+            // In this case the repeated group IS the element, not a 3-level wrapper. So is a
+            // group with several fields: a wrapper has only the element.
             const is_nested_type = if (repeated_group.converted_type) |ct|
                 ct == format.ConvertedType.LIST or ct == format.ConvertedType.MAP or ct == format.ConvertedType.MAP_KEY_VALUE
             else
                 false;
 
-            if (!is_nested_type) {
+            if (!is_nested_type and repeated_nc == 1) {
                 // Standard 3-level: skip the wrapper group to reach the element
                 inner_idx += 1;
                 if (inner_idx >= schema.len) return error.InvalidSchema;
@@ -567,7 +569,7 @@ pub const SchemaNode = union(enum) {
         }
 
         const element_result = try buildFromElementsImpl(allocator, schema, inner_idx, depth + 1);
-        const end_idx = skipSubtree(schema, idx);
+        const end_idx = element_result.next_idx;
 
         const node = try allocator.create(SchemaNode);
         node.* = .{ .list = element_result.node };
@@ -600,7 +602,7 @@ pub const SchemaNode = union(enum) {
         // Key-only maps (sets) have no value column. Arrow doesn't support
         // MAP without a value, so follow Arrow C++ and treat them as a list.
         if (kv_nc == 1) {
-            return buildListNode(allocator, schema, idx, container, 1, depth);
+            return buildListNode(allocator, schema, idx, container, depth);
         }
 
         const key_idx = kv_idx + 1;
@@ -608,7 +610,7 @@ pub const SchemaNode = union(enum) {
 
         const key_result = try buildFromElementsImpl(allocator, schema, key_idx, depth + 1);
         const value_result = try buildFromElementsImpl(allocator, schema, key_result.next_idx, depth + 1);
-        const end_idx = skipSubtree(schema, idx);
+        const end_idx = value_result.next_idx;
 
         const node = try allocator.create(SchemaNode);
         node.* = .{ .map = .{ .key = key_result.node, .value = value_result.node } };
@@ -631,6 +633,8 @@ pub const SchemaNode = union(enum) {
         nc: usize,
         depth: u16,
     ) BuildError!BuildResult {
+        // Each child is at least one element; the count is checked before it sizes an allocation.
+        if (nc > schema.len - idx - 1) return error.InvalidSchema;
         const fields = try allocator.alloc(Field, nc);
         var child_idx = idx + 1;
 
@@ -653,19 +657,6 @@ pub const SchemaNode = union(enum) {
             }
         }
         return .{ .node = node, .next_idx = child_idx };
-    }
-
-    fn skipSubtree(schema: []const format.SchemaElement, start: usize) usize {
-        var i = start;
-        var to_visit: usize = 1;
-        while (to_visit > 0 and i < schema.len) {
-            to_visit -= 1;
-            if (schema[i].num_children) |nc| {
-                to_visit += safe.castTo(usize, nc) catch return schema.len;
-            }
-            i += 1;
-        }
-        return i;
     }
 };
 

@@ -58,8 +58,9 @@ pub const DynamicReaderOptions = struct {
     /// the reader's allocator and source must allow concurrent use. Null decodes them one
     /// after another on the calling thread.
     io: ?std.Io = null,
-    /// Largest decompressed page (default 128 MiB) and dictionary (64 MiB) accepted by row
-    /// reads; larger ones return `error.AllocationLimitExceeded`.
+    /// Largest decompressed page (default 128 MiB), dictionary (64 MiB), decoded column
+    /// (4 GiB) and number of rows (128 Mi) accepted by a row read; larger ones return
+    /// `error.AllocationLimitExceeded`.
     limits: parquet_reader.AllocationLimits = .{},
 };
 
@@ -472,6 +473,7 @@ pub const DynamicReader = struct {
         // Ranges that overlap (from a damaged page index) can count more rows than the row
         // group holds; the rows are allocated from this count.
         if (num_rows > rg_rows) return error.InvalidPageIndex;
+        if (num_rows > self.limits.max_rows) return error.AllocationLimitExceeded;
 
         if (num_rows == 0 or num_leaf_columns == 0) {
             return try self.allocator.alloc(Row, 0);
@@ -499,8 +501,6 @@ pub const DynamicReader = struct {
         defer tree_arena.deinit();
         const tree = if (is_flat) null else try schema_tree.buildSchemaTree(tree_arena.allocator(), schema);
 
-        // Every row's values in one block of the row storage, filled one output column at a
-        // time.
         const output_indices = col_indices orelse blk: {
             const all = try self.allocator.alloc(usize, num_top_columns);
             for (all, 0..) |*v, i| v.* = i;
@@ -508,12 +508,18 @@ pub const DynamicReader = struct {
         };
         defer if (col_indices == null) self.allocator.free(output_indices);
         const num_out = output_indices.len;
-        const all_values = try self.rowAllocator().alloc(Value, try std.math.mul(usize, num_rows, num_out));
+        if (num_out == 0) {
+            // No column shows whether the row count holds: check it against the first leaf.
+            var rl = try self.decodeRowLeaf(0, src, true);
+            defer rl.leaf.deinit(self.allocator);
+            if (rl.rowCount() != num_rows) return error.InvalidRowCount;
+        }
+        var row_values: RowValues = .{ .num_rows = num_rows, .num_out = num_out };
 
         // The columns are decoded as parallel tasks when there is a `decode_io`. The row
         // storage and its arena are not thread-safe, so handing byte buffers to the storage
         // and assembling nested columns (which allocates in the arena) wait until the tasks
-        // finish. Without a `decode_io`, each column is completed in its turn, as before.
+        // finish. Without a `decode_io`, each column is completed in its turn.
         const slots = try self.allocator.alloc(ColumnSlot, num_out);
         defer self.allocator.free(slots);
         @memset(slots, .{});
@@ -523,13 +529,12 @@ pub const DynamicReader = struct {
             .src = src,
             .tree = tree,
             .output_indices = output_indices,
-            .values = all_values,
-            .num_out = num_out,
-            .num_rows = num_rows,
+            .values = &row_values,
             .slots = slots,
             .in_task = self.decode_io == null,
         };
         try parallel.forEach(self.decode_io, self.allocator, num_out, &columns, RowColumnTask.run);
+        const all_values = try row_values.get(self);
         for (slots, 0..) |*slot, out_idx| try self.finishColumn(slot, all_values[out_idx..], num_out, num_rows);
 
         const rows = try self.allocator.alloc(Row, num_rows);
@@ -539,6 +544,27 @@ pub const DynamicReader = struct {
         self.storage.?.retainMany(num_rows);
         return rows;
     }
+
+    /// Every row's values in one block of the row storage, filled one output column at a time.
+    /// The row count comes from the file footer, so the block is allocated only once a decoded
+    /// column has that many rows.
+    const RowValues = struct {
+        num_rows: usize,
+        num_out: usize,
+        values: ?[]Value = null,
+        /// Column tasks can ask for the block at the same time.
+        mutex: std.Io.Mutex = .init,
+
+        fn get(self: *RowValues, reader: *Self) std.mem.Allocator.Error![]Value {
+            if (reader.decode_io) |io| self.mutex.lockUncancelable(io);
+            defer if (reader.decode_io) |io| self.mutex.unlock(io);
+            if (self.values) |values| return values;
+            const len = std.math.mul(usize, self.num_rows, self.num_out) catch return error.OutOfMemory;
+            const values = try reader.rowAllocator().alloc(Value, len);
+            self.values = values;
+            return values;
+        }
+    };
 
     const RowLeaf = struct {
         leaf: leaf_decoder.Leaf,
@@ -552,12 +578,17 @@ pub const DynamicReader = struct {
         max_def: u32,
         max_rep: u32,
 
-        /// The buffers with `values` in place, limited to the first `max_len` entries.
-        fn view(self: *const RowLeaf, max_len: usize) leaf_decoder.Buffers {
+        /// The buffers with `values` in place.
+        fn view(self: *const RowLeaf) leaf_decoder.Buffers {
             var v = self.leaf.buffers;
             v.values = self.values;
-            v.length = @min(v.length, max_len);
             return v;
+        }
+
+        /// Rows of the leaf: its entries or, with kept repetition levels, those at level 0.
+        fn rowCount(self: *const RowLeaf) usize {
+            const rep = self.leaf.rep_levels orelse return self.leaf.buffers.length;
+            return std.mem.countScalar(leaf_decoder.Level, rep, 0);
         }
     };
 
@@ -608,7 +639,7 @@ pub const DynamicReader = struct {
     }
 
     const RowColumnError = ErrorSetOf(decodeRowLeaf) || ErrorSetOf(leaf_decoder.writeValues) ||
-        ErrorSetOf(nested_rows.nodeValues) || std.mem.Allocator.Error;
+        ErrorSetOf(nested_rows.nodeValues) || std.mem.Allocator.Error || error{InvalidRowCount};
 
     /// What a column task leaves for `finishColumn`.
     const ColumnSlot = struct {
@@ -629,47 +660,45 @@ pub const DynamicReader = struct {
     };
 
     /// Decodes output column `i` of a row read and writes its values to every `num_out`-th
-    /// entry of `values[i..]`. A flat column is written in the task. A nested column is
-    /// assembled in the task when `in_task` is set, otherwise by `finishColumn`.
+    /// entry of `values` from `i` on. A flat column is written in the task. A nested column is
+    /// assembled in the task when `in_task` is set, otherwise by `finishColumn`. A column with
+    /// another number of rows than the row group returns `error.InvalidRowCount`.
     const RowColumnTask = struct {
         reader: *Self,
         src: RowSource,
         tree: ?[]const schema_tree.Node,
         output_indices: []const usize,
-        values: []Value,
-        num_out: usize,
-        num_rows: usize,
+        values: *RowValues,
         slots: []ColumnSlot,
         in_task: bool,
 
         fn run(self: *const RowColumnTask, i: usize) RowColumnError!void {
             const r = self.reader;
             const top_idx = self.output_indices[i];
-            const out = self.values[i..];
             const slot = &self.slots[i];
             const node: ?*const schema_tree.Node = if (self.tree) |t| &t[top_idx] else null;
             if (node == null or node.?.kind == .leaf) {
                 const leaf_idx = if (node) |n| n.physical_start else top_idx;
                 // A byte-array leaf, which the written values reference, goes to the slot;
                 // from there `ColumnSlot.release` or `finishColumn` frees it.
-                slot.bytes = try self.writeLeaf(leaf_idx, out) orelse return;
+                slot.bytes = try self.writeLeaf(leaf_idx, i) orelse return;
             } else {
                 slot.node = node.?;
                 slot.leaves = try self.decodeNodeLeaves(node.?);
             }
-            if (self.in_task) try r.finishColumn(slot, out, self.num_out, self.num_rows);
+            if (self.in_task) try r.finishColumn(slot, (try self.values.get(r))[i..], self.values.num_out, self.values.num_rows);
         }
 
         /// Decodes leaf `leaf_idx` and writes its values to every `num_out`-th entry of
-        /// `out`. Returns the leaf when its values reference its values buffer (byte
-        /// arrays); otherwise frees it and returns null.
-        fn writeLeaf(self: *const RowColumnTask, leaf_idx: usize, out: []Value) RowColumnError!?RowLeaf {
+        /// `values` from `i` on. Returns the leaf when its values reference its values buffer
+        /// (byte arrays); otherwise frees it and returns null.
+        fn writeLeaf(self: *const RowColumnTask, leaf_idx: usize, i: usize) RowColumnError!?RowLeaf {
             const r = self.reader;
             var rl = try r.decodeRowLeaf(leaf_idx, self.src, false);
             errdefer rl.leaf.deinit(r.allocator);
-            const view = rl.view(self.num_rows);
-            try leaf_decoder.writeValues(&view, rl.element, out, self.num_out);
-            for (view.length..self.num_rows) |row| out[row * self.num_out] = .{ .null_val = {} };
+            if (rl.rowCount() != self.values.num_rows) return error.InvalidRowCount;
+            const view = rl.view();
+            try leaf_decoder.writeValues(&view, rl.element, (try self.values.get(r))[i..], self.values.num_out);
             if (rl.bytes) return rl;
             rl.leaf.deinit(r.allocator);
             return null;
@@ -687,6 +716,7 @@ pub const DynamicReader = struct {
             for (leaves, 0..) |*rl, k| {
                 rl.* = try r.decodeRowLeaf(node.physical_start + k, self.src, true);
                 decoded = k + 1;
+                if (rl.rowCount() != self.values.num_rows) return error.InvalidRowCount;
             }
             return leaves;
         }
@@ -748,14 +778,13 @@ pub const DynamicReader = struct {
     }
 
     /// Assembles the values of nested top-level column `node` from its decoded `leaves` in the
-    /// row storage (see `nested_rows`) and writes them to `out[r * stride]` for `r < num_rows`;
-    /// rows past the column's values get null.
+    /// row storage (see `nested_rows`) and writes them to `out[r * stride]` for `r < num_rows`.
     fn assembleNodeIntoRows(self: *Self, node: *const schema_tree.Node, row_leaves: []RowLeaf, out: []Value, stride: usize, num_rows: usize) !void {
         const leaves = try self.allocator.alloc(nested_rows.Leaf, row_leaves.len);
         defer self.allocator.free(leaves);
         for (row_leaves, leaves) |*rl, *l| {
             l.* = .{
-                .buffers = rl.view(std.math.maxInt(usize)),
+                .buffers = rl.view(),
                 .def_levels = rl.leaf.def_levels,
                 .rep_levels = rl.leaf.rep_levels,
                 .element = rl.element,
@@ -773,7 +802,8 @@ pub const DynamicReader = struct {
         };
         const values = try nested_rows.nodeValues(&ctx, node, self.allocator);
         defer self.allocator.free(values);
-        for (0..num_rows) |r| out[r * stride] = if (r < values.len) values[r] else .{ .null_val = {} };
+        if (values.len != num_rows) return error.InvalidRowCount;
+        for (values, 0..) |v, r| out[r * stride] = v;
     }
 
     /// Read raw page data for a column chunk

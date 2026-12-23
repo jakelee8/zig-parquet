@@ -85,6 +85,21 @@ Check `uncompressed_size >= rep_len + def_len` before subtraction. Returns `EndO
 **Uuid/Interval slice-to-array conversion** (`src/reader/row_reader.zig`):
 Call sites convert `[]const u8` from column decoder to fixed-size arrays (`[16]u8` for Uuid, `[12]u8` for Interval). Added length checks before the conversion to prevent out-of-bounds access on short data.
 
+### Counts From the Footer and Page Headers
+
+A count from the file sizes an allocation only after a check against the data:
+
+- **Rows** (`src/core/dynamic_reader.zig`, `src/core/arrow_batch.zig`): the row block is allocated once a decoded column has the row group's row count, and batch lists grow with the rows decoded. A column with another number of rows returns `InvalidRowCount`.
+- **Decoded entries** (`src/core/leaf_decoder.zig`): run-length levels and dictionary indices expand without bound, so `AllocationLimits.max_decoded_size` limits the decoded bytes held for a column and `max_rows` the rows of a row read. Both return `AllocationLimitExceeded`.
+- **Schema children** (`format.topLevelIndices`, `src/core/schema_tree.zig`, `src/core/schema.zig`): a child count above the elements left returns `InvalidSchema`, and each recursion has a depth limit.
+- **Dictionary values, page index blobs, Thrift lists**: checked against the page, the file and the bytes left.
+
+`src/tests/malformed_input_test.zig` has a case for each.
+
+### One Owner on Error
+
+An `errdefer` beside an allocation frees it on every error return, so no error path frees it explicitly as well. A slice whose elements a `defer` frees is set to an empty value before the first statement that can fail.
+
 ### Integer Cast Safety
 
 **Safe casting helpers** (`src/core/dynamic_reader.zig`):
@@ -138,6 +153,7 @@ Iterative decompression handles multiple concatenated gzip streams.
 | `bad_data/ARROW-GH-41321.parquet` | `InvalidBitWidth` | Intentionally malformed |
 | `bad_data/ARROW-RS-GH-6229-DICTHEADER.parquet` | `InvalidPageSize` | Intentionally malformed |
 | `bad_data/PARQUET-1481.parquet` | `SchemaParseError` | Intentionally malformed |
+| `bad_data/ARROW-RS-GH-6229-LEVELS.parquet` | `InvalidRowCount` | Intentionally malformed |
 | `data/fixed_length_byte_array.parquet` | `EndOfData` | Malformed data |
 | `data/nation.dict-malformed.parquet` | `EndOfData` | Malformed data |
 | `data/datapage_v1-corrupt-checksum.parquet` | `PageChecksumMismatch` | Corrupt checksum (see note) |

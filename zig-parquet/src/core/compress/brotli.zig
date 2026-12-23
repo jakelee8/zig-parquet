@@ -81,7 +81,7 @@ const BitReader = struct {
     }
 
     fn bitsAvailable(self: *const BitReader) usize {
-        return self.data.len * 8 - self.pos;
+        return self.data.len * 8 -| self.pos;
     }
 
     fn readBits(self: *BitReader, n: u5) Error!u32 {
@@ -1017,6 +1017,8 @@ fn readHuffmanCode(allocator: std.mem.Allocator, reader: *BitReader, alphabet_si
             } else {
                 symbols[i] = @intCast(try reader.readBitsWide(@intCast(sym_bits)));
             }
+            // `sym_bits` bits can hold values past the alphabet.
+            if (symbols[i] >= alphabet_size) return error.DecompressionError;
         }
 
         if (nsym == 4) {
@@ -1208,6 +1210,8 @@ fn readCodeLengthCodeLength(reader: *BitReader) Error!u8 {
     val >>= bit_offset;
     const idx: u4 = @intCast(val & 0xF);
 
+    // The bits past the end of the input were read as 0 above.
+    if (prefix_lengths[idx] > reader.bitsAvailable()) return error.DecompressionError;
     reader.pos += prefix_lengths[idx];
     return prefix_values[idx];
 }

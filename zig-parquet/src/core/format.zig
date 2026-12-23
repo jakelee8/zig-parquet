@@ -57,6 +57,7 @@ pub const getColumnInfo = schema_utils.getColumnInfo;
 pub const maxDefinitionLevel = schema_utils.maxDefinitionLevel;
 pub const maxRepetitionLevel = schema_utils.maxRepetitionLevel;
 pub const computeBitWidth = schema_utils.computeBitWidth;
+pub const topLevelIndices = schema_utils.topLevelIndices;
 
 // File format constants
 pub const PARQUET_MAGIC: *const [4]u8 = "PAR1";

@@ -96,6 +96,36 @@ pub fn isGroup(elem: SchemaElement) bool {
     return elem.num_children != null;
 }
 
+/// Indices in `schema` of the root's children, in order. Empty when the root is not a group.
+/// A child count that the elements after the root do not cover returns `error.InvalidSchema`.
+/// The caller frees the slice.
+pub fn topLevelIndices(allocator: std.mem.Allocator, schema: []const SchemaElement) error{ OutOfMemory, InvalidSchema }![]usize {
+    const count = if (schema.len == 0) 0 else safe.castTo(usize, schema[0].num_children orelse 0) catch 0;
+    // Each child is at least one element; the count is checked before it sizes an allocation.
+    if (count > 0 and count > schema.len - 1) return error.InvalidSchema;
+    const indices = try allocator.alloc(usize, count);
+    errdefer allocator.free(indices);
+    var next: usize = 1;
+    for (indices) |*index| {
+        if (next >= schema.len) return error.InvalidSchema;
+        index.* = next;
+        next = skipSubtree(schema, next);
+    }
+    return indices;
+}
+
+/// The index after the element at `start` and all its descendants, at most `schema.len`.
+fn skipSubtree(schema: []const SchemaElement, start: usize) usize {
+    var idx = start;
+    var to_visit: usize = 1;
+    while (to_visit > 0 and idx < schema.len) : (idx += 1) {
+        to_visit -= 1;
+        const children = safe.castTo(usize, schema[idx].num_children orelse 0) catch 0;
+        to_visit = std.math.add(usize, to_visit, children) catch return schema.len;
+    }
+    return idx;
+}
+
 // Internal traversal state
 const TraversalState = struct {
     schema: []const SchemaElement,

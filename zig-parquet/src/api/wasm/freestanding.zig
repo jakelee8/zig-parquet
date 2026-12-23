@@ -847,8 +847,7 @@ export fn zp_row_reader_open_host(ctx: u32) i32 {
     };
 
     const handle = RowReaderHandle.openCallbacks(cb) catch |e| {
-        allocator.destroy(cb);
-        allocator.destroy(host_ctx);
+        allocator.destroy(host_ctx); // openCallbacks freed `cb`
         return -err.mapError(e);
     };
 

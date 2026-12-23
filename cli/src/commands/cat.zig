@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const parquet = @import("parquet");
+const helpers = @import("../helpers.zig");
 const safe = parquet.safe;
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json_mode: bool) !void {
@@ -35,7 +36,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
     if (json_mode) {
         try outputJson(allocator, &reader, column_names, stdout);
     } else {
-        try outputTable(allocator, &reader, column_names, stdout);
+        try printTable(allocator, &reader, column_names, std.math.maxInt(usize), stdout);
     }
 
     try stdout.flush();
@@ -47,7 +48,6 @@ fn outputJson(
     column_names: []const []const u8,
     writer: *std.Io.Writer,
 ) !void {
-    _ = allocator;
     var iter = reader.rowIterator();
     defer iter.deinit();
 
@@ -61,21 +61,24 @@ fn outputJson(
                 try writer.print("\"col{d}\"", .{col_idx});
             }
             try writer.writeAll(":");
-            try writeJsonValue(writer, val);
+            try writeJsonValue(allocator, writer, val);
         }
         try writer.writeAll("}\n");
     }
 }
 
-fn outputTable(
+/// Prints the first `max_rows` rows as a table.
+pub fn printTable(
     allocator: std.mem.Allocator,
     reader: *parquet.DynamicReader,
     column_names: []const []const u8,
+    max_rows: usize,
     writer: *std.Io.Writer,
 ) !void {
     const total_rows: usize = safe.cast(reader.getTotalNumRows()) catch 0;
+    const rows_to_show = @min(max_rows, total_rows);
 
-    if (total_rows == 0) {
+    if (rows_to_show == 0) {
         try writer.writeAll("(empty table)\n");
         return;
     }
@@ -90,16 +93,25 @@ fn outputTable(
         all_rows.deinit(allocator);
     }
 
+    var header: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (header.items) |name| allocator.free(name);
+        header.deinit(allocator);
+    }
     var col_widths = try allocator.alloc(usize, column_names.len);
     defer allocator.free(col_widths);
-    for (column_names, 0..) |name, i| {
-        col_widths[i] = name.len;
+    for (column_names, col_widths) |name, *width| {
+        try header.ensureUnusedCapacity(allocator, 1);
+        const shown = try std.fmt.allocPrint(allocator, "{f}", .{helpers.text(name)});
+        header.appendAssumeCapacity(shown);
+        width.* = shown.len;
     }
 
     var iter = reader.rowIterator();
     defer iter.deinit();
 
-    while (try iter.next()) |row| {
+    while (all_rows.items.len < rows_to_show) {
+        const row = try iter.next() orelse break;
         const num_cols = @min(row.values.len, column_names.len);
         var cells = try allocator.alloc([]const u8, column_names.len);
         for (0..column_names.len) |col_idx| {
@@ -115,7 +127,7 @@ fn outputTable(
 
     // Print header
     try writer.writeAll("|");
-    for (column_names, 0..) |name, i| {
+    for (header.items, 0..) |name, i| {
         try writer.print(" {s:<[1]} |", .{ name, col_widths[i] });
     }
     try writer.writeAll("\n");
@@ -138,13 +150,17 @@ fn outputTable(
         }
         try writer.writeAll("\n");
     }
+
+    if (total_rows > rows_to_show) {
+        try writer.print("\n({} of {} rows shown)\n", .{ rows_to_show, total_rows });
+    }
 }
 
 // ============================================================================
 // JSON formatting
 // ============================================================================
 
-fn writeJsonValue(writer: *std.Io.Writer, val: parquet.Value) !void {
+fn writeJsonValue(allocator: std.mem.Allocator, writer: *std.Io.Writer, val: parquet.Value) !void {
     switch (val) {
         .null_val => try writer.writeAll("null"),
         .bool_val => |v| try writer.writeAll(if (v) "true" else "false"),
@@ -164,7 +180,7 @@ fn writeJsonValue(writer: *std.Io.Writer, val: parquet.Value) !void {
             try writer.writeAll("[");
             for (items, 0..) |item, i| {
                 if (i > 0) try writer.writeAll(",");
-                try writeJsonValue(writer, item);
+                try writeJsonValue(allocator, writer, item);
             }
             try writer.writeAll("]");
         },
@@ -175,12 +191,14 @@ fn writeJsonValue(writer: *std.Io.Writer, val: parquet.Value) !void {
                 if (entry.key.asBytes()) |k| {
                     try writeJsonString(writer, k);
                 } else {
-                    try writer.writeAll("\"");
-                    try writeJsonValue(writer, entry.key);
-                    try writer.writeAll("\"");
+                    // A JSON key is a string: the key's own JSON, escaped.
+                    var key: std.Io.Writer.Allocating = .init(allocator);
+                    defer key.deinit();
+                    try writeJsonValue(allocator, &key.writer, entry.key);
+                    try writeJsonString(writer, key.written());
                 }
                 try writer.writeAll(":");
-                try writeJsonValue(writer, entry.value);
+                try writeJsonValue(allocator, writer, entry.value);
             }
             try writer.writeAll("}");
         },
@@ -190,7 +208,7 @@ fn writeJsonValue(writer: *std.Io.Writer, val: parquet.Value) !void {
                 if (i > 0) try writer.writeAll(",");
                 try writeJsonString(writer, field.name);
                 try writer.writeAll(":");
-                try writeJsonValue(writer, field.value);
+                try writeJsonValue(allocator, writer, field.value);
             }
             try writer.writeAll("}");
         },
@@ -209,19 +227,20 @@ fn writeJsonFloat(comptime T: type, v: T, writer: *std.Io.Writer) !void {
 
 fn writeJsonString(writer: *std.Io.Writer, s: []const u8) !void {
     try writer.writeAll("\"");
-    for (s) |c| {
-        switch (c) {
+    var chars: helpers.CharIterator = .{ .bytes = s };
+    while (chars.next()) |char| {
+        // JSON text is UTF-8: a byte that is not becomes the replacement character.
+        const code = char.code orelse std.unicode.replacement_character;
+        switch (code) {
             '"' => try writer.writeAll("\\\""),
             '\\' => try writer.writeAll("\\\\"),
             '\n' => try writer.writeAll("\\n"),
             '\r' => try writer.writeAll("\\r"),
             '\t' => try writer.writeAll("\\t"),
-            else => {
-                if (c < 32) {
-                    try writer.print("\\u{x:0>4}", .{c});
-                } else {
-                    try writer.writeByte(c);
-                }
+            else => if (char.code == null or helpers.isControl(code)) {
+                try writer.print("\\u{x:0>4}", .{code});
+            } else {
+                try writer.writeAll(char.bytes);
             },
         }
     }
@@ -240,7 +259,7 @@ fn writeJsonHex(writer: *std.Io.Writer, data: []const u8) !void {
 // Table cell formatting
 // ============================================================================
 
-pub fn formatCellValue(allocator: std.mem.Allocator, val: parquet.Value) ![]const u8 {
+fn formatCellValue(allocator: std.mem.Allocator, val: parquet.Value) ![]const u8 {
     return switch (val) {
         .null_val => try allocator.dupe(u8, "null"),
         .bool_val => |v| try allocator.dupe(u8, if (v) "true" else "false"),
@@ -252,9 +271,9 @@ pub fn formatCellValue(allocator: std.mem.Allocator, val: parquet.Value) ![]cons
         .fixed_bytes_val => |v| try formatStringForTable(allocator, v),
         .list_val, .map_val, .struct_val => blk: {
             var out: std.Io.Writer.Allocating = .init(allocator);
-            errdefer out.deinit();
+            defer out.deinit();
             out.writer.print("{}", .{val}) catch return error.OutOfMemory;
-            break :blk out.toOwnedSlice() catch return error.OutOfMemory;
+            break :blk try std.fmt.allocPrint(allocator, "{f}", .{helpers.text(out.written())});
         },
     };
 }
@@ -288,9 +307,12 @@ fn formatStringForTable(allocator: std.mem.Allocator, data: []const u8) ![]const
     }
 
     if (data.len > 50) {
-        return try std.fmt.allocPrint(allocator, "{s}...", .{data[0..47]});
+        // Cut before a UTF-8 sequence, not inside it.
+        var end: usize = 47;
+        while (end > 44 and data[end] & 0xc0 == 0x80) end -= 1;
+        return try std.fmt.allocPrint(allocator, "{f}...", .{helpers.text(data[0..end])});
     }
-    return try allocator.dupe(u8, data);
+    return try std.fmt.allocPrint(allocator, "{f}", .{helpers.text(data)});
 }
 
 fn isPrintable(data: []const u8) bool {
@@ -310,8 +332,7 @@ pub fn getTopLevelColumnNames(
 ) ![]const []const u8 {
     if (schema_elements.len == 0) return try allocator.alloc([]const u8, 0);
 
-    const root = schema_elements[0];
-    const num_children_raw = root.num_children orelse {
+    if (schema_elements[0].num_children == null) {
         // Flat schema: all leaf elements are top-level columns
         var count: usize = 0;
         for (schema_elements[1..]) |elem| {
@@ -326,30 +347,11 @@ pub fn getTopLevelColumnNames(
             }
         }
         return names;
-    };
-
-    const num_children = safe.cast(num_children_raw) catch return try allocator.alloc([]const u8, 0);
-    var names = try allocator.alloc([]const u8, num_children);
-    var schema_idx: usize = 1;
-    for (0..num_children) |i| {
-        if (schema_idx >= schema_elements.len) {
-            allocator.free(names);
-            return error.InvalidSchema;
-        }
-        names[i] = schema_elements[schema_idx].name;
-        schema_idx = skipSchemaElement(schema_elements, schema_idx);
     }
+
+    const indices = try parquet.format.topLevelIndices(allocator, schema_elements);
+    defer allocator.free(indices);
+    const names = try allocator.alloc([]const u8, indices.len);
+    for (names, indices) |*name, idx| name.* = schema_elements[idx].name;
     return names;
-}
-
-/// Advance past a schema element and all its descendants.
-fn skipSchemaElement(schema: []const parquet.format.SchemaElement, idx: usize) usize {
-    if (idx >= schema.len) return idx;
-    const nc = schema[idx].num_children orelse return idx + 1;
-    const children: usize = safe.cast(nc) catch return idx + 1;
-    var next = idx + 1;
-    for (0..children) |_| {
-        next = skipSchemaElement(schema, next);
-    }
-    return next;
 }
