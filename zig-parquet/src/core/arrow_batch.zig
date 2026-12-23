@@ -1778,8 +1778,43 @@ fn assembleNode(allocator: Allocator, schema: []const format.SchemaElement, node
 /// Wraps a leaf's decoded buffers in an ArrowArray, converting decimals to Arrow's layout.
 /// Takes ownership of `bufs` (they are freed on error).
 fn leafToArrow(allocator: Allocator, bufs: leaf_decoder.Buffers, elem: format.SchemaElement) ReaderError!ArrowArray {
-    const d = decimalOf(elem) orelse return buffersToArrow(allocator, bufs);
-    return buffersToArrow(allocator, try decimalToArrow(allocator, bufs, elem.type_ orelse return error.InvalidSchema, d.precision));
+    if (decimalOf(elem)) |d| {
+        return buffersToArrow(allocator, try decimalToArrow(allocator, bufs, elem.type_ orelse return error.InvalidSchema, d.precision));
+    }
+    if (smallIntOf(elem)) |small| switch (small) {
+        .bits8 => narrowInt32(u8, bufs),
+        .bits16 => narrowInt32(u16, bufs),
+    };
+    return buffersToArrow(allocator, bufs);
+}
+
+/// The width of an INT32 leaf that is exported as an 8-bit or 16-bit Arrow integer.
+fn smallIntOf(elem: format.SchemaElement) ?enum { bits8, bits16 } {
+    if (elem.type_ != .int32) return null;
+    if (elem.logical_type) |lt| return switch (lt) {
+        .int => |i| switch (i.bit_width) {
+            8 => .bits8,
+            16 => .bits16,
+            else => null,
+        },
+        else => null,
+    };
+    return switch (elem.converted_type orelse return null) {
+        format.ConvertedType.INT_8, format.ConvertedType.UINT_8 => .bits8,
+        format.ConvertedType.INT_16, format.ConvertedType.UINT_16 => .bits16,
+        else => null,
+    };
+}
+
+/// Rewrites INT32 entries in place as `T` entries, keeping the low bits, as Arrow C++ does for
+/// values outside the annotated range. The buffer keeps its size.
+fn narrowInt32(comptime T: type, bufs: leaf_decoder.Buffers) void {
+    // Entry i is read before it, or an entry after it, is overwritten.
+    for (0..bufs.length) |i| {
+        const wide = std.mem.bytesToValue(u32, bufs.values[i * 4 ..][0..4]);
+        const narrow: T = @truncate(wide);
+        bufs.values[i * @sizeOf(T) ..][0..@sizeOf(T)].* = @bitCast(narrow);
+    }
 }
 
 const DecimalParams = struct { precision: i32, scale: i32 };
@@ -5292,23 +5327,99 @@ test "round-trip: arrow write then read - widened integer types" {
 
     try std.testing.expectEqual(@as(usize, 3), result.arrays.len);
 
-    // i8 -> stored as i32
-    const read_i8: [*]const i32 = @ptrCast(@alignCast(result.arrays[0].buffers[1].?));
-    try std.testing.expectEqual(@as(i32, -128), read_i8[0]);
-    try std.testing.expectEqual(@as(i32, 0), read_i8[1]);
-    try std.testing.expectEqual(@as(i32, 127), read_i8[2]);
-
-    // u8 -> stored as i32
-    const read_u8: [*]const i32 = @ptrCast(@alignCast(result.arrays[1].buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 0), read_u8[0]);
-    try std.testing.expectEqual(@as(i32, 128), read_u8[1]);
-    try std.testing.expectEqual(@as(i32, 255), read_u8[2]);
+    // i8 and u8 are stored as INT32 and read back in their own width
+    const read_i8: [*]const i8 = @ptrCast(result.arrays[0].buffers[1].?);
+    try std.testing.expectEqualSlices(i8, &.{ -128, 0, 127 }, read_i8[0..3]);
+    const read_u8: [*]const u8 = @ptrCast(result.arrays[1].buffers[1].?);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 128, 255 }, read_u8[0..3]);
 
     // u32 -> stored as i64
     const read_u32: [*]const i64 = @ptrCast(@alignCast(result.arrays[2].buffers[1].?));
     try std.testing.expectEqual(@as(i64, 0), read_u32[0]);
     try std.testing.expectEqual(@as(i64, 2147483648), read_u32[1]);
     try std.testing.expectEqual(@as(i64, 4294967295), read_u32[2]);
+}
+
+test "8-bit and 16-bit integers are exported in the width of their format" {
+    const allocator = std.testing.allocator;
+    const values = [_]i32{ -128, 127, 0, 5, -1 };
+    const wide = [_]i32{ 0, 65535, 300, 5, 1 };
+
+    var writer = try api_writer_mod.createBufferDynamic(allocator);
+    defer writer.deinit();
+    const element = try writer.allocSchemaNode(.{ .int32 = .{ .logical = .{ .int = .{ .bit_width = 8, .is_signed = true } } } });
+    try writer.addColumn("i8", .int8, .{});
+    try writer.addColumn("u16", .uint16, .{});
+    try writer.addColumnNested("list", try writer.allocSchemaNode(.{ .list = element }), .{});
+    try writer.begin();
+    for (values, wide) |v, w| {
+        try writer.setInt32(0, v);
+        try writer.setInt32(1, w);
+        try writer.beginList(2);
+        try writer.appendNestedValue(2, .{ .int32_val = v });
+        try writer.appendNestedValue(2, .{ .int32_val = v });
+        try writer.endList(2);
+        try writer.addRow();
+    }
+    // A null entry between rows keeps the later entries in their places.
+    try writer.addRow();
+    try writer.close();
+    const buf = try writer.toOwnedSlice();
+    defer allocator.free(buf);
+
+    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
+    defer dr.deinit();
+    // As row groups, and as batches that take 2 rows of the page at a time.
+    var whole = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
+    defer whole.deinit();
+    try std.testing.expectEqualStrings("c", std.mem.sliceTo(whole.schema.children.?[0].format, 0));
+    try std.testing.expectEqualStrings("S", std.mem.sliceTo(whole.schema.children.?[1].format, 0));
+    const whole_i8: [*]const i8 = @ptrCast(whole.arrays[0].buffers[1].?);
+    const whole_u16: [*]const u16 = @ptrCast(@alignCast(whole.arrays[1].buffers[1].?));
+    const whole_list: [*]const i8 = @ptrCast(whole.arrays[2].children.?[0].buffers[1].?);
+    for (values, wide, 0..) |v, w, i| {
+        try std.testing.expectEqual(v, whole_i8[i]);
+        try std.testing.expectEqual(w, whole_u16[i]);
+        try std.testing.expectEqual(v, whole_list[2 * i]);
+        try std.testing.expectEqual(v, whole_list[2 * i + 1]);
+    }
+
+    var batches = try ArrowBatchReader.init(allocator, dr.getSource(), dr.metadata, .{ .batch_rows = 2 });
+    defer batches.deinit();
+    var row: usize = 0;
+    while (try batches.next()) |b| {
+        var batch = b;
+        defer batch.deinit();
+        const n: usize = @intCast(batch.arrays[1].length);
+        const got: [*]const u16 = @ptrCast(@alignCast(batch.arrays[1].buffers[1].?));
+        for (row..@min(row + n, wide.len)) |r| try std.testing.expectEqual(wide[r], got[r - row]);
+        row += n;
+    }
+    try std.testing.expectEqual(6, row);
+
+    // Written back from the exported arrays, the values are the same.
+    const defs = try importSchemaFromArrow(allocator, &whole.schema);
+    defer freeImportedColumnDefs(allocator, defs);
+    var copy_writer = try api_writer_mod.writeToBuffer(allocator, defs);
+    defer copy_writer.deinit();
+    const schemas = [_]ArrowSchema{ whole.schema.children.?[0].*, whole.schema.children.?[1].*, whole.schema.children.?[2].* };
+    try writeRowGroupFromArrow(&copy_writer, allocator, whole.arrays, &schemas);
+    try copy_writer.close();
+    const copy = try copy_writer.toOwnedSlice();
+    defer allocator.free(copy);
+    var copy_reader = try api_reader_mod.openBufferDynamic(allocator, copy, .{});
+    defer copy_reader.deinit();
+    const rows = try copy_reader.readAllRows(0);
+    defer {
+        for (rows) |r| r.deinit();
+        allocator.free(rows);
+    }
+    for (values, wide, rows[0..values.len]) |v, w, r| {
+        try std.testing.expectEqual(v, r.values[0].int32_val);
+        try std.testing.expectEqual(w, r.values[1].int32_val);
+        try std.testing.expectEqual(v, r.values[2].list_val[1].int32_val);
+    }
+    try std.testing.expect(rows[5].values[0].isNull());
 }
 
 // ============================================================================
@@ -6642,10 +6753,22 @@ fn canonLeaf(w: *std.Io.Writer, elem: format.SchemaElement, arr: *const ArrowArr
     const data: [*]const u8 = @ptrCast(arr.buffers[1].?);
     switch (leafCategory(elem)) {
         .boolean => try w.writeAll(if ((data[i / 8] >> @intCast(i % 8)) & 1 == 1) "t" else "f"),
-        .int => if (elem.type_.? == .int32)
-            try w.print("i{d}", .{std.mem.bytesToValue(i32, data[i * 4 ..][0..4])})
-        else
-            try w.print("i{d}", .{std.mem.bytesToValue(i64, data[i * 8 ..][0..8])}),
+        // Read in the exported format, as a consumer does.
+        .int => {
+            var buf: [16]u8 = undefined;
+            var fba: std.heap.FixedBufferAllocator = .init(&buf);
+            const fmt = try parquetTypeToArrowFormat(fba.allocator(), elem);
+            const v: i64 = switch (fmt[0]) {
+                'c' => std.mem.bytesToValue(i8, data[i..][0..1]),
+                'C' => data[i],
+                's' => std.mem.bytesToValue(i16, data[i * 2 ..][0..2]),
+                'S' => std.mem.bytesToValue(u16, data[i * 2 ..][0..2]),
+                'i', 'I' => std.mem.bytesToValue(i32, data[i * 4 ..][0..4]),
+                'l', 'L' => std.mem.bytesToValue(i64, data[i * 8 ..][0..8]),
+                else => return error.UnsupportedType,
+            };
+            try w.print("i{d}", .{v});
+        },
         .float => try writeDouble(w, std.mem.bytesToValue(f32, data[i * 4 ..][0..4])),
         .double => try writeDouble(w, std.mem.bytesToValue(f64, data[i * 8 ..][0..8])),
         .decimal => try w.print("e{d}", .{arrowDecimalAt(data, if (decimalOf(elem).?.precision <= 38) 16 else 32, i)}),
