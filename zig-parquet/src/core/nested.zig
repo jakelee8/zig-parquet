@@ -1,75 +1,21 @@
-//! Recursive flattening and assembly for nested Parquet data
-//!
-//! This module provides generalized functions to:
-//! - Flatten nested `Value` structures into flat column arrays with def/rep levels
-//! - Assemble flat column data back into nested `Value` structures
+//! Splitting nested `Value` rows into the typed leaf columns of a column, with their
+//! definition and repetition levels.
 //!
 //! These functions handle arbitrary nesting depth (list<struct<list<...>>>).
 
 const std = @import("std");
 const schema_mod = @import("schema.zig");
 const value_mod = @import("value.zig");
+const format = @import("format.zig");
+const values_writer = @import("column_write_values.zig");
 
 const SchemaNode = schema_mod.SchemaNode;
 const Value = value_mod.Value;
+const Allocator = std.mem.Allocator;
+const Kind = values_writer.Kind;
+const LeafEntries = values_writer.LeafEntries;
 
 const max_nesting_depth: u32 = 64;
-
-/// Represents a single leaf column's flattened data
-pub const FlatColumn = struct {
-    values: std.ArrayList(Value),
-    def_levels: std.ArrayList(u32),
-    rep_levels: std.ArrayList(u32),
-
-    pub fn init() FlatColumn {
-        return .{
-            .values = .empty,
-            .def_levels = .empty,
-            .rep_levels = .empty,
-        };
-    }
-
-    pub fn deinit(self: *FlatColumn, allocator: std.mem.Allocator) void {
-        self.values.deinit(allocator);
-        self.def_levels.deinit(allocator);
-        self.rep_levels.deinit(allocator);
-    }
-};
-
-/// Collection of flattened columns for a schema
-pub const FlatColumns = struct {
-    columns: std.ArrayList(FlatColumn),
-    allocator: std.mem.Allocator,
-
-    pub fn init(allocator: std.mem.Allocator) FlatColumns {
-        return .{
-            .columns = .empty,
-            .allocator = allocator,
-        };
-    }
-
-    pub fn deinit(self: *FlatColumns) void {
-        for (self.columns.items) |*col| {
-            col.deinit(self.allocator);
-        }
-        self.columns.deinit(self.allocator);
-    }
-
-    pub fn addColumn(self: *FlatColumns) !*FlatColumn {
-        try self.columns.append(self.allocator, FlatColumn.init());
-        return &self.columns.items[self.columns.items.len - 1];
-    }
-};
-
-/// Context for tracking levels during flattening
-const FlattenContext = struct {
-    allocator: std.mem.Allocator,
-    columns: *FlatColumns,
-    current_def: u32,
-    current_rep: u32,
-    rep_depth: u32, // tracks which repetition level we're at
-    column_index: usize,
-};
 
 /// Whether the writers accept the schema: at most 64 levels of lists, maps, structs and
 /// optional nodes, and a length from 1 to `maxInt(i32)` for each fixed-length leaf.
@@ -90,622 +36,392 @@ fn schemaSupportedFrom(node: *const SchemaNode, depth: u32) bool {
     };
 }
 
-/// Flatten a nested Value according to its schema into flat columns with levels.
-///
-/// This is the inverse of `assembleValue` - it takes a nested structure and
-/// produces flat arrays suitable for Parquet column encoding.
-pub fn flattenValue(
-    allocator: std.mem.Allocator,
+/// The leaf columns of one nested column, filled row by row. A row is staged first and then
+/// committed; only committed rows are part of the column.
+pub const SplitColumn = struct {
     node: *const SchemaNode,
-    value: Value,
-) !FlatColumns {
-    var columns = FlatColumns.init(allocator);
-    errdefer columns.deinit();
+    leaves: []Leaf,
 
-    // Pre-allocate columns for all leaves
-    const num_leaves = node.countLeafColumns();
-    for (0..num_leaves) |_| {
-        _ = try columns.addColumn();
-    }
+    /// The typed entries of one leaf column.
+    pub const Leaf = struct {
+        entries: Entries,
+        max_def: u8,
+        /// The lengths of the committed entries. What `entries` holds beyond them is not part
+        /// of the column.
+        committed_values: usize = 0,
+        committed_levels: usize = 0,
 
-    var ctx = FlattenContext{
-        .allocator = allocator,
-        .columns = &columns,
-        .current_def = 0,
-        .current_rep = 0,
-        .rep_depth = 0,
-        .column_index = 0,
-    };
+        pub const Entries = union(Kind) {
+            int32: LeafEntries(i32),
+            int64: LeafEntries(i64),
+            float: LeafEntries(f32),
+            double: LeafEntries(f64),
+            boolean: LeafEntries(bool),
+            byte_array: LeafEntries([]const u8),
+            fixed_len_byte_array: LeafEntries([]const u8),
+        };
 
-    try flattenRecursive(node, value, &ctx, 0);
-
-    return columns;
-}
-
-fn flattenRecursive(
-    node: *const SchemaNode,
-    value: Value,
-    ctx: *FlattenContext,
-    depth: u32,
-) !void {
-    if (depth > max_nesting_depth) return error.NestingTooDeep;
-    switch (node.*) {
-        .optional => |child| {
-            if (value.isNull()) {
-                // Write null marker to all leaf columns under this optional
-                try writeNullToLeaves(child, ctx);
-            } else {
-                // An optional node directly inside an optional node adds no level, as in the
-                // footer's schema.
-                const levels: u32 = @intFromBool(child.* != .optional);
-                ctx.current_def += levels;
-                try flattenRecursive(child, value, ctx, depth + 1);
-                ctx.current_def -= levels;
-            }
-        },
-        .list => |element| {
-            // Parquet list encoding with definition and repetition levels:
-            // Definition levels:
-            //   def=0: list is null
-            //   def=1: list exists but is empty
-            //   def>=2: element exists (higher values for nested optional fields)
-            // Repetition levels:
-            //   rep=0: first element of a new record (new row)
-            //   rep=1: subsequent element in the same list (repeated at list level)
-            //   rep=2+: for nested lists, repeating at inner level
-            const items = value.asList();
-            if (items == null or value.isNull()) {
-                // Null list: def=0, rep unchanged (uses current_rep from context)
-                try writeNullToLeaves(element, ctx);
-            } else if (items.?.len == 0) {
-                // Empty list: def stays at current level (repeated group has no instances)
-                try writeNullToLeaves(element, ctx);
-            } else {
-                // A sibling field after this list starts with the level this list started with.
-                const entry_rep = ctx.current_rep;
-                ctx.current_def += 1;
-                ctx.rep_depth += 1;
-                for (items.?, 0..) |item, i| {
-                    if (i > 0) {
-                        // Subsequent elements: rep=rep_depth (indicates repetition at this list level)
-                        ctx.current_rep = ctx.rep_depth;
-                    }
-                    try flattenRecursive(element, item, ctx, depth + 1);
-                }
-                ctx.rep_depth -= 1;
-                ctx.current_def -= 1;
-                ctx.current_rep = entry_rep;
-            }
-        },
-        .map => |m| {
-            // Map levels: key_value repeated group adds +1 def, +1 rep.
-            // Parquet schema always marks map values as OPTIONAL, so add +1 def for value
-            // unless the node already has an .optional wrapper.
-            const entries = value.asMap();
-            const key_leaves = m.key.countLeafColumns();
-            const value_extra_def: u32 = if (m.value.* == .optional) 0 else 1;
-
-            if (entries == null or value.isNull()) {
-                try writeNullToLeaves(m.key, ctx);
-                ctx.column_index += key_leaves;
-                try writeNullToLeaves(m.value, ctx);
-                ctx.column_index -= key_leaves;
-            } else if (entries.?.len == 0) {
-                try writeNullToLeaves(m.key, ctx);
-                ctx.column_index += key_leaves;
-                try writeNullToLeaves(m.value, ctx);
-                ctx.column_index -= key_leaves;
-            } else {
-                const entry_rep = ctx.current_rep;
-                ctx.current_def += 1;
-                ctx.rep_depth += 1;
-                for (entries.?, 0..) |entry, i| {
-                    if (i > 0) {
-                        ctx.current_rep = ctx.rep_depth;
-                    }
-                    try flattenRecursive(m.key, entry.key, ctx, depth + 1);
-                    ctx.column_index += key_leaves;
-                    ctx.current_def += value_extra_def;
-                    try flattenRecursive(m.value, entry.value, ctx, depth + 1);
-                    ctx.current_def -= value_extra_def;
-                    ctx.column_index -= key_leaves;
-                }
-                ctx.rep_depth -= 1;
-                ctx.current_def -= 1;
-                ctx.current_rep = entry_rep;
-            }
-        },
-        .struct_ => |s| {
-            const fields = value.asStruct();
-            if (fields == null or value.isNull()) {
-                // Null struct - write nulls to all field columns
-                for (s.fields) |f| {
-                    try writeNullToLeaves(f.node, ctx);
-                    ctx.column_index += f.node.countLeafColumns();
-                }
-                // Reset column index
-                for (s.fields) |f| {
-                    ctx.column_index -= f.node.countLeafColumns();
-                }
-            } else {
-                // Match fields by name
-                for (s.fields) |schema_field| {
-                    var found = false;
-                    for (fields.?) |value_field| {
-                        if (std.mem.eql(u8, schema_field.name, value_field.name)) {
-                            try flattenRecursive(schema_field.node, value_field.value, ctx, depth + 1);
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        // Field not present, write null
-                        try writeNullToLeaves(schema_field.node, ctx);
-                    }
-                    ctx.column_index += schema_field.node.countLeafColumns();
-                }
-                // Reset column index
-                for (s.fields) |f| {
-                    ctx.column_index -= f.node.countLeafColumns();
-                }
-            }
-        },
-        // Primitive types - write to column
-        .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
-            const col = &ctx.columns.columns.items[ctx.column_index];
-            try col.values.append(ctx.allocator, value);
-            try col.def_levels.append(ctx.allocator, ctx.current_def);
-            try col.rep_levels.append(ctx.allocator, ctx.current_rep);
-        },
-    }
-}
-
-fn writeNullToLeaves(node: *const SchemaNode, ctx: *FlattenContext) !void {
-    switch (node.*) {
-        .optional => |child| try writeNullToLeaves(child, ctx),
-        .list => |element| try writeNullToLeaves(element, ctx),
-        .map => |m| {
-            try writeNullToLeaves(m.key, ctx);
-            ctx.column_index += m.key.countLeafColumns();
-            try writeNullToLeaves(m.value, ctx);
-            ctx.column_index -= m.key.countLeafColumns();
-        },
-        .struct_ => |s| {
-            for (s.fields) |f| {
-                try writeNullToLeaves(f.node, ctx);
-                ctx.column_index += f.node.countLeafColumns();
-            }
-            for (s.fields) |f| {
-                ctx.column_index -= f.node.countLeafColumns();
-            }
-        },
-        .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
-            const col = &ctx.columns.columns.items[ctx.column_index];
-            try col.values.append(ctx.allocator, .{ .null_val = {} });
-            try col.def_levels.append(ctx.allocator, ctx.current_def);
-            try col.rep_levels.append(ctx.allocator, ctx.current_rep);
-        },
-    }
-}
-
-/// Context for tracking position during assembly
-const AssembleContext = struct {
-    allocator: std.mem.Allocator,
-    columns: []const FlatColumnSlice,
-    column_index: usize,
-    positions: []usize, // current position in each column
-};
-
-/// A view into a flat column's data
-pub const FlatColumnSlice = struct {
-    values: []const Value,
-    def_levels: []const u32,
-    rep_levels: []const u32,
-};
-
-/// Assemble a nested Value from flat columns according to schema.
-///
-/// This is the inverse of `flattenValue` - it takes flat column data with
-/// definition and repetition levels and reconstructs the nested structure.
-fn assembleValue(
-    allocator: std.mem.Allocator,
-    node: *const SchemaNode,
-    columns: []const FlatColumnSlice,
-) !Value {
-    const num_leaves = node.countLeafColumns();
-    if (columns.len < num_leaves) {
-        return error.NotEnoughColumns;
-    }
-
-    const positions = try allocator.alloc(usize, columns.len);
-    defer allocator.free(positions);
-    @memset(positions, 0);
-
-    var ctx = AssembleContext{
-        .allocator = allocator,
-        .columns = columns,
-        .column_index = 0,
-        .positions = positions,
-    };
-
-    return try assembleRecursive(node, &ctx, 0, 0, 0);
-}
-
-/// Assemble multiple rows of nested Values from flat columns.
-///
-/// Like `assembleValue` but processes `num_rows` consecutive rows, keeping
-/// position state across rows so each row picks up where the previous left off.
-pub fn assembleValues(
-    allocator: std.mem.Allocator,
-    node: *const SchemaNode,
-    columns: []const FlatColumnSlice,
-    num_rows: usize,
-) ![]Value {
-    const num_leaves = node.countLeafColumns();
-    if (columns.len < num_leaves) {
-        return error.NotEnoughColumns;
-    }
-
-    const positions = try allocator.alloc(usize, columns.len);
-    defer allocator.free(positions);
-    @memset(positions, 0);
-
-    var ctx = AssembleContext{
-        .allocator = allocator,
-        .columns = columns,
-        .column_index = 0,
-        .positions = positions,
-    };
-
-    const result = try allocator.alloc(Value, num_rows);
-    var initialized: usize = 0;
-    errdefer {
-        for (result[0..initialized]) |v| v.deinit(allocator);
-        allocator.free(result);
-    }
-
-    for (0..num_rows) |i| {
-        ctx.column_index = 0;
-        result[i] = try assembleRecursive(node, &ctx, 0, 0, 0);
-        initialized += 1;
-    }
-    return result;
-}
-
-/// Assembles one value of `node` and moves `ctx.column_index` past the node's leaf columns.
-fn assembleRecursive(
-    node: *const SchemaNode,
-    ctx: *AssembleContext,
-    def_threshold: u32,
-    rep_threshold: u32,
-    depth: u32,
-) !Value {
-    if (depth > max_nesting_depth) return error.NestingTooDeep;
-    switch (node.*) {
-        .optional => |child| {
-            const col = ctx.columns[ctx.column_index];
-            const pos = ctx.positions[ctx.column_index];
-            if (pos >= col.def_levels.len) {
-                ctx.column_index += child.countLeafColumns();
-                return .{ .null_val = {} };
-            }
-
-            if (col.def_levels[pos] <= def_threshold) {
-                // Null at this level: consume the null entry of every leaf below.
-                consumeNullFromLeaves(child, ctx);
-                return .{ .null_val = {} };
-            }
-
-            return try assembleRecursive(child, ctx, def_threshold + 1, rep_threshold, depth + 1);
-        },
-        .list => |element| {
-            const start = ctx.column_index;
-            const col = ctx.columns[start];
-            const pos = ctx.positions[start];
-            if (pos >= col.def_levels.len) {
-                ctx.column_index += element.countLeafColumns();
-                return .{ .null_val = {} };
-            }
-
-            if (col.def_levels[pos] < def_threshold) {
-                // Null list (for required lists this never triggers; for optional
-                // lists the .optional wrapper handles null before reaching here)
-                consumeNullFromLeaves(element, ctx);
-                return .{ .null_val = {} };
-            }
-
-            var items: std.ArrayList(Value) = .empty;
-            errdefer {
-                for (items.items) |item| item.deinit(ctx.allocator);
-                items.deinit(ctx.allocator);
-            }
-
-            // The first entry is at `pos`, so the loop either consumes an empty-list marker or
-            // assembles an item, and either one leaves `column_index` past the element.
-            var first = true;
-            while (true) {
-                const current_pos = ctx.positions[start];
-                if (current_pos >= col.def_levels.len) break;
-                if (!first and col.rep_levels[current_pos] <= rep_threshold) break;
-
-                ctx.column_index = start;
-                if (col.def_levels[current_pos] <= def_threshold) {
-                    // Empty list marker
-                    consumeNullFromLeaves(element, ctx);
-                    break;
-                }
-
-                const item = try assembleRecursive(element, ctx, def_threshold + 1, rep_threshold + 1, depth + 1);
-                items.append(ctx.allocator, item) catch |e| {
-                    item.deinit(ctx.allocator);
-                    return e;
-                };
-                first = false;
-            }
-
-            return .{ .list_val = try items.toOwnedSlice(ctx.allocator) };
-        },
-        .map => |m| {
-            const start = ctx.column_index;
-            const col = ctx.columns[start];
-            const pos = ctx.positions[start];
-            if (pos >= col.def_levels.len) {
-                ctx.column_index += node.countLeafColumns();
-                return .{ .null_val = {} };
-            }
-
-            if (col.def_levels[pos] < def_threshold) {
-                // Null map (for required maps, this never triggers; for optional
-                // maps the .optional wrapper handles null before reaching here)
-                consumeNullFromLeaves(m.key, ctx);
-                consumeNullFromLeaves(m.value, ctx);
-                return .{ .null_val = {} };
-            }
-
-            var entries: std.ArrayList(Value.MapEntryValue) = .empty;
-            errdefer {
-                for (entries.items) |entry| {
-                    entry.key.deinit(ctx.allocator);
-                    entry.value.deinit(ctx.allocator);
-                }
-                entries.deinit(ctx.allocator);
-            }
-
-            // As for lists, the first iteration leaves `column_index` past the value columns.
-            var first = true;
-            while (true) {
-                const current_pos = ctx.positions[start];
-                if (current_pos >= col.def_levels.len) break;
-                if (!first and col.rep_levels[current_pos] <= rep_threshold) break;
-
-                ctx.column_index = start;
-                if (col.def_levels[current_pos] <= def_threshold) {
-                    // Empty map marker or end of entries
-                    consumeNullFromLeaves(m.key, ctx);
-                    consumeNullFromLeaves(m.value, ctx);
-                    break;
-                }
-
-                const key = try assembleRecursive(m.key, ctx, def_threshold + 1, rep_threshold + 1, depth + 1);
-                errdefer key.deinit(ctx.allocator);
-                const val = try assembleRecursive(m.value, ctx, def_threshold + 1, rep_threshold + 1, depth + 1);
-                errdefer val.deinit(ctx.allocator);
-
-                try entries.append(ctx.allocator, .{ .key = key, .value = val });
-                first = false;
-            }
-
-            return .{ .map_val = try entries.toOwnedSlice(ctx.allocator) };
-        },
-        .struct_ => |s| {
-            const fields = try ctx.allocator.alloc(Value.FieldValue, s.fields.len);
-            var initialized: usize = 0;
-            errdefer {
-                for (fields[0..initialized]) |f| {
-                    ctx.allocator.free(f.name);
-                    f.value.deinit(ctx.allocator);
-                }
-                ctx.allocator.free(fields);
-            }
-
-            // Each field's assembly moves `column_index` to the next field's first leaf.
-            for (s.fields, fields) |schema_field, *field| {
-                const name = try ctx.allocator.dupe(u8, schema_field.name);
-                errdefer ctx.allocator.free(name);
-                const field_value = try assembleRecursive(schema_field.node, ctx, def_threshold, rep_threshold, depth + 1);
-                field.* = .{ .name = name, .value = field_value };
-                initialized += 1;
-            }
-            return .{ .struct_val = fields };
-        },
-        // Primitives - read from column (clone heap-allocated data to avoid double-free)
-        .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
-            const idx = ctx.column_index;
-            ctx.column_index += 1;
-            const col = ctx.columns[idx];
-            const pos = ctx.positions[idx];
-            if (pos >= col.values.len) {
-                return .{ .null_val = {} };
-            }
-            ctx.positions[idx] += 1;
-            const v = col.values[pos];
-            return switch (v) {
-                .bytes_val => |b| .{ .bytes_val = try ctx.allocator.dupe(u8, b) },
-                .fixed_bytes_val => |b| .{ .fixed_bytes_val = try ctx.allocator.dupe(u8, b) },
-                else => v,
+        /// The committed values and levels of a leaf of `kind`.
+        pub fn committed(self: *const Leaf, comptime kind: Kind) struct { values: []const values_writer.Elem(kind), def: []const u32, rep: []const u32 } {
+            const e = &@field(self.entries, @tagName(kind));
+            return .{
+                .values = e.values.items[0..self.committed_values],
+                .def = e.def.items[0..self.committed_levels],
+                .rep = e.rep.items[0..self.committed_levels],
             };
-        },
-    }
-}
+        }
+    };
 
-/// Consumes one null entry from every leaf column of `node` and moves `ctx.column_index` past
-/// them.
-fn consumeNullFromLeaves(node: *const SchemaNode, ctx: *AssembleContext) void {
-    switch (node.*) {
-        .optional => |child| consumeNullFromLeaves(child, ctx),
-        .list => |element| consumeNullFromLeaves(element, ctx),
-        .map => |m| {
-            consumeNullFromLeaves(m.key, ctx);
-            consumeNullFromLeaves(m.value, ctx);
-        },
-        .struct_ => |s| for (s.fields) |f| consumeNullFromLeaves(f.node, ctx),
-        .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
-            ctx.positions[ctx.column_index] += 1;
-            ctx.column_index += 1;
-        },
+    /// `infos` are the leaf columns of `node`, in order.
+    pub fn init(allocator: Allocator, node: *const SchemaNode, infos: []const format.ColumnInfo) error{OutOfMemory}!SplitColumn {
+        const leaves = try allocator.alloc(Leaf, infos.len);
+        for (leaves, infos) |*leaf, info| {
+            const physical = info.element.type_.?; // a leaf element has a type
+            leaf.* = .{
+                .max_def = info.max_def_level,
+                .entries = switch (physical) {
+                    .boolean => .{ .boolean = .{} },
+                    .int32 => .{ .int32 = .{} },
+                    .int64 => .{ .int64 = .{} },
+                    .float => .{ .float = .{} },
+                    .double => .{ .double = .{} },
+                    .byte_array => .{ .byte_array = .{} },
+                    .fixed_len_byte_array => .{ .fixed_len_byte_array = .{} },
+                    .int96 => unreachable, // no schema node is INT96
+                },
+            };
+        }
+        return .{ .node = node, .leaves = leaves };
     }
-}
 
-pub const NestedError = error{
-    NotEnoughColumns,
-    OutOfMemory,
+    pub const StageError = error{ OutOfMemory, TypeMismatch };
+
+    /// Splits `value` into entries after the committed ones, and replaces a row that was not
+    /// committed. Returns `error.TypeMismatch` for a value that does not fit the schema. The
+    /// entries of byte arrays are slices of `value`.
+    pub fn stage(self: *SplitColumn, allocator: Allocator, value: Value) StageError!void {
+        for (self.leaves) |*leaf| switch (leaf.entries) {
+            inline else => |*e| {
+                e.values.shrinkRetainingCapacity(leaf.committed_values);
+                e.def.shrinkRetainingCapacity(leaf.committed_levels);
+                e.rep.shrinkRetainingCapacity(leaf.committed_levels);
+            },
+        };
+        var row: Row = .{ .allocator = allocator, .leaves = self.leaves };
+        try row.split(self.node, value, 0, 0, 0);
+    }
+
+    /// Makes the staged row part of the column.
+    pub fn commit(self: *SplitColumn) void {
+        for (self.leaves) |*leaf| switch (leaf.entries) {
+            inline else => |*e| {
+                leaf.committed_values = e.values.items.len;
+                leaf.committed_levels = e.def.items.len;
+            },
+        };
+    }
+
+    pub fn clearRetainingCapacity(self: *SplitColumn) void {
+        for (self.leaves) |*leaf| {
+            leaf.committed_values = 0;
+            leaf.committed_levels = 0;
+            switch (leaf.entries) {
+                inline else => |*e| {
+                    e.values.clearRetainingCapacity();
+                    e.def.clearRetainingCapacity();
+                    e.rep.clearRetainingCapacity();
+                },
+            }
+        }
+    }
+
+    pub fn deinit(self: *SplitColumn, allocator: Allocator) void {
+        for (self.leaves) |*leaf| switch (leaf.entries) {
+            inline else => |*e| e.deinit(allocator),
+        };
+        allocator.free(self.leaves);
+    }
+
+    /// The walk of one row. `next` is the leaf that the node in turn starts at.
+    const Row = struct {
+        allocator: Allocator,
+        leaves: []Leaf,
+        next: usize = 0,
+
+        /// Appends the entries of `value` to the leaves under `node`, and moves `next` past
+        /// them. `def` is the definition level of an entry at this node, `rep` the repetition
+        /// level of the first entry, and `repeated` the number of repeated ancestors.
+        fn split(self: *Row, node: *const SchemaNode, value: Value, def: u32, rep: u32, repeated: u32) StageError!void {
+            switch (node.*) {
+                .optional => |child| {
+                    if (value == .null_val) return self.splitNull(child, def, rep);
+                    // An optional node directly inside an optional node adds no level, as in
+                    // the footer's schema.
+                    try self.split(child, value, def + @intFromBool(child.* != .optional), rep, repeated);
+                },
+                .list => |element| {
+                    const items: []const Value = switch (value) {
+                        .list_val => |items| items,
+                        .null_val => &.{},
+                        else => return error.TypeMismatch,
+                    };
+                    if (items.len == 0) return self.splitNull(element, def, rep);
+                    const first = self.next;
+                    for (items, 0..) |item, i| {
+                        self.next = first;
+                        try self.split(element, item, def + 1, if (i == 0) rep else repeated + 1, repeated + 1);
+                    }
+                },
+                .map => |m| {
+                    const entries: []const Value.MapEntryValue = switch (value) {
+                        .map_val => |entries| entries,
+                        .null_val => &.{},
+                        else => return error.TypeMismatch,
+                    };
+                    if (entries.len == 0) {
+                        try self.splitNull(m.key, def, rep);
+                        return self.splitNull(m.value, def, rep);
+                    }
+                    // The footer's schema makes map values OPTIONAL; a node that is not
+                    // `.optional` itself takes that level.
+                    const value_def = def + 1 + @intFromBool(m.value.* != .optional);
+                    const first = self.next;
+                    for (entries, 0..) |entry, i| {
+                        self.next = first;
+                        const entry_rep = if (i == 0) rep else repeated + 1;
+                        try self.split(m.key, entry.key, def + 1, entry_rep, repeated + 1);
+                        try self.split(m.value, entry.value, value_def, entry_rep, repeated + 1);
+                    }
+                },
+                .struct_ => |s| {
+                    const fields: []const Value.FieldValue = switch (value) {
+                        .struct_val => |fields| fields,
+                        .null_val => &.{},
+                        else => return error.TypeMismatch,
+                    };
+                    for (s.fields) |schema_field| {
+                        const field_value: Value = for (fields) |f| {
+                            if (std.mem.eql(u8, f.name, schema_field.name)) break f.value;
+                        } else .null_val;
+                        try self.split(schema_field.node, field_value, def, rep, repeated);
+                    }
+                },
+                .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
+                    const leaf = &self.leaves[self.next];
+                    self.next += 1;
+                    if (value == .null_val) return self.appendNull(leaf, def, rep);
+                    switch (leaf.entries) {
+                        inline else => |*e, kind| {
+                            const present: values_writer.Elem(kind) = switch (kind) {
+                                .boolean => if (value == .bool_val) value.bool_val else return error.TypeMismatch,
+                                .int32 => if (value == .int32_val) value.int32_val else return error.TypeMismatch,
+                                .int64 => if (value == .int64_val) value.int64_val else return error.TypeMismatch,
+                                .float => if (value == .float_val) value.float_val else return error.TypeMismatch,
+                                .double => if (value == .double_val) value.double_val else return error.TypeMismatch,
+                                .byte_array, .fixed_len_byte_array => value.asBytes() orelse return error.TypeMismatch,
+                            };
+                            if (kind == .byte_array) if (present.len > std.math.maxInt(i32)) return error.TypeMismatch;
+                            if (kind == .fixed_len_byte_array) if (present.len != node.fixed_len_byte_array.len) return error.TypeMismatch;
+                            try e.append(self.allocator, def, rep, present);
+                        },
+                    }
+                },
+            }
+        }
+
+        /// Appends one entry without a value to every leaf under `node`.
+        fn splitNull(self: *Row, node: *const SchemaNode, def: u32, rep: u32) StageError!void {
+            switch (node.*) {
+                .optional, .list => |child| try self.splitNull(child, def, rep),
+                .map => |m| {
+                    try self.splitNull(m.key, def, rep);
+                    try self.splitNull(m.value, def, rep);
+                },
+                .struct_ => |s| for (s.fields) |f| try self.splitNull(f.node, def, rep),
+                .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
+                    const leaf = &self.leaves[self.next];
+                    self.next += 1;
+                    try self.appendNull(leaf, def, rep);
+                },
+            }
+        }
+
+        /// A null needs a level below the leaf's maximum: a required leaf has none where its
+        /// parent is present.
+        fn appendNull(self: *Row, leaf: *Leaf, def: u32, rep: u32) StageError!void {
+            if (def >= leaf.max_def) return error.TypeMismatch;
+            switch (leaf.entries) {
+                inline else => |*e| try e.append(self.allocator, def, rep, null),
+            }
+        }
+    };
 };
 
 // =============================================================================
 // Tests
 // =============================================================================
 
-test "flatten and assemble primitive" {
-    const allocator = std.testing.allocator;
+const leaf_table = @import("leaf_table.zig");
+const Writer = @import("writer.zig").Writer;
 
-    const schema = SchemaNode{ .int32 = .{} };
-    const value = Value{ .int32_val = 42 };
-
-    var columns = try flattenValue(allocator, &schema, value);
-    defer columns.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), columns.columns.items.len);
-    try std.testing.expectEqual(@as(usize, 1), columns.columns.items[0].values.items.len);
-    try std.testing.expectEqual(@as(i32, 42), columns.columns.items[0].values.items[0].asInt32().?);
-
-    // Assemble back
-    const slices = [_]FlatColumnSlice{
-        .{
-            .values = columns.columns.items[0].values.items,
-            .def_levels = columns.columns.items[0].def_levels.items,
-            .rep_levels = columns.columns.items[0].rep_levels.items,
-        },
-    };
-    const assembled = try assembleValue(allocator, &schema, &slices);
-    try std.testing.expectEqual(@as(i32, 42), assembled.asInt32().?);
+/// The split column of a top-level column of `node`, allocated in `arena`.
+fn testColumn(arena: Allocator, node: *const SchemaNode) !SplitColumn {
+    const elements = try arena.alloc(format.SchemaElement, 1 + Writer.countSchemaElements(node));
+    elements[0] = .{ .name = "schema", .num_children = 1 };
+    _ = try Writer.generateSchemaFromNodeStatic(elements, 1, "c", node, .required);
+    const leaves = (try leaf_table.build(arena, elements))[0];
+    const infos = try arena.alloc(format.ColumnInfo, leaves.len);
+    for (infos, leaves) |*info, leaf| info.* = leaf.info;
+    return SplitColumn.init(arena, node, infos);
 }
 
-test "flatten and assemble simple list" {
-    const allocator = std.testing.allocator;
+test "a primitive splits into one entry" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const schema = SchemaNode{ .int32 = .{} };
+    var column = try testColumn(arena.allocator(), &schema);
 
+    try column.stage(arena.allocator(), .{ .int32_val = 42 });
+    column.commit();
+    const got = column.leaves[0].committed(.int32);
+    try std.testing.expectEqualSlices(i32, &.{42}, got.values);
+    try std.testing.expectEqualSlices(u32, &.{0}, got.def);
+}
+
+test "a list splits into values with levels" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     const element = SchemaNode{ .int32 = .{} };
     const schema = SchemaNode{ .list = &element };
+    var column = try testColumn(arena.allocator(), &schema);
 
-    const items = [_]Value{
-        .{ .int32_val = 1 },
-        .{ .int32_val = 2 },
-        .{ .int32_val = 3 },
-    };
-    const value = Value{ .list_val = &items };
-
-    var columns = try flattenValue(allocator, &schema, value);
-    defer columns.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), columns.columns.items.len);
-    try std.testing.expectEqual(@as(usize, 3), columns.columns.items[0].values.items.len);
-
-    // Check levels
-    const col = &columns.columns.items[0];
-    try std.testing.expectEqual(@as(u32, 1), col.def_levels.items[0]);
-    try std.testing.expectEqual(@as(u32, 1), col.def_levels.items[1]);
-    try std.testing.expectEqual(@as(u32, 0), col.rep_levels.items[0]); // first item
-    try std.testing.expectEqual(@as(u32, 1), col.rep_levels.items[1]); // continuation
+    try column.stage(arena.allocator(), .{ .list_val = &.{ .{ .int32_val = 1 }, .{ .int32_val = 2 }, .{ .int32_val = 3 } } });
+    column.commit();
+    const got = column.leaves[0].committed(.int32);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, got.values);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, got.def);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 1 }, got.rep);
 }
 
-test "flatten and assemble struct" {
-    const allocator = std.testing.allocator;
-
+test "a struct splits into its fields" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
     const id_node = SchemaNode{ .int64 = .{} };
     const name_node = SchemaNode{ .byte_array = .{} };
-    const schema = SchemaNode{ .struct_ = .{
-        .fields = &[_]SchemaNode.Field{
-            .{ .name = "id", .node = &id_node },
-            .{ .name = "name", .node = &name_node },
-        },
-    } };
+    const schema = SchemaNode{ .struct_ = .{ .fields = &.{
+        .{ .name = "id", .node = &id_node },
+        .{ .name = "name", .node = &name_node },
+    } } };
+    var column = try testColumn(arena.allocator(), &schema);
 
-    const fields = [_]Value.FieldValue{
-        .{ .name = "id", .value = .{ .int64_val = 123 } },
+    try column.stage(arena.allocator(), .{ .struct_val = &.{
         .{ .name = "name", .value = .{ .bytes_val = "test" } },
-    };
-    const value = Value{ .struct_val = &fields };
-
-    var columns = try flattenValue(allocator, &schema, value);
-    defer columns.deinit();
-
-    try std.testing.expectEqual(@as(usize, 2), columns.columns.items.len);
-    try std.testing.expectEqual(@as(i64, 123), columns.columns.items[0].values.items[0].asInt64().?);
-    try std.testing.expectEqualStrings("test", columns.columns.items[1].values.items[0].asBytes().?);
-
-    // Assemble back
-    const slices = [_]FlatColumnSlice{
-        .{
-            .values = columns.columns.items[0].values.items,
-            .def_levels = columns.columns.items[0].def_levels.items,
-            .rep_levels = columns.columns.items[0].rep_levels.items,
-        },
-        .{
-            .values = columns.columns.items[1].values.items,
-            .def_levels = columns.columns.items[1].def_levels.items,
-            .rep_levels = columns.columns.items[1].rep_levels.items,
-        },
-    };
-    var assembled = try assembleValue(allocator, &schema, &slices);
-    defer assembled.deinit(allocator);
-
-    try std.testing.expectEqual(@as(i64, 123), assembled.getField("id").?.asInt64().?);
-    try std.testing.expectEqualStrings("test", assembled.getField("name").?.asBytes().?);
+        .{ .name = "id", .value = .{ .int64_val = 123 } },
+    } });
+    column.commit();
+    try std.testing.expectEqualSlices(i64, &.{123}, column.leaves[0].committed(.int64).values);
+    try std.testing.expectEqualStrings("test", column.leaves[1].committed(.byte_array).values[0]);
 }
 
-test "assembleValues multi-row round trip" {
-    const allocator = std.testing.allocator;
+test "stage refuses a value that does not fit, and the next row replaces what it left" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const element = SchemaNode{ .int32 = .{} };
+    const list = SchemaNode{ .list = &element };
+    const schema = SchemaNode{ .optional = &list };
+    var column = try testColumn(arena.allocator(), &schema);
+    const a = arena.allocator();
 
-    const schema = SchemaNode{ .int32 = .{} };
-
-    const values = [_]Value{ .{ .int32_val = 10 }, .{ .int32_val = 20 }, .{ .int32_val = 30 } };
-    const def_levels = [_]u32{ 0, 0, 0 };
-    const rep_levels = [_]u32{ 0, 0, 0 };
-
-    const slices = [_]FlatColumnSlice{
-        .{
-            .values = &values,
-            .def_levels = &def_levels,
-            .rep_levels = &rep_levels,
-        },
+    try column.stage(a, .{ .list_val = &.{.{ .int32_val = 1 }} });
+    column.commit();
+    const refused = [_]Value{
+        // A value of another type after one that fits.
+        .{ .list_val = &.{ .{ .int32_val = 2 }, .{ .int64_val = 3 } } },
+        // No value at the maximum definition level.
+        .{ .list_val = &.{.null_val} },
+        // Another container.
+        .{ .int32_val = 7 },
+        .{ .struct_val = &.{} },
+        .{ .map_val = &.{} },
     };
-
-    const result = try assembleValues(allocator, &schema, &slices, 3);
-    defer {
-        for (result) |v| v.deinit(allocator);
-        allocator.free(result);
-    }
-
-    try std.testing.expectEqual(@as(usize, 3), result.len);
-    try std.testing.expectEqual(@as(i32, 10), result[0].asInt32().?);
-    try std.testing.expectEqual(@as(i32, 20), result[1].asInt32().?);
-    try std.testing.expectEqual(@as(i32, 30), result[2].asInt32().?);
+    for (refused) |value| try std.testing.expectError(error.TypeMismatch, column.stage(a, value));
+    try column.stage(a, .null_val);
+    column.commit();
+    const got = column.leaves[0].committed(.int32);
+    try std.testing.expectEqualSlices(i32, &.{1}, got.values);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 0 }, got.def);
 }
 
-test "assembleValues not enough columns returns error" {
-    const allocator = std.testing.allocator;
+test "stage checks containers and lengths at each place" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixed = SchemaNode{ .fixed_len_byte_array = .{ .len = 2 } };
+    const key = SchemaNode{ .int32 = .{} };
+    const map = SchemaNode{ .map = .{ .key = &key, .value = &fixed } };
+    var column = try testColumn(a, &map);
 
-    const id_node = SchemaNode{ .int64 = .{} };
-    const name_node = SchemaNode{ .byte_array = .{} };
-    const schema = SchemaNode{ .struct_ = .{
-        .fields = &[_]SchemaNode.Field{
-            .{ .name = "id", .node = &id_node },
-            .{ .name = "name", .node = &name_node },
-        },
+    const refused = [_]Value{
+        .{ .list_val = &.{} },
+        .{ .map_val = &.{.{ .key = .{ .int32_val = 1 }, .value = .{ .bytes_val = "abc" } }} },
+        .{ .map_val = &.{.{ .key = .null_val, .value = .{ .bytes_val = "ab" } }} },
+        .{ .map_val = &.{.{ .key = .{ .int32_val = 1 }, .value = .null_val }} },
+    };
+    for (refused) |value| try std.testing.expectError(error.TypeMismatch, column.stage(a, value));
+    try column.stage(a, .{ .map_val = &.{.{ .key = .{ .int32_val = 1 }, .value = .{ .fixed_bytes_val = "ab" } }} });
+    column.commit();
+    try std.testing.expectEqualSlices(u32, &.{2}, column.leaves[1].committed(.fixed_len_byte_array).def);
+
+    const struct_ = SchemaNode{ .struct_ = .{ .fields = &.{.{ .name = "a", .node = &key }} } };
+    var fields = try testColumn(a, &struct_);
+    try std.testing.expectError(error.TypeMismatch, fields.stage(a, .{ .list_val = &.{} }));
+    // A missing field is null, which a required field does not take.
+    try std.testing.expectError(error.TypeMismatch, fields.stage(a, .{ .struct_val = &.{} }));
+}
+
+test "a failed allocation leaves the committed rows" {
+    const element = SchemaNode{ .int32 = .{} };
+    const list = SchemaNode{ .list = &element };
+    const fields = SchemaNode{ .struct_ = .{ .fields = &.{
+        .{ .name = "a", .node = &element },
+        .{ .name = "b", .node = &list },
+    } } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const row: Value = .{ .struct_val = &.{
+        .{ .name = "a", .value = .{ .int32_val = 1 } },
+        .{ .name = "b", .value = .{ .list_val = &.{ .{ .int32_val = 2 }, .{ .int32_val = 3 } } } },
     } };
 
-    const slices = [_]FlatColumnSlice{
-        .{ .values = &.{}, .def_levels = &.{}, .rep_levels = &.{} },
-    };
-
-    try std.testing.expectError(error.NotEnoughColumns, assembleValues(allocator, &schema, &slices, 1));
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+        var column = try testColumn(arena.allocator(), &fields);
+        defer for (column.leaves) |*leaf| switch (leaf.entries) {
+            inline else => |*e| e.deinit(failing.allocator()),
+        };
+        try column.stage(failing.allocator(), row);
+        column.commit();
+        failing.fail_index = failing.alloc_index + fail_index;
+        failing.resize_fail_index = failing.resize_index;
+        var failed = false;
+        for (0..20) |_| {
+            column.stage(failing.allocator(), row) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                failed = true;
+                break;
+            };
+            column.commit();
+        }
+        const rows = column.leaves[0].committed_levels;
+        try std.testing.expectEqual(rows, column.leaves[0].committed_values);
+        try std.testing.expectEqual(2 * rows, column.leaves[1].committed_values);
+        if (!failed) break;
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try column.stage(failing.allocator(), row);
+        column.commit();
+        try std.testing.expectEqual(2 * (rows + 1), column.leaves[1].committed_values);
+        for (column.leaves[1].committed(.int32).values, 0..) |v, i| try std.testing.expectEqual(@as(i32, @intCast(2 + i % 2)), v);
+    }
 }

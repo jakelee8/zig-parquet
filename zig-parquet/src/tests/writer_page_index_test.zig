@@ -16,7 +16,6 @@ const Optional = parquet.Optional;
 const ColumnDef = parquet.ColumnDef;
 const RowRange = @import("../core/row_ranges.zig").RowRange;
 const MapEntry = @import("../core/map_encoder.zig").MapEntry;
-const values_writer = @import("../core/column_write_values.zig");
 
 // -- Helpers (copied from page_index_test.zig) --
 
@@ -484,57 +483,6 @@ test "writer page index: DynamicWriter splits boolean and fixed-length byte arra
 }
 
 // -- Values of nested leaves --
-
-test "writer page index: writeColumnChunkFromValues rejects values that differ from the column type or levels" {
-    const allocator = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-
-    // A list<int32> leaf: def 3 holds a value, def 2 is a null element.
-    const def = [_]u32{ 3, 3, 2 };
-    const rep = [_]u32{ 0, 1, 1 };
-    const cases = [_][3]Value{
-        // An int64 value in an int32 column.
-        .{ .{ .int32_val = 1 }, .{ .int64_val = 2 }, .null_val },
-        // A value at a definition level below the maximum.
-        .{ .{ .int32_val = 1 }, .{ .int32_val = 2 }, .{ .int32_val = 3 } },
-        // No value at the maximum definition level.
-        .{ .{ .int32_val = 1 }, .null_val, .null_val },
-    };
-    for (cases) |values| {
-        try std.testing.expectError(error.TypeMismatch, values_writer.writeColumnChunkFromValues(
-            allocator,
-            &out.writer,
-            &.{ "x", "list", "element" },
-            &values,
-            &def,
-            &rep,
-            3,
-            1,
-            4,
-            .uncompressed,
-            .{ .order = .int32, .max_bound_len = null },
-            .{ .physical_type = .int32 },
-        ));
-    }
-
-    var ok = try values_writer.writeColumnChunkFromValues(
-        allocator,
-        &out.writer,
-        &.{ "x", "list", "element" },
-        &.{ .{ .int32_val = 1 }, .{ .int32_val = 2 }, .null_val },
-        &def,
-        &rep,
-        3,
-        1,
-        4,
-        .uncompressed,
-        .{ .order = .int32, .max_bound_len = null },
-        .{ .physical_type = .int32 },
-    );
-    defer ok.deinit(allocator);
-    try std.testing.expectEqual(@as(i64, 3), ok.metadata.num_values);
-}
 
 test "writer page index: nested leaf with a value of another type is an error" {
     const allocator = std.testing.allocator;

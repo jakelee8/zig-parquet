@@ -111,9 +111,6 @@ pub const ColumnWriteError = error{
     ValueTooLarge,
     UnsupportedEncoding,
     NullInRequiredColumn,
-    /// A nested leaf's value has another type than the column, or an entry's value does not
-    /// match its definition level (see `column_write_values.writeColumnChunkFromValues`).
-    TypeMismatch,
 };
 
 /// Result of writing a column chunk
@@ -711,14 +708,6 @@ pub fn writeColumnChunkFixedByteArrayOptionalWithEncoding(
     const values_per_page = if (max_page_size) |mps| @max(1, mps / fixed_len) else values.len;
     return writeFlatChunk([]const u8, allocator, output, path_in_schema, values, .fixed_len_byte_array, fixed_len, is_optional, start_offset, codec, value_encoding, .{ .values = values_per_page }, write_page_checksum, page_index_builder, bounds);
 }
-
-// =============================================================================
-// Value-based column writing for nested types
-// =============================================================================
-
-pub const values_writer = @import("column_write_values.zig");
-pub const NestedEncodingOpts = values_writer.NestedEncodingOpts;
-pub const writeColumnChunkFromValues = values_writer.writeColumnChunkFromValues;
 
 // Tests
 test "write column chunk i32 optional" {

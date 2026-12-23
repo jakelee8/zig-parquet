@@ -45,6 +45,7 @@ const leaf_table = @import("leaf_table.zig");
 
 const Optional = types.Optional;
 const Leaf = leaf_table.Leaf;
+const LeafEntries = values_writer.LeafEntries;
 const MapEntry = map_encoder.MapEntry;
 pub const SchemaNode = schema_mod.SchemaNode;
 pub const Value = value_mod.Value;
@@ -91,29 +92,6 @@ const State = enum {
 };
 
 pub const WriterError = types.WriterError;
-
-/// The entries of one leaf column of a list, struct or map column: definition and repetition
-/// levels, and the non-null values in entry order.
-fn LeafEntries(comptime T: type) type {
-    return struct {
-        values: std.ArrayListUnmanaged(T) = .empty,
-        def: std.ArrayListUnmanaged(u32) = .empty,
-        rep: std.ArrayListUnmanaged(u32) = .empty,
-
-        fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
-            self.values.deinit(allocator);
-            self.def.deinit(allocator);
-            self.rep.deinit(allocator);
-        }
-
-        /// Appends an entry. `value` is null for an entry below the maximum definition level.
-        fn append(self: *@This(), allocator: std.mem.Allocator, def: u32, rep: u32, value: ?T) error{OutOfMemory}!void {
-            try self.def.append(allocator, def);
-            try self.rep.append(allocator, rep);
-            if (value) |v| try self.values.append(allocator, v);
-        }
-    };
-}
 
 /// Parquet file writer
 pub const Writer = struct {
@@ -674,8 +652,9 @@ pub const Writer = struct {
     }
 
     /// Write a column using the Value type for nested data.
-    /// This method uses the SchemaNode defined in the ColumnDef to flatten
-    /// the nested Value data and write it to the appropriate physical columns.
+    /// This method uses the SchemaNode defined in the ColumnDef to split
+    /// the nested Value data into the appropriate physical columns. A value that does not
+    /// fit the schema returns `error.TypeMismatch`, and nothing of the column is written.
     ///
     /// Example:
     /// ```zig
@@ -710,108 +689,40 @@ pub const Writer = struct {
         };
         const leaves = self.leaves[column_index];
 
-        // Flatten each row and combine
-        var all_columns: std.ArrayList(nested_mod.FlatColumn) = .empty;
-        defer {
-            for (all_columns.items) |*col| {
-                col.deinit(self.allocator);
-            }
-            all_columns.deinit(self.allocator);
+        const infos = try self.allocator.alloc(format.ColumnInfo, leaves.len);
+        defer self.allocator.free(infos);
+        for (infos, leaves) |*info, leaf| info.* = leaf.info;
+        var split = try nested_mod.SplitColumn.init(self.allocator, node, infos);
+        defer split.deinit(self.allocator);
+        for (rows) |row| {
+            try split.stage(self.allocator, row);
+            split.commit();
         }
 
-        // Initialize columns for accumulating all rows
-        for (0..leaves.len) |_| {
-            all_columns.append(self.allocator, nested_mod.FlatColumn.init()) catch return error.OutOfMemory;
-        }
-
-        // Flatten each row and append to columns
-        for (rows) |row_value| {
-            var row_columns = nested_mod.flattenValue(self.allocator, node, row_value) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.NestingTooDeep => return error.InvalidSchema,
-            };
-            defer row_columns.deinit();
-
-            for (row_columns.columns.items, 0..) |col, i| {
-                for (col.values.items) |v| {
-                    all_columns.items[i].values.append(self.allocator, v) catch return error.OutOfMemory;
-                }
-                for (col.def_levels.items) |d| {
-                    all_columns.items[i].def_levels.append(self.allocator, d) catch return error.OutOfMemory;
-                }
-                for (col.rep_levels.items) |r| {
-                    all_columns.items[i].rep_levels.append(self.allocator, r) catch return error.OutOfMemory;
-                }
-            }
-        }
-
-        // Write each physical column
-        for (all_columns.items, leaves) |*col, leaf| {
-            const physical_idx = leaf.info.column_index;
-            const path = leaf.path;
-            const leaf_type = leaf.info.element.type_.?; // a leaf element has a type
-
-            if (col.values.items.len == 0) {
-                // Empty column - create minimal metadata with zero values
-                const path_copy = self.allocator.alloc([]const u8, path.len) catch return error.OutOfMemory;
-                var segs_copied: usize = 0;
-                errdefer {
-                    for (path_copy[0..segs_copied]) |seg| self.allocator.free(seg);
-                    self.allocator.free(path_copy);
-                }
-                for (path, 0..) |seg, j| {
-                    path_copy[j] = self.allocator.dupe(u8, seg) catch return error.OutOfMemory;
-                    segs_copied += 1;
-                }
-
-                const encodings = self.allocator.alloc(format.Encoding, 1) catch return error.OutOfMemory;
-                encodings[0] = .plain;
-
-                self.column_chunks[physical_idx] = .{
-                    .file_path = null,
-                    .file_offset = self.current_offset,
-                    .meta_data = .{
-                        .type_ = leaf_type,
-                        .encodings = encodings,
-                        .path_in_schema = path_copy,
-                        .codec = col_def.codec,
-                        .num_values = 0,
-                        .total_uncompressed_size = 0,
-                        .total_compressed_size = 0,
-                        .data_page_offset = self.current_offset,
-                        .index_page_offset = null,
-                        .dictionary_page_offset = null,
-                        .statistics = null,
-                    },
-                };
-                self.columns_written[physical_idx] = true;
-                continue;
-            }
-
-            // Write the column chunk using the generic Value-based writer
-            const writer = self.getWriter();
-            var result = column_writer.writeColumnChunkFromValues(
-                self.allocator,
-                writer,
-                path,
-                col.values.items,
-                col.def_levels.items,
-                col.rep_levels.items,
-                leaf.info.max_def_level,
-                leaf.info.max_rep_level,
-                self.current_offset,
-                col_def.codec,
-                .{ .order = leaf.order, .max_bound_len = self.statistics_max_bytes },
-                .{
-                    .physical_type = leaf_type,
-                    .max_page_size = self.max_page_size,
-                    .page_index = try self.pageIndexFor(physical_idx, col_def.name, leaf.order),
+        for (split.leaves, leaves) |*entries, leaf| {
+            switch (entries.entries) {
+                inline else => |_, kind| {
+                    const committed = entries.committed(kind);
+                    var result = values_writer.writeLeafChunk(
+                        kind,
+                        self.allocator,
+                        self.getWriter(),
+                        leaf.path,
+                        committed.values,
+                        .{ .def = committed.def, .rep = committed.rep, .max_def = entries.max_def, .max_rep = leaf.info.max_rep_level },
+                        self.current_offset,
+                        col_def.codec,
+                        .{ .order = leaf.order, .max_bound_len = self.statistics_max_bytes },
+                        .{
+                            .max_page_size = self.max_page_size,
+                            .page_index = try self.pageIndexFor(leaf.info.column_index, col_def.name, leaf.order),
+                        },
+                    ) catch |e| return mapColumnError(e);
+                    try self.flushWriter();
+                    // Keeps the metadata: no result.deinit.
+                    try self.storeChunk(leaf.info.column_index, &result);
                 },
-            ) catch |e| return mapColumnError(e);
-
-            try self.flushWriter();
-            // Keeps the metadata: no result.deinit.
-            try self.storeChunk(physical_idx, &result);
+            }
         }
 
         // Set row count
@@ -1551,7 +1462,6 @@ pub const Writer = struct {
         max_rep: u8,
         codec: format.CompressionCodec,
     ) WriterError!void {
-        const pt = comptime physicalTypeFor(T);
         const physical_idx = column.info.column_index;
         var result = values_writer.writeLeafChunk(
             comptime values_writer.kindOf(T),
@@ -1565,7 +1475,6 @@ pub const Writer = struct {
             .{ .order = column.order, .max_bound_len = self.statistics_max_bytes },
             .{
                 .max_page_size = self.max_page_size,
-                .physical_type = pt,
                 .page_index = try self.pageIndexFor(physical_idx, column.path[0], column.order),
             },
         ) catch |e| return mapColumnError(e);
@@ -1623,7 +1532,6 @@ pub const Writer = struct {
             error.ValueTooLarge => error.ValueTooLarge,
             error.NullInRequiredColumn => error.NullInRequiredColumn,
             error.UnsupportedEncoding => error.UnsupportedEncoding,
-            error.TypeMismatch => error.TypeMismatch,
         };
     }
 };

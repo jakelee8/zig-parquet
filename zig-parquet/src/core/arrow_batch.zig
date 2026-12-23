@@ -2727,7 +2727,7 @@ fn arrowStructToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, n
     } else &.{};
     for (0..nc) |i| {
         const child_name = if (child_schs[i].name) |n| std.mem.sliceTo(n, 0) else "";
-        // Values are matched to fields by name (`nested.flattenValue`), which are mostly in order.
+        // Values are matched to fields by name (`nested.SplitColumn`), which are mostly in order.
         const field_node: ?*const SchemaNode = if (i < node_fields.len and std.mem.eql(u8, node_fields[i].name, child_name))
             node_fields[i].node
         else for (node_fields) |f| {

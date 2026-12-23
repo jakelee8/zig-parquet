@@ -148,3 +148,112 @@ test "an optional node inside an optional node adds no level" {
     try testing.expectEqual(7, items[0].asInt32().?);
     try testing.expect(items[1].isNull());
 }
+
+test "writeNestedColumn refuses a wrong container, and writes a column of no rows" {
+    const element: SchemaNode = .{ .int32 = .{} };
+    const list: SchemaNode = .{ .list = &element };
+    const columns = [_]ColumnDef{ColumnDef.fromNode("l", &list)};
+    var writer = try parquet.writeToBuffer(testing.allocator, &columns);
+    defer writer.deinit();
+    try testing.expectError(error.TypeMismatch, writer.writeNestedColumn(0, &.{.{ .int32_val = 7 }}));
+    // Nothing of the column was written.
+    try writer.writeNestedColumn(0, &.{});
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(rows);
+    try testing.expectEqual(0, rows.len);
+}
+
+/// A dynamic writer of an INT32 column `id`, a list column `tags` and a struct column `s`
+/// with a required INT32 field `x` and a list field `names`.
+fn openNested(allocator: std.mem.Allocator) !parquet.DynamicWriter {
+    var writer = try parquet.createBufferDynamic(allocator);
+    errdefer writer.deinit();
+    const int = try writer.allocSchemaNode(.{ .int32 = .{} });
+    const string = try writer.allocSchemaNode(.{ .byte_array = .{} });
+    const fields = try writer.allocSchemaFields(2);
+    fields[0] = .{ .name = "x", .node = int };
+    fields[1] = .{ .name = "names", .node = try writer.allocSchemaNode(.{ .list = string }) };
+    try writer.addColumn("id", .int32, .{});
+    try writer.addColumnNested("tags", try writer.allocSchemaNode(.{ .list = int }), .{});
+    try writer.addColumnNested("s", try writer.allocSchemaNode(.{ .struct_ = .{ .fields = fields } }), .{});
+    try writer.begin();
+    return writer;
+}
+
+const tags: Value = .{ .list_val = &.{ .{ .int32_val = 1 }, .{ .int32_val = 2 } } };
+const names: Value = .{ .list_val = &.{ .{ .bytes_val = "a" }, .{ .bytes_val = "b" } } };
+const record: Value = .{ .struct_val = &.{ .{ .name = "x", .value = .{ .int32_val = 3 } }, .{ .name = "names", .value = names } } };
+
+fn setNestedRow(writer: *parquet.DynamicWriter, id: usize, s: Value) !void {
+    try writer.setInt32(0, @intCast(id));
+    try writer.setValue(1, tags);
+    try writer.setValue(2, s);
+}
+
+/// Closes `writer` and expects `count` rows of `setNestedRow` with `record`.
+fn expectNestedRows(writer: *parquet.DynamicWriter, count: usize) !void {
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer writer.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(rows);
+    try testing.expectEqual(count, rows.len);
+    for (rows, 0..) |row, i| {
+        try testing.expectEqual(@as(i32, @intCast(i)), row.getColumn(0).?.asInt32().?);
+        const list = row.getColumn(1).?.asList().?;
+        try testing.expectEqual(2, list.len);
+        try testing.expectEqual(2, list[1].asInt32().?);
+        const s = row.getColumn(2).?;
+        try testing.expectEqual(3, s.getField("x").?.asInt32().?);
+        try testing.expectEqualStrings("b", s.getField("names").?.asList().?[1].asBytes().?);
+    }
+}
+
+test "addRow adds nothing when a value of a nested column does not fit" {
+    var writer = try openNested(testing.allocator);
+    defer writer.deinit();
+    // The second nested column has a value of another type after its first field.
+    try setNestedRow(&writer, 0, .{ .struct_val = &.{ .{ .name = "x", .value = .{ .int32_val = 3 } }, .{ .name = "names", .value = .{ .int32_val = 4 } } } });
+    try testing.expectError(error.InvalidData, writer.addRow());
+    // The row is still current.
+    try writer.setValue(2, record);
+    try writer.addRow();
+    try setNestedRow(&writer, 1, record);
+    try writer.addRow();
+    try expectNestedRows(&writer, 2);
+}
+
+test "addRow adds nothing when an allocation fails, at each allocation in turn" {
+    const row_count = 40;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        var writer = try openNested(failing.allocator());
+        defer writer.deinit();
+        failing.fail_index = failing.alloc_index + fail_index;
+        failing.resize_fail_index = failing.resize_index;
+        var failed = false;
+        for (0..row_count) |i| {
+            try setNestedRow(&writer, i, record);
+            writer.addRow() catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                failed = true;
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                try writer.addRow();
+            };
+        }
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        try expectNestedRows(&writer, row_count);
+        if (!failed) break;
+    }
+}

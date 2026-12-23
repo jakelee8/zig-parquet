@@ -2,8 +2,7 @@
 //!
 //! `writeLeafChunk` takes the non-null values of the chunk's entries as one typed slice. An
 //! entry holds a value when its definition level equals the maximum; the values are in entry
-//! order. `writeColumnChunkFromValues` takes the output of `nested.flattenValue` instead: one
-//! `Value` per level entry, with `null_val` where the entry has no value.
+//! order. `LeafEntries` collects the values and levels in that form.
 //!
 //! The chunk is split into data pages of about `max_page_size` bytes of encoded values. A
 //! page ends only before an entry with repetition level 0, so every page starts at a row;
@@ -22,14 +21,36 @@ const rle_encoder = @import("encoding/rle_encoder.zig");
 const statistics = @import("statistics.zig");
 const page_index_writer = @import("page_index_writer.zig");
 const column_writer = @import("column_writer.zig");
-const Value = @import("value.zig").Value;
 
 const Allocator = std.mem.Allocator;
 const ChunkBounds = column_writer.ChunkBounds;
 pub const ColumnWriteError = column_writer.ColumnWriteError;
 pub const ColumnChunkResult = column_writer.ColumnChunkResult;
 
-/// Encoding options for nested (Value-based) column writing.
+/// The entries of one leaf column of a list, struct, map or nested column: definition and
+/// repetition levels, and the non-null values in entry order.
+pub fn LeafEntries(comptime T: type) type {
+    return struct {
+        values: std.ArrayListUnmanaged(T) = .empty,
+        def: std.ArrayListUnmanaged(u32) = .empty,
+        rep: std.ArrayListUnmanaged(u32) = .empty,
+
+        pub fn deinit(self: *@This(), allocator: Allocator) void {
+            self.values.deinit(allocator);
+            self.def.deinit(allocator);
+            self.rep.deinit(allocator);
+        }
+
+        /// Appends an entry. `value` is null for an entry below the maximum definition level.
+        pub fn append(self: *@This(), allocator: Allocator, def: u32, rep: u32, value: ?T) error{OutOfMemory}!void {
+            try self.def.append(allocator, def);
+            try self.rep.append(allocator, rep);
+            if (value) |v| try self.values.append(allocator, v);
+        }
+    };
+}
+
+/// Encoding options for nested column writing.
 pub const NestedEncodingOpts = struct {
     use_dictionary: bool = false,
     encoding: ?format.Encoding = null,
@@ -40,10 +61,6 @@ pub const NestedEncodingOpts = struct {
     dictionary_size_limit: ?usize = 1_048_576,
     dictionary_cardinality_threshold: ?f32 = null,
     write_page_checksum: bool = true,
-    /// The column's physical type. `writeColumnChunkFromValues` requires every value to have
-    /// this type; when it is null, the type of the first non-null value is used.
-    /// `writeLeafChunk` takes the type as its `kind` parameter and does not read this field.
-    physical_type: ?format.PhysicalType = null,
     /// Receives one entry per data page.
     page_index: ?*page_index_writer.PageIndexBuilder = null,
 };
@@ -89,56 +106,6 @@ pub fn kindOf(comptime T: type) Kind {
     };
 }
 
-/// Write a column chunk from Value data with definition and repetition levels.
-///
-/// An entry whose definition level equals `max_def_level` must hold a value of the column's
-/// type, and every other entry must hold `null_val`; otherwise the function returns
-/// `error.TypeMismatch`. The column's type is `opts.physical_type`, or, when that is null,
-/// the type of the first non-null value.
-pub fn writeColumnChunkFromValues(
-    allocator: Allocator,
-    output: *std.Io.Writer,
-    path_in_schema: []const []const u8,
-    values: []const Value,
-    def_levels: []const u32,
-    rep_levels: []const u32,
-    max_def_level: u8,
-    max_rep_level: u8,
-    start_offset: i64,
-    codec: format.CompressionCodec,
-    bounds: ChunkBounds,
-    opts: NestedEncodingOpts,
-) ColumnWriteError!ColumnChunkResult {
-    // The flattener appends a value and both levels for every entry.
-    if (values.len != def_levels.len) return error.WriteError;
-
-    const levels: Levels = .{ .def = def_levels, .rep = rep_levels, .max_def = max_def_level, .max_rep = max_rep_level };
-    const kind: Kind = if (opts.physical_type) |t| switch (t) {
-        .int32, .int96 => .int32,
-        .int64 => .int64,
-        .float => .float,
-        .double => .double,
-        .byte_array => .byte_array,
-        .fixed_len_byte_array => .fixed_len_byte_array,
-        .boolean => .boolean,
-    } else detectKind(values) orelse .int32;
-
-    switch (kind) {
-        inline else => |k| {
-            var present: std.ArrayListUnmanaged(Elem(k)) = .empty;
-            defer present.deinit(allocator);
-            for (values, def_levels) |v, d| {
-                if (d == max_def_level) {
-                    try present.append(allocator, extract(k, v) orelse return error.TypeMismatch);
-                } else if (v != .null_val) {
-                    return error.TypeMismatch;
-                }
-            }
-            return writeLeafChunk(k, allocator, output, path_in_schema, present.items, levels, start_offset, codec, bounds, opts);
-        },
-    }
-}
-
 /// Write a column chunk of `kind` from levels and the non-null values of its entries.
 ///
 /// Entry `i` holds a value when `levels.def[i] == levels.max_def`; `values` holds those values
@@ -182,42 +149,6 @@ pub fn writeLeafChunk(
         .opts = opts,
     };
     return chunk.write();
-}
-
-/// The kind of the first non-null value, or null when there is none or it is not a
-/// primitive value.
-fn detectKind(values: []const Value) ?Kind {
-    for (values) |v| {
-        return switch (v) {
-            .int32_val => .int32,
-            .int64_val => .int64,
-            .float_val => .float,
-            .double_val => .double,
-            .bytes_val => .byte_array,
-            .fixed_bytes_val => .fixed_len_byte_array,
-            .bool_val => .boolean,
-            .null_val => continue,
-            else => null,
-        };
-    }
-    return null;
-}
-
-/// The entry's value as the column's element type, or null when the entry holds `null_val`
-/// or a value of another type.
-fn extract(comptime kind: Kind, v: Value) ?Elem(kind) {
-    return switch (kind) {
-        .int32 => if (v == .int32_val) v.int32_val else null,
-        .int64 => if (v == .int64_val) v.int64_val else null,
-        .float => if (v == .float_val) v.float_val else null,
-        .double => if (v == .double_val) v.double_val else null,
-        .boolean => if (v == .bool_val) v.bool_val else null,
-        .byte_array, .fixed_len_byte_array => switch (v) {
-            .bytes_val => |b| b,
-            .fixed_bytes_val => |b| b,
-            else => null,
-        },
-    };
 }
 
 /// Value encoding of the data pages, or null for dictionary encoding.
