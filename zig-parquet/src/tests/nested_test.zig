@@ -202,6 +202,9 @@ test "split struct with two fields" {
     try std.testing.expectEqual(2, column.leaves.len);
     try std.testing.expectEqualSlices(i64, &.{100}, column.leaves[0].committed(.int64).values);
     try std.testing.expectEqualSlices(f64, &.{95.5}, column.leaves[1].committed(.double).values);
+    for ([_][]const u32{ column.leaves[0].committed(.int64).def, column.leaves[1].committed(.double).def }) |def| {
+        try std.testing.expectEqualSlices(u32, &.{0}, def); // required all the way
+    }
 }
 
 test "split simple map" {
@@ -227,6 +230,13 @@ test "split simple map" {
     try std.testing.expectEqualStrings("x", keys[0]);
     try std.testing.expectEqualStrings("y", keys[1]);
     try std.testing.expectEqualSlices(i32, &.{ 1, 2 }, column.leaves[1].committed(.int32).values);
+    // The optional map and its entries give the key 2 levels; the value, which the footer
+    // makes OPTIONAL, 3.
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2 }, column.leaves[0].committed(.byte_array).def);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 3 }, column.leaves[1].committed(.int32).def);
+    for ([_][]const u32{ column.leaves[0].committed(.byte_array).rep, column.leaves[1].committed(.int32).rep }) |rep| {
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, rep);
+    }
 }
 
 test "split null values" {
