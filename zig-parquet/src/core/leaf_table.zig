@@ -14,6 +14,8 @@ pub const Leaf = struct {
     info: format.ColumnInfo,
     /// `path_in_schema`: the names from the root's child down to the leaf.
     path: []const []const u8,
+    /// The order of its values, as the footer declares it.
+    order: format.ColumnOrder,
 };
 
 pub const BuildError = error{ OutOfMemory, InvalidSchema };
@@ -67,6 +69,7 @@ const Walk = struct {
         if (schema_utils.isLeaf(element)) {
             self.leaves[self.next_leaf] = .{
                 .info = self.infos[self.next_leaf],
+                .order = .of(element, .type_defined),
                 .path = try self.arena.dupe([]const u8, self.path.items),
             };
             self.next_leaf += 1;

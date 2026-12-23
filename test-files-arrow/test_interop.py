@@ -5,8 +5,10 @@ from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
 
-import pytest
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
+import pytest
 
 INTEROP_DIR = Path(__file__).parent / "interop"
 
@@ -483,3 +485,46 @@ class TestTypedPages:
             col = rg.column(c)
             assert col.has_offset_index, col.path_in_schema
             assert col.has_column_index, col.path_in_schema
+
+
+# ── Bounds in the order of the column's type ─────────────────────────────────
+
+
+class TestBounds:
+    """The file of "PyArrow interop: write bounds" in interop_pyarrow_test.zig."""
+
+    VALUES = {
+        "u32_col": [1, 5, 2**32 - 2, 2, 10, 11, 3_000_000_000, 13],
+        "u64_col": [1, 5, 2**64 - 2, 2, 10, 11, 2**63, 13],
+        "dec_col": [Decimal(v) for v in (-5, 3, 7, -9, 100, -100, 0, 42)],
+        "f16_col": [1.0, -2.0, 0.5, -0.0, 3.0, -100.0, 2.0, 100.0],
+    }
+
+    @staticmethod
+    def _number(value):
+        # PyArrow gives the statistics of a FLOAT16 column as the two bytes.
+        return struct.unpack("<e", value)[0] if isinstance(value, bytes) else value
+
+    def test_statistics(self):
+        column = pq.ParquetFile(interop_path("bounds.parquet")).metadata.row_group(0)
+        for index, (name, values) in enumerate(self.VALUES.items()):
+            chunk = column.column(index)
+            assert chunk.has_column_index, name
+            statistics = chunk.statistics
+            assert self._number(statistics.min) == min(values), name
+            assert self._number(statistics.max) == max(values), name
+
+    @pytest.mark.parametrize("name", ["u32_col", "u64_col", "dec_col"])
+    def test_filtered_read(self, name):
+        values = self.VALUES[name]
+        path = interop_path("bounds.parquet")
+        kind = pq.read_schema(path).field(name).type
+        for probe in values:
+            # A typed scalar: PyArrow takes a plain int as int64.
+            table = pq.read_table(path, filters=pc.field(name) >= pa.scalar(probe, kind))
+            assert sorted(table.column(name).to_pylist()) == sorted(v for v in values if v >= probe)
+
+    def test_values(self):
+        table = pq.read_table(interop_path("bounds.parquet"))
+        for name, values in self.VALUES.items():
+            assert [float(v) if name == "f16_col" else v for v in table.column(name).to_pylist()] == values

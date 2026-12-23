@@ -25,7 +25,6 @@ pub const ColumnProperties = dynamic_writer.ColumnProperties;
 pub const ColumnDef = column_def.ColumnDef;
 pub const StructField = column_def.StructField;
 pub const StatisticsBuilder = statistics.StatisticsBuilder;
-pub const ByteArrayStatisticsBuilder = statistics.ByteArrayStatisticsBuilder;
 pub const WriteTarget = write_target.WriteTarget;
 pub const WriteTargetWriter = write_target.WriteTargetWriter;
 pub const BackendCleanup = @import("parquet_reader.zig").BackendCleanup;

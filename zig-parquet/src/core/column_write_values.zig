@@ -25,6 +25,7 @@ const column_writer = @import("column_writer.zig");
 const Value = @import("value.zig").Value;
 
 const Allocator = std.mem.Allocator;
+const ChunkBounds = column_writer.ChunkBounds;
 pub const ColumnWriteError = column_writer.ColumnWriteError;
 pub const ColumnChunkResult = column_writer.ColumnChunkResult;
 
@@ -105,6 +106,7 @@ pub fn writeColumnChunkFromValues(
     max_rep_level: u8,
     start_offset: i64,
     codec: format.CompressionCodec,
+    bounds: ChunkBounds,
     opts: NestedEncodingOpts,
 ) ColumnWriteError!ColumnChunkResult {
     // The flattener appends a value and both levels for every entry.
@@ -132,7 +134,7 @@ pub fn writeColumnChunkFromValues(
                     return error.TypeMismatch;
                 }
             }
-            return writeLeafChunk(k, allocator, output, path_in_schema, present.items, levels, start_offset, codec, opts);
+            return writeLeafChunk(k, allocator, output, path_in_schema, present.items, levels, start_offset, codec, bounds, opts);
         },
     }
 }
@@ -153,6 +155,7 @@ pub fn writeLeafChunk(
     levels: Levels,
     start_offset: i64,
     codec: format.CompressionCodec,
+    bounds: ChunkBounds,
     opts: NestedEncodingOpts,
 ) ColumnWriteError!ColumnChunkResult {
     var present: usize = 0;
@@ -175,6 +178,7 @@ pub fn writeLeafChunk(
         .levels = levels,
         .start_offset = start_offset,
         .codec = codec,
+        .bounds = bounds,
         .opts = opts,
     };
     return chunk.write();
@@ -278,21 +282,6 @@ fn plainBits(comptime kind: Kind, x: Elem(kind)) u64 {
         .fixed_len_byte_array => 8 * @as(u64, x.len),
         else => @bitSizeOf(Elem(kind)),
     };
-}
-
-/// Statistics of `vals` with `nulls` null entries.
-fn buildStatistics(comptime kind: Kind, allocator: Allocator, vals: []const Elem(kind), nulls: i64) ColumnWriteError!?format.Statistics {
-    if (comptime isBytes(kind)) {
-        var b = statistics.ByteArrayStatisticsBuilder.init(allocator);
-        defer b.deinit();
-        try b.update(vals);
-        b.addNulls(nulls);
-        return b.build();
-    }
-    var b = statistics.StatisticsBuilder(Elem(kind)){};
-    b.update(vals);
-    b.addNulls(nulls);
-    return b.build(allocator) catch error.OutOfMemory;
 }
 
 /// Dictionary of a chunk's non-null values.
@@ -443,6 +432,7 @@ fn Chunk(comptime kind: Kind) type {
         levels: Levels,
         start_offset: i64,
         codec: format.CompressionCodec,
+        bounds: ChunkBounds,
         opts: NestedEncodingOpts,
 
         fn write(self: *const @This()) ColumnWriteError!ColumnChunkResult {
@@ -475,6 +465,8 @@ fn Chunk(comptime kind: Kind) type {
             };
             if (dict) |d| _ = try out.write(d.page, .{ .dictionary = d.count });
             const data_page_offset = self.start_offset + try safe.castTo(i64, out.compressed_bytes);
+
+            var chunk_stats: statistics.StatisticsBuilder(Elem(kind)) = .init(self.bounds.order);
 
             // Pages are cut before a row start once the page's values reach this many bits.
             const limit_bits: ?u64 = if (self.opts.max_page_size) |m| std.math.mul(u64, m, 8) catch std.math.maxInt(u64) else null;
@@ -516,22 +508,10 @@ fn Chunk(comptime kind: Kind) type {
                 const page_offset = self.start_offset + try safe.castTo(i64, out.compressed_bytes);
                 const page_bytes = try out.write(body, .{ .data = .{ .num_values = e - e0, .encoding = value_encoding } });
 
-                if (self.opts.page_index) |pib| {
-                    const nulls = try safe.castTo(i64, (e - e0) - page_vals.len);
-                    const st = try buildStatistics(kind, allocator, page_vals, nulls);
-                    defer if (st) |x| column_writer.freeStatistics(allocator, x);
-                    const empty: []const u8 = &.{};
-                    pib.recordPage(
-                        page_offset,
-                        try safe.castTo(i32, page_bytes),
-                        first_row,
-                        rows,
-                        if (st) |x| x.getMinBytes() orelse empty else empty,
-                        if (st) |x| x.getMaxBytes() orelse empty else empty,
-                        nulls,
-                        page_vals.len == 0,
-                    ) catch return error.OutOfMemory;
-                }
+                var page_stats: statistics.StatisticsBuilder(Elem(kind)) = .init(self.bounds.order);
+                page_stats.update(page_vals);
+                page_stats.addNulls(try safe.castTo(i64, (e - e0) - page_vals.len));
+                try column_writer.recordPage(Elem(kind), &chunk_stats, page_stats, self.opts.page_index, page_offset, page_bytes, first_row, rows);
 
                 first_row = std.math.add(i64, first_row, rows) catch return error.IntegerOverflow;
                 e0 = e;
@@ -555,7 +535,6 @@ fn Chunk(comptime kind: Kind) type {
                 try allocator.dupe(format.Encoding, &.{ .rle, value_encoding });
             errdefer allocator.free(encodings);
 
-            const nulls = try safe.castTo(i64, num_entries - vals.len);
             return .{
                 .metadata = .{
                     .type_ = physicalType(kind),
@@ -568,7 +547,7 @@ fn Chunk(comptime kind: Kind) type {
                     .data_page_offset = data_page_offset,
                     .index_page_offset = null,
                     .dictionary_page_offset = if (dict != null) self.start_offset else null,
-                    .statistics = try buildStatistics(kind, allocator, vals, nulls),
+                    .statistics = chunk_stats.build(allocator, self.bounds.max_bound_len) catch return error.OutOfMemory,
                 },
                 .file_offset = self.start_offset,
                 .total_bytes = out.compressed_bytes,

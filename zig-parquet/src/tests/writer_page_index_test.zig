@@ -513,6 +513,7 @@ test "writer page index: writeColumnChunkFromValues rejects values that differ f
             1,
             4,
             .uncompressed,
+            .{ .order = .int32, .max_bound_len = null },
             .{ .physical_type = .int32 },
         ));
     }
@@ -528,6 +529,7 @@ test "writer page index: writeColumnChunkFromValues rejects values that differ f
         1,
         4,
         .uncompressed,
+        .{ .order = .int32, .max_bound_len = null },
         .{ .physical_type = .int32 },
     );
     defer ok.deinit(allocator);

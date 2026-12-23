@@ -952,23 +952,24 @@ pub const DynamicWriter = struct {
 
                 // The column writer records each data page in this builder.
                 const leaf_idx = col_chunks_list.items.len;
+                const order = self.leaves[col][0].order;
+                const bounds: column_writer.ChunkBounds = .{ .order = order, .max_bound_len = null };
                 var pib_ptr: ?*page_index_writer.PageIndexBuilder = null;
                 if (pi_builders) |pb| {
-                    const phys = self.column_types[col].toPhysicalType() orelse return error.InvalidState;
-                    pb[leaf_idx] = page_index_writer.PageIndexBuilder.init(allocator, phys, true);
+                    pb[leaf_idx] = page_index_writer.PageIndexBuilder.init(allocator, order);
                     pib_ptr = &pb[leaf_idx].?;
                 }
 
                 const result: column_writer.ColumnChunkResult = switch (self.column_types[col]) {
-                    .bool_ => flushColumnBool(allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .int32 => flushColumnTyped(i32, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .int64 => flushColumnTyped(i64, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .float_ => flushColumnTyped(f32, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .double_ => flushColumnTyped(f64, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .bytes => flushColumnBytes(allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
+                    .bool_ => flushColumnBool(allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr, bounds) catch |e| return mapFlushError(e),
+                    .int32 => flushColumnTyped(i32, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr, bounds) catch |e| return mapFlushError(e),
+                    .int64 => flushColumnTyped(i64, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr, bounds) catch |e| return mapFlushError(e),
+                    .float_ => flushColumnTyped(f32, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr, bounds) catch |e| return mapFlushError(e),
+                    .double_ => flushColumnTyped(f64, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr, bounds) catch |e| return mapFlushError(e),
+                    .bytes => flushColumnBytes(allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr, bounds) catch |e| return mapFlushError(e),
                     .fixed_bytes => flushColumnFixedBytes(
                         allocator, writer, path, items, n, self.current_offset, codec,
-                        self.column_type_lengths[col] orelse return error.InvalidState, is_optional, opts, pib_ptr,
+                        self.column_type_lengths[col] orelse return error.InvalidState, is_optional, opts, pib_ptr, bounds,
                     ) catch |e| return mapFlushError(e),
                     .nested => return error.InvalidState,
                 };
@@ -1071,7 +1072,7 @@ pub const DynamicWriter = struct {
             var page_index: ?*page_index_writer.PageIndexBuilder = null;
             if (pi_builders) |pb| {
                 const chunk_idx = col_chunks_list.items.len;
-                pb[chunk_idx] = page_index_writer.PageIndexBuilder.init(allocator, leaf_type, true);
+                pb[chunk_idx] = page_index_writer.PageIndexBuilder.init(allocator, leaf.order);
                 page_index = &pb[chunk_idx].?;
             }
 
@@ -1080,6 +1081,7 @@ pub const DynamicWriter = struct {
                 flat_col.values.items, flat_col.def_levels.items, flat_col.rep_levels.items,
                 leaf.info.max_def_level, leaf.info.max_rep_level,
                 self.current_offset, leaf_codec,
+                .{ .order = leaf.order, .max_bound_len = null },
                 .{
                     .use_dictionary = opts.use_dictionary,
                     .encoding = opts.encoding_override,
@@ -1138,6 +1140,7 @@ pub const DynamicWriter = struct {
         is_optional: bool,
         opts: EncodingOpts,
         page_index_builder: ?*page_index_writer.PageIndexBuilder,
+        bounds: column_writer.ChunkBounds,
     ) !column_writer.ColumnChunkResult {
         const typed = try allocator.alloc(types.Optional(bool), n);
         defer allocator.free(typed);
@@ -1149,7 +1152,7 @@ pub const DynamicWriter = struct {
         return column_writer.writeColumnChunkOptionalWithEncoding(
             bool, allocator, writer, path, typed,
             is_optional, offset, codec, .plain, opts.max_page_size, opts.write_page_checksum,
-            page_index_builder,
+            page_index_builder, bounds,
         );
     }
 
@@ -1165,6 +1168,7 @@ pub const DynamicWriter = struct {
         is_optional: bool,
         opts: EncodingOpts,
         page_index_builder: ?*page_index_writer.PageIndexBuilder,
+        bounds: column_writer.ChunkBounds,
     ) !column_writer.ColumnChunkResult {
         const typed = try allocator.alloc(types.Optional(T), n);
         defer allocator.free(typed);
@@ -1178,7 +1182,7 @@ pub const DynamicWriter = struct {
             return column_writer.writeColumnChunkOptionalWithEncoding(
                 T, allocator, writer, path, typed,
                 is_optional, offset, codec, enc, opts.max_page_size, opts.write_page_checksum,
-                page_index_builder,
+                page_index_builder, bounds,
             );
         }
 
@@ -1191,7 +1195,7 @@ pub const DynamicWriter = struct {
             return column_writer.writeColumnChunkOptionalWithEncoding(
                 T, allocator, writer, path, typed,
                 is_optional, offset, codec, enc, opts.max_page_size, opts.write_page_checksum,
-                page_index_builder,
+                page_index_builder, bounds,
             );
         }
 
@@ -1203,6 +1207,7 @@ pub const DynamicWriter = struct {
             opts.max_page_size,
             opts.write_page_checksum,
             page_index_builder,
+            bounds,
         );
     }
 
@@ -1217,6 +1222,7 @@ pub const DynamicWriter = struct {
         is_optional: bool,
         opts: EncodingOpts,
         page_index_builder: ?*page_index_writer.PageIndexBuilder,
+        bounds: column_writer.ChunkBounds,
     ) !column_writer.ColumnChunkResult {
         const typed = try allocator.alloc(types.Optional([]const u8), n);
         defer allocator.free(typed);
@@ -1230,7 +1236,7 @@ pub const DynamicWriter = struct {
             return column_writer.writeColumnChunkByteArrayOptionalWithEncoding(
                 allocator, writer, path, typed,
                 is_optional, offset, codec, enc, opts.max_page_size, opts.write_page_checksum,
-                page_index_builder,
+                page_index_builder, bounds,
             );
         }
 
@@ -1238,7 +1244,7 @@ pub const DynamicWriter = struct {
             return column_writer.writeColumnChunkByteArrayOptionalWithEncoding(
                 allocator, writer, path, typed,
                 is_optional, offset, codec, .plain, opts.max_page_size, opts.write_page_checksum,
-                page_index_builder,
+                page_index_builder, bounds,
             );
         }
 
@@ -1250,6 +1256,7 @@ pub const DynamicWriter = struct {
             opts.max_page_size,
             opts.write_page_checksum,
             page_index_builder,
+            bounds,
         );
     }
 
@@ -1265,6 +1272,7 @@ pub const DynamicWriter = struct {
         is_optional: bool,
         opts: EncodingOpts,
         page_index_builder: ?*page_index_writer.PageIndexBuilder,
+        bounds: column_writer.ChunkBounds,
     ) !column_writer.ColumnChunkResult {
         const typed = try allocator.alloc(types.Optional([]const u8), n);
         defer allocator.free(typed);
@@ -1277,7 +1285,7 @@ pub const DynamicWriter = struct {
         return column_writer.writeColumnChunkFixedByteArrayOptionalWithEncoding(
             allocator, writer, path, typed,
             fixed_len, is_optional, offset, codec, .plain, opts.max_page_size, opts.write_page_checksum,
-            page_index_builder,
+            page_index_builder, bounds,
         );
     }
 
@@ -1319,26 +1327,11 @@ pub const DynamicWriter = struct {
         if (self.column_buffers.len > 0 and self.column_buffers[0].items.len > 0) {
             try self.flush();
         }
-        self.removeMisorderedBounds();
         if (self.write_page_index) {
             try self.writePageIndexes();
         }
         try self.writeFooter(self.schema);
         self.target_writer.target.close() catch return error.WriteError;
-    }
-
-    /// The columns of a row group are the leaves, in order.
-    fn removeMisorderedBounds(self: *DynamicWriter) void {
-        for (self.row_groups.items, 0..) |rg, rg_idx| {
-            const builders: []?page_index_writer.PageIndexBuilder =
-                if (rg_idx < self.page_index_builders.items.len) self.page_index_builders.items[rg_idx] else &.{};
-            for (self.leaves) |column| for (column) |leaf| {
-                const leaf_idx = leaf.info.column_index;
-                const meta = if (rg.columns[leaf_idx].meta_data) |*m| m else continue;
-                const builder = if (leaf_idx < builders.len) (if (builders[leaf_idx]) |*b| b else null) else null;
-                page_index_writer.removeMisorderedBounds(self.allocator, leaf.info.element, &meta.statistics, builder);
-            };
-        }
     }
 
     /// Serialize ColumnIndex then OffsetIndex blobs for every row-group /
