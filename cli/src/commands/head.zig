@@ -30,6 +30,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, num_
     const column_names = try cat.getTopLevelColumnNames(allocator, reader.getSchema());
     defer allocator.free(column_names);
 
-    try cat.printTable(allocator, &reader, column_names, num_rows, stdout);
+    cat.printTable(allocator, &reader, column_names, num_rows, stdout) catch |err| switch (err) {
+        error.AllocationLimitExceeded => {
+            try stderr.writeAll("Error: a row group is larger than pqi reads at once\n");
+            try stderr.flush();
+            std.process.exit(1);
+        },
+        else => return err,
+    };
     try stdout.flush();
 }

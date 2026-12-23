@@ -229,23 +229,11 @@ pub fn main(init: std.process.Init) !void {
 
 /// Names of the top-level columns: the root's children in the flattened schema.
 fn topLevelNames(allocator: std.mem.Allocator, schema: []const parquet.format.SchemaElement) ![]const []const u8 {
-    if (schema.len == 0) return &.{};
-    const count: usize = @intCast(schema[0].num_children orelse 0);
-    const names = try allocator.alloc([]const u8, count);
-    var idx: usize = 1;
-    for (names) |*name| {
-        name.* = schema[idx].name;
-        idx = skipSubtree(schema, idx);
-    }
+    const indices = try parquet.format.topLevelIndices(allocator, schema);
+    defer allocator.free(indices);
+    const names = try allocator.alloc([]const u8, indices.len);
+    for (names, indices) |*name, index| name.* = schema[index].name;
     return names;
-}
-
-/// Index of the element after the subtree rooted at `idx`.
-fn skipSubtree(schema: []const parquet.format.SchemaElement, idx: usize) usize {
-    const children: usize = @intCast(schema[idx].num_children orelse 0);
-    var next = idx + 1;
-    for (0..children) |_| next = skipSubtree(schema, next);
-    return next;
 }
 
 fn nsToMs(ns: u64) f64 {
