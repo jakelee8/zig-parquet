@@ -7,6 +7,7 @@
 //!   booleans (which have a 4-byte length prefix).
 
 const std = @import("std");
+const build_options = @import("build_options");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const format = parquet.format;
@@ -463,6 +464,7 @@ fn getBit(bits: [*]const u8, i: usize) bool {
 }
 
 test "RLE booleans (V1 page) match PyArrow" {
+    if (!build_options.supports_gzip) return;
     var r = try readArrow(std.testing.allocator, "../test-files-wild/parquet-testing/data/rle_boolean_encoding.parquet", 0);
     defer r.deinit();
     // 68 values; the first six are below.
@@ -471,6 +473,7 @@ test "RLE booleans (V1 page) match PyArrow" {
 }
 
 test "RLE booleans (V2 page) match PyArrow" {
+    if (!build_options.supports_snappy) return;
     // `d` is the fourth top-level column of datapage_v2.snappy.parquet.
     var r = try readArrow(std.testing.allocator, "../test-files-wild/parquet-testing/data/datapage_v2.snappy.parquet", 3);
     defer r.deinit();

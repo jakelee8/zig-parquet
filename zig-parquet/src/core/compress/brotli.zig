@@ -207,11 +207,15 @@ const HuffmanTable = struct {
         // entry.value = absolute offset to secondary table start.
         reader.dropBits(PRIMARY_TABLE_BITS);
         const secondary_table_bits: u5 = @intCast(entry.bits - PRIMARY_TABLE_BITS);
-        const secondary_idx = try reader.peekBits(secondary_table_bits);
+        // The last code of a stream can be shorter than the table is wide: bits past the end
+        // read as 0, and the code itself must fit.
+        const remaining_bits = reader.bitsAvailable();
+        const secondary_idx = try reader.peekBits(@intCast(@min(secondary_table_bits, remaining_bits)));
         const table_offset = entry.value;
         const final_idx = table_offset + secondary_idx;
         if (final_idx >= self.entries.len) return error.DecompressionError;
         const secondary_entry = self.entries[final_idx];
+        if (secondary_entry.bits > remaining_bits) return error.DecompressionError;
         // Drop only the actual code length's secondary bits, not the full table width
         reader.dropBits(@intCast(secondary_entry.bits));
         return secondary_entry.value;
@@ -734,8 +738,16 @@ const brotli_dictionary = @embedFile("brotli_dictionary.bin");
 
 const kSizeBitsByLength = [32]u8{
     0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8,
-    7, 7, 8,  7, 7,  6,  5,  5,  5,  0,  0,  0,  0, 0, 0, 0,
+    7, 7, 8,  7, 7,  6,  6,  5,  5,  0,  0,  0,  0, 0, 0, 0,
 };
+
+comptime {
+    // The words of each length lie one after the other in the dictionary.
+    for (0..31) |len| {
+        const words: u32 = if (kSizeBitsByLength[len] == 0) 0 else 1 << kSizeBitsByLength[len];
+        std.debug.assert(kOffsetsByLength[len + 1] - kOffsetsByLength[len] == words * len);
+    }
+}
 
 const kOffsetsByLength = [32]u32{
     0,     0,     0,     0,     0,     4096,  9216,  21504,
@@ -822,10 +834,28 @@ fn getPrefixSuffixStr(idx: u8) []const u8 {
 
 const kCutoffTransforms: [10]u8 = .{ 0, 12, 27, 23, 42, 63, 56, 48, 59, 64 };
 
+/// Changes the case of the UTF-8 character at the start of `text` as RFC 7932 section 8 does,
+/// which is a change of one bit pattern, not of the Unicode case. Returns the character's length.
+fn toUpperCase(text: []u8) usize {
+    if (text.len == 0) return 1;
+    if (text[0] < 0xC0) {
+        if (text[0] >= 'a' and text[0] <= 'z') text[0] ^= 32;
+        return 1;
+    }
+    if (text[0] < 0xE0) {
+        if (text.len > 1) text[1] ^= 32;
+        return 2;
+    }
+    if (text.len > 2) text[2] ^= 5;
+    return 3;
+}
+
+/// Writes the transformed word to `output` and returns its length. The longest prefix, word and
+/// suffix take less than 64 bytes.
 fn applyTransform(
     word: []const u8,
     transform_idx: usize,
-    output: []u8,
+    output: *[256]u8,
 ) usize {
     if (transform_idx >= NUM_TRANSFORMS) return 0;
 
@@ -839,12 +869,8 @@ fn applyTransform(
     var pos: usize = 0;
 
     // Write prefix
-    for (prefix) |c| {
-        if (pos < output.len) {
-            output[pos] = c;
-            pos += 1;
-        }
-    }
+    @memcpy(output[pos..][0..prefix.len], prefix);
+    pos += prefix.len;
 
     // Determine word slice after omit operations
     var word_start: usize = 0;
@@ -867,34 +893,19 @@ fn applyTransform(
     }
 
     // Write word
-    const word_slice = word[word_start..word_end];
-    for (word_slice, 0..) |c, i| {
-        if (pos < output.len) {
-            output[pos] = c;
-            // Apply uppercase transforms
-            if (transform_type == TRANSFORM_UPPERCASE_ALL) {
-                if (c >= 'a' and c <= 'z') {
-                    output[pos] = c - 32;
-                } else if (c >= 0xc3 and i + 1 < word_slice.len and word_slice[i + 1] >= 0xa0 and word_slice[i + 1] <= 0xbf) {
-                    // UTF-8 lowercase latin
-                    output[pos] = c;
-                }
-            } else if (transform_type == TRANSFORM_UPPERCASE_FIRST and i == 0) {
-                if (c >= 'a' and c <= 'z') {
-                    output[pos] = c - 32;
-                }
-            }
-            pos += 1;
-        }
+    const written = output[pos..][0 .. word_end - word_start];
+    @memcpy(written, word[word_start..word_end]);
+    pos += written.len;
+    if (transform_type == TRANSFORM_UPPERCASE_FIRST) {
+        _ = toUpperCase(written);
+    } else if (transform_type == TRANSFORM_UPPERCASE_ALL) {
+        var i: usize = 0;
+        while (i < written.len) i += toUpperCase(written[i..]);
     }
 
     // Write suffix
-    for (suffix) |c| {
-        if (pos < output.len) {
-            output[pos] = c;
-            pos += 1;
-        }
-    }
+    @memcpy(output[pos..][0..suffix.len], suffix);
+    pos += suffix.len;
 
     return pos;
 }
@@ -1090,18 +1101,6 @@ fn buildSimple4SymbolHuffmanTableDeep(allocator: std.mem.Allocator, symbols: *co
     return .{ .entries = entries, .allocator = allocator };
 }
 
-fn readComplexHuffmanCode(allocator: std.mem.Allocator, reader: *BitReader, alphabet_size: u16) Error!HuffmanTable {
-    // Read HSKIP (high 2 bits of `simple` were already read, but this is the non-simple path)
-    // The 2 bits read were `simple` != 1, so bits = 0, 2, or 3
-    // Actually, the 2-bit value was read as `simple`. For complex codes, the 2 bits form HSKIP:
-    // 0 means read all 18 code-length code-lengths
-    // 2 means skip first 2 (they are 0)
-    // 3 means skip first 3 (they are 0)
-    // This was a placeholder — actual implementation is readComplexHuffmanCodeWithSkip below
-    return readComplexHuffmanCodeWithSkip(allocator, reader, alphabet_size, 0);
-}
-
-// Actual complex Huffman code reading (replaces the above)
 fn readComplexHuffmanCodeWithSkip(allocator: std.mem.Allocator, reader: *BitReader, alphabet_size: u16, hskip: u32) Error!HuffmanTable {
     // Read code-length code lengths
     var cl_code_lengths: [18]u8 = @splat(0);
@@ -1185,6 +1184,7 @@ fn readComplexHuffmanCodeWithSkip(allocator: std.mem.Allocator, reader: *BitRead
         }
     }
 
+    if (code_space != 0) return error.DecompressionError;
     return buildHuffmanTable(allocator, code_lengths, alphabet_size);
 }
 
@@ -1241,20 +1241,19 @@ fn decodeWindowBits(reader: *BitReader) Error!u5 {
 
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
     if (compressed.len == 0) return error.DecompressionError;
+    if (compressed.len > std.math.maxInt(usize) / 8) return error.DecompressionError; // `BitReader` counts bits
 
     var reader = BitReader.init(compressed);
 
     // Parse WBITS
     const wbits = try decodeWindowBits(&reader);
-    const window_size: usize = @as(usize, 1) << wbits;
-    const ring_buf = allocator.alloc(u8, window_size) catch return error.OutOfMemory;
-    defer allocator.free(ring_buf);
+    // Distances past the window, or past the start of the output, address the dictionary.
+    const window_size: usize = (@as(usize, 1) << wbits) - 16;
 
-    var output: std.ArrayListUnmanaged(u8) = .empty;
-    output.ensureTotalCapacity(allocator, uncompressed_size) catch return error.OutOfMemory;
-    errdefer output.deinit(allocator);
+    const output = allocator.alloc(u8, uncompressed_size) catch return error.OutOfMemory;
+    errdefer allocator.free(output);
+    var pos: usize = 0;
 
-    var ring_pos: usize = 0;
     var dist_rb = [4]usize{ 16, 15, 11, 4 }; // distance ring buffer, initialized per spec
     var dist_rb_idx: usize = 0; // rolling index, matches C reference
 
@@ -1278,18 +1277,14 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
         if (mlen.is_metadata) {
             // Metadata block: skip
-            reader.alignToByte();
-            var skip: usize = 0;
-            while (skip < meta_block_len) : (skip += 1) {
-                _ = try reader.readByte();
-            }
+            _ = try reader.readBytes(meta_block_len);
             continue;
         }
 
         // A meta-block produces exactly `meta_block_len` bytes. Output past the page's
         // declared uncompressed size is an error, so a damaged or hostile stream cannot grow
         // it without limit.
-        if (meta_block_len > uncompressed_size -| output.items.len) return error.DecompressionError;
+        if (meta_block_len > output.len - pos) return error.DecompressionError;
 
         // ISUNCOMPRESSED bit is only present when ISLAST=0
         var is_uncompressed = false;
@@ -1299,13 +1294,8 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
         if (is_uncompressed) {
             // Uncompressed meta-block
-            reader.alignToByte();
-            for (0..meta_block_len) |_| {
-                const byte = try reader.readByte();
-                output.append(allocator, byte) catch return error.OutOfMemory;
-                ring_buf[ring_pos % window_size] = byte;
-                ring_pos += 1;
-            }
+            @memcpy(output[pos..][0..meta_block_len], try reader.readBytes(meta_block_len));
+            pos += meta_block_len;
             continue;
         }
 
@@ -1316,7 +1306,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         var lit_block_count_table: ?HuffmanTable = null;
         var lit_block_count: u32 = undefined;
         var lit_block_type: u32 = 0;
-        var lit_prev_block_type: u32 = 0;
+        var lit_prev_block_type: u32 = 1; // initial value per RFC 7932 section 6
         defer if (lit_block_type_table) |*t| t.deinit();
         defer if (lit_block_count_table) |*t| t.deinit();
 
@@ -1325,7 +1315,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         var cmd_block_count_table: ?HuffmanTable = null;
         var cmd_block_count: u32 = undefined;
         var cmd_block_type: u32 = 0;
-        var cmd_prev_block_type: u32 = 0;
+        var cmd_prev_block_type: u32 = 1; // initial value per RFC 7932 section 6
         defer if (cmd_block_type_table) |*t| t.deinit();
         defer if (cmd_block_count_table) |*t| t.deinit();
 
@@ -1334,7 +1324,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         var dist_block_count_table: ?HuffmanTable = null;
         var dist_block_count: u32 = undefined;
         var dist_block_type: u32 = 0;
-        var dist_prev_block_type: u32 = 0;
+        var dist_prev_block_type: u32 = 1; // initial value per RFC 7932 section 6
         defer if (dist_block_type_table) |*t| t.deinit();
         defer if (dist_block_count_table) |*t| t.deinit();
 
@@ -1440,8 +1430,8 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
 
         // Command loop
-        var meta_bytes_remaining: usize = meta_block_len;
-        while (meta_bytes_remaining > 0) {
+        const meta_block_end = pos + meta_block_len;
+        while (pos < meta_block_end) {
             // Check/switch command block type
             if (cmd_block_count == 0 and cmd_block_types >= 2) {
                 const new_type = try cmd_block_type_table.?.lookup(&reader);
@@ -1483,6 +1473,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
             }
 
             // Emit literals
+            if (insert_len > meta_block_end - pos) return error.DecompressionError;
             for (0..insert_len) |_| {
                 // Check/switch literal block type
                 if (lit_block_count == 0 and lit_block_types >= 2) {
@@ -1504,22 +1495,19 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
                 lit_block_count -|= 1;
 
                 // Context for literal
-                const p1: u8 = if (ring_pos > 0) ring_buf[(ring_pos - 1) % window_size] else 0;
-                const p2: u8 = if (ring_pos > 1) ring_buf[(ring_pos - 2) % window_size] else 0;
+                const p1: u8 = if (pos > 0) output[pos - 1] else 0;
+                const p2: u8 = if (pos > 1) output[pos - 2] else 0;
                 const context_id = getContextId(context_modes[lit_block_type], p1, p2);
                 const cm_idx = lit_block_type * 64 + context_id;
                 const htree_idx = if (cm_idx < lit_context_map.len) lit_context_map[cm_idx] else 0;
                 if (htree_idx >= num_lit_htrees) return error.DecompressionError;
                 const literal = try lit_htrees[htree_idx].lookup(&reader);
 
-                const byte: u8 = @intCast(literal & 0xff);
-                output.append(allocator, byte) catch return error.OutOfMemory;
-                ring_buf[ring_pos % window_size] = byte;
-                ring_pos += 1;
-                meta_bytes_remaining -|= 1;
+                output[pos] = @intCast(literal & 0xff);
+                pos += 1;
             }
 
-            if (meta_bytes_remaining == 0) break;
+            if (pos == meta_block_end) break;
 
             // Resolve distance
             var distance: usize = 0;
@@ -1566,27 +1554,22 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
             }
 
 
-            // Copy from ring buffer or dictionary
-            if (distance <= ring_pos) {
+            // Copy from the output or the dictionary
+            const max_distance = @min(pos, window_size);
+            if (distance <= max_distance) {
                 // Update distance ring buffer (C line 2304-2305, only for normal copies)
                 dist_rb[dist_rb_idx & 3] = distance;
                 dist_rb_idx +%= 1;
-                // Copy from ring buffer
-                for (0..copy_len) |_| {
-                    const src_pos = (ring_pos -% distance) % window_size;
-                    const byte = ring_buf[src_pos];
-                    output.append(allocator, byte) catch return error.OutOfMemory;
-                    ring_buf[ring_pos % window_size] = byte;
-                    ring_pos += 1;
-                    meta_bytes_remaining -|= 1;
-                }
+                if (copy_len > meta_block_end - pos) return error.DecompressionError;
+                // The source and destination overlap when `copy_len > distance`.
+                for (output[pos..][0..copy_len], output[pos - distance ..][0..copy_len]) |*to, from| to.* = from;
+                pos += copy_len;
             } else {
                 // Static dictionary reference — restore dist_rb_idx
                 // (C compensates via distance_context; no ring buffer write)
                 dist_rb_idx = saved_dist_rb_idx;
-                const dict_distance = distance - ring_pos - 1;
-                const copy_length = copy_len;
-                const word_len = copy_length;
+                const dict_distance = distance - max_distance - 1;
+                const word_len = copy_len;
                 if (word_len < 4 or word_len > 24) return error.DecompressionError;
                 const size_bits = kSizeBitsByLength[word_len];
                 if (size_bits == 0) return error.DecompressionError;
@@ -1601,18 +1584,15 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
                 var transformed: [256]u8 = undefined;
                 const tlen = applyTransform(word, transform_idx, &transformed);
 
-                for (0..tlen) |ti| {
-                    const byte = transformed[ti];
-                    output.append(allocator, byte) catch return error.OutOfMemory;
-                    ring_buf[ring_pos % window_size] = byte;
-                    ring_pos += 1;
-                    meta_bytes_remaining -|= 1;
-                }
+                if (tlen > meta_block_end - pos) return error.DecompressionError;
+                @memcpy(output[pos..][0..tlen], transformed[0..tlen]);
+                pos += tlen;
             }
         }
     }
 
-    return output.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    // `uncompressed_size` bounds the output; some files declare more than the data holds.
+    return allocator.realloc(output, pos) catch return error.OutOfMemory;
 }
 
 fn resolveDistance(dist_code: u16, dist_rb: *[4]usize, dist_rb_idx: *usize, npostfix: u32, ndirect: u32, reader: *BitReader) Error!usize {
@@ -1651,7 +1631,6 @@ fn resolveDistance(dist_code: u16, dist_rb: *[4]usize, dist_rb_idx: *usize, npos
 
 const MetaBlockLength = struct {
     len: usize,
-    is_uncompressed: bool,
     is_metadata: bool,
 };
 
@@ -1664,7 +1643,7 @@ fn readMetaBlockLength(reader: *BitReader) Error!MetaBlockLength {
         if (reserved != 0) return error.DecompressionError;
         const mskipbytes = try reader.readBits(2);
         if (mskipbytes == 0) {
-            return .{ .len = 0, .is_uncompressed = false, .is_metadata = true };
+            return .{ .len = 0, .is_metadata = true };
         }
         var metadata_len: usize = 0;
         for (0..mskipbytes) |i| {
@@ -1672,7 +1651,7 @@ fn readMetaBlockLength(reader: *BitReader) Error!MetaBlockLength {
             metadata_len |= @as(usize, byte) << @intCast(i * 8);
         }
         metadata_len += 1;
-        return .{ .len = metadata_len, .is_uncompressed = false, .is_metadata = true };
+        return .{ .len = metadata_len, .is_metadata = true };
     }
 
     const mnibbles: usize = mnibbles_raw + 4;
@@ -1683,18 +1662,8 @@ fn readMetaBlockLength(reader: *BitReader) Error!MetaBlockLength {
     }
     mlen += 1;
 
-    // Check ISUNCOMPRESSED
-    // NOTE: ISUNCOMPRESSED is only present for non-last meta-blocks,
-    // but the caller handles ISLAST separately. Actually per spec,
-    // ISUNCOMPRESSED bit is read after MLEN only if ISLAST is false.
-    // We need more context. Let me check: in the main loop, when ISLAST=1
-    // we've already handled ISEMPTY. For ISLAST=0, we read ISUNCOMPRESSED.
-    // For ISLAST=1, the meta-block is always compressed (no ISUNCOMPRESSED bit).
-    // But we don't know ISLAST here... let me restructure.
-    // For now, always try to read ISUNCOMPRESSED. The caller must handle this.
-    // Actually, we can't decide here. Let me just return the length and
-    // let the caller handle the ISUNCOMPRESSED bit.
-    return .{ .len = mlen, .is_uncompressed = false, .is_metadata = false };
+    // The caller reads ISUNCOMPRESSED, which only a meta-block with ISLAST=0 has.
+    return .{ .len = mlen, .is_metadata = false };
 }
 
 // =========================================================================
@@ -2792,6 +2761,44 @@ fn compressBlockLZ77(
 // =========================================================================
 // END OF FILE — tests below
 // =========================================================================
+
+test "a command longer than its meta-block is refused" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    var writer = BitWriter{ .buf = &buf, .allocator = std.testing.allocator };
+    try writer.writeBits(0, 1); // WBITS = 16
+    try writer.writeBits(0b01, 2); // ISLAST, not ISLASTEMPTY
+    try writer.writeBits(0, 2); // MNIBBLES = 4
+    try writer.writeBits(0, 16); // MLEN = 1
+    try writer.writeBits(0, 3); // one block type per category
+    try writer.writeBits(0, 6); // NPOSTFIX, NDIRECT
+    try writer.writeBits(0, 2); // context mode
+    try writer.writeBits(0, 2); // one literal and one distance tree
+    // Each tree has one symbol, which takes no bits: 'a', the command that inserts 22594
+    // literals or more, and distance code 0.
+    for ([_][2]u32{ .{ 'a', 8 }, .{ 703, 10 }, .{ 0, 6 } }) |tree| {
+        try writer.writeBits(0b0001, 4);
+        try writer.writeBits(tree[0], @intCast(tree[1]));
+    }
+    try writer.writeBits(0, 24);
+    try writer.writeBits(0, 24);
+    try writer.flush();
+    try std.testing.expectError(error.DecompressionError, decompress(std.testing.allocator, buf.items, 1));
+}
+
+fn findTransform(data: [3]u8) usize {
+    return for (0..NUM_TRANSFORMS) |t| {
+        if (std.mem.eql(u8, kTransformsData[t * 3 ..][0..3], &data)) break t;
+    } else unreachable;
+}
+
+test "uppercase transforms change letters outside ASCII" {
+    var out: [256]u8 = undefined;
+    const first = findTransform(.{ 49, TRANSFORM_UPPERCASE_FIRST, 49 });
+    const all = findTransform(.{ 49, TRANSFORM_UPPERCASE_ALL, 49 });
+    try std.testing.expectEqualStrings("\u{c9}t\u{e9}s", out[0..applyTransform("\u{e9}t\u{e9}s", first, &out)]);
+    try std.testing.expectEqualStrings("\u{c9}T\u{c9}S", out[0..applyTransform("\u{e9}t\u{e9}s", all, &out)]);
+}
 
 test "brotli zig round-trip" {
     const allocator = std.testing.allocator;

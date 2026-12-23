@@ -198,7 +198,7 @@ Pure Zig implementation of gzip (RFC 1952) with deflate compression (RFC 1951) a
 - Lazy LZ77 matching with hash chains (max_chain=4096, good_length=32)
 - RLE-encoded tree descriptors per RFC 1951
 
-**Decompressor** -- uses `std.compress.flate` from Zig's standard library. Handles all compression levels.
+**Decompressor** -- uses `std.compress.flate` from Zig's standard library and checks each member's CRC-32 and length. Handles all compression levels.
 
 Cross-implementation tests validate interoperability between C zlib and the Zig implementation. Build with `-Dcodecs=c-gzip,gzip` to enable them.
 
@@ -215,7 +215,7 @@ Pure Zig implementation with no C dependencies.
 
 **Why level 1:** Zstd level 1 already delivers strong compression on Parquet's columnar data — repetitive values, run-length patterns, and dictionary-encoded columns compress well even with greedy matching. Level 1 is the default for Apache Arrow's C++ and Go Parquet writers (DuckDB and Spark default to level 3). Higher levels add Huffman-coded literals, optimal parsing, and longer match searches for diminishing returns on typical Parquet pages.
 
-**Decompressor** -- uses `std.compress.zstd` from Zig's standard library. Handles all compression levels.
+**Decompressor** -- uses `std.compress.zstd` from Zig's standard library. Handles all compression levels and window sizes, and checks a frame's checksum when it has one.
 
 ### Testing
 

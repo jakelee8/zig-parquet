@@ -15,8 +15,9 @@ pub const Error = error{
     InvalidSize,
 };
 
-// Maximum decompression size (256MB) - protects against corrupted size values
-const MAX_DECOMPRESS_SIZE: usize = 256 * 1024 * 1024;
+/// Deflate's best ratio: a match of 258 bytes in 2 bits. A page that declares more than this
+/// is refused before its buffer is allocated.
+pub const max_ratio = 1032;
 
 // Gzip format uses windowBits = 15 + 16 = 31
 const GZIP_WINDOW_BITS: c_int = 15 + 16;
@@ -71,10 +72,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     _ = c.deflateEnd(&stream);
 
     // Resize to actual compressed size
-    const resized = allocator.realloc(dst, compressed_size) catch {
-        return dst[0..compressed_size];
-    };
-    return resized;
+    return allocator.realloc(dst, compressed_size) catch return error.OutOfMemory;
 }
 
 /// Decompress gzip-compressed data
@@ -83,19 +81,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     if (uncompressed_size == 0) {
         return allocator.alloc(u8, 0) catch return error.OutOfMemory;
     }
-    // Sanity check to prevent allocation of corrupted sizes
-    if (uncompressed_size > MAX_DECOMPRESS_SIZE) {
-        return error.InvalidSize;
-    }
-    // Check compressed data is valid
-    if (compressed.len == 0 or compressed.len > MAX_DECOMPRESS_SIZE) {
-        return error.DecompressionError;
-    }
-    // Additional sanity: uncompressed shouldn't be more than 1000x the compressed size
-    // (typical gzip ratio is 5-10x, 1000x is very conservative)
-    if (uncompressed_size > compressed.len * 1000) {
-        return error.InvalidSize;
-    }
+    if (uncompressed_size / max_ratio > compressed.len) return error.InvalidSize;
     const dst = allocator.alloc(u8, uncompressed_size) catch return error.OutOfMemory;
     errdefer allocator.free(dst);
 
@@ -148,14 +134,10 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         }
     }
 
-    // Calculate final output size from remaining avail_out
-    const decompressed_size = uncompressed_size - stream.avail_out;
     _ = c.inflateEnd(&stream);
 
-    // Verify output size matches expected
-    if (decompressed_size != uncompressed_size) {
-        return error.DecompressionError;
-    }
+    // The last member must have ended, which checks its checksum, and filled the output.
+    if (result != c.Z_STREAM_END or stream.avail_out != 0) return error.DecompressionError;
 
     return dst;
 }

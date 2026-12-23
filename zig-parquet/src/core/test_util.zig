@@ -1,6 +1,8 @@
 //! Helpers shared by tests.
 
 const std = @import("std");
+const build_options = @import("build_options");
+const format = @import("format.zig");
 const SeekableReader = @import("seekable_reader.zig").SeekableReader;
 
 /// Returns `str` repeated `n` times. Replaces the `str ** n` operator removed in Zig 0.17.
@@ -51,3 +53,16 @@ pub const RecordingSource = struct {
         return self.data.len;
     }
 };
+
+/// Whether this build can read and write data of `codec`.
+pub fn codecBuilt(codec: format.CompressionCodec) bool {
+    return switch (codec) {
+        .uncompressed => true,
+        .zstd => build_options.supports_zstd,
+        .gzip => build_options.supports_gzip,
+        .snappy => build_options.supports_snappy,
+        .lz4_raw => build_options.supports_lz4,
+        .brotli => build_options.supports_brotli,
+        else => false,
+    };
+}

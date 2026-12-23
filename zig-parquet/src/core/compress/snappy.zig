@@ -27,19 +27,16 @@ fn maxCompressedLength(src_len: usize) usize {
 /// Compress data using Snappy (pure Zig)
 pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     const max_out = maxCompressedLength(data.len);
-    var dst = allocator.alloc(u8, max_out) catch return error.OutOfMemory;
+    const dst = allocator.alloc(u8, max_out) catch return error.OutOfMemory;
+    errdefer allocator.free(dst);
 
     var pos: usize = writeVarint(dst, safe.castTo(u32, data.len) catch return error.CompressionError);
 
     if (data.len == 0) {
-        const result = allocator.realloc(dst, pos) catch return dst[0..pos];
-        return result;
+        return allocator.realloc(dst, pos) catch return error.OutOfMemory;
     }
 
-    const hash_table = allocator.alloc(u16, HASH_SIZE) catch {
-        allocator.free(dst);
-        return error.OutOfMemory;
-    };
+    const hash_table = allocator.alloc(u16, HASH_SIZE) catch return error.OutOfMemory;
     defer allocator.free(hash_table);
 
     var block_start: usize = 0;
@@ -49,8 +46,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
         block_start = block_end;
     }
 
-    const result = allocator.realloc(dst, pos) catch return dst[0..pos];
-    return result;
+    return allocator.realloc(dst, pos) catch return error.OutOfMemory;
 }
 
 /// Decompress Snappy-compressed data (pure Zig)
@@ -62,11 +58,8 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
     const written = snappyDecode(compressed, dst) catch return error.DecompressionError;
 
-    if (written < uncompressed_size) {
-        return allocator.realloc(dst, written) catch return error.OutOfMemory;
-    }
-
-    return dst;
+    // `uncompressed_size` bounds the output; some files declare more than the data holds.
+    return allocator.realloc(dst, written) catch return error.OutOfMemory;
 }
 
 /// Get the uncompressed length from snappy-compressed data (pure Zig)

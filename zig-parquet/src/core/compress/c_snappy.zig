@@ -33,10 +33,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     }
 
     // Resize to actual compressed size
-    const resized = allocator.realloc(dst, compressed_len) catch {
-        return dst[0..compressed_len];
-    };
-    return resized;
+    return allocator.realloc(dst, compressed_len) catch return error.OutOfMemory;
 }
 
 /// Decompress Snappy-compressed data

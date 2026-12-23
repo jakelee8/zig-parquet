@@ -93,12 +93,6 @@ const BitWriter = struct {
         }
     }
 
-    fn byteAlign(self: *BitWriter) !void {
-        if (self.bit_pos > 0) {
-            try self.writeBits(0, 8 - self.bit_pos);
-        }
-    }
-
     fn flush(self: *BitWriter) !void {
         if (self.bit_pos > 0) {
             const byte: u8 = @truncate(self.container);
@@ -332,37 +326,63 @@ const HuffmanTree = struct {
             try heap.append(self.allocator, nodes.items.len - 1);
         }
 
-        // Assign code lengths by tree traversal
-        if (heap.items.len > 0) {
-            var len_count: std.ArrayList(u32) = .empty;
-            defer len_count.deinit(self.allocator);
-            try len_count.resize(self.allocator, max_bits + 1);
-            @memset(len_count.items, 0);
+        self.assignLengths(nodes.items, heap.items[0], 0, max_bits);
+        self.limitLengths(max_bits);
+    }
 
-            try self.assignLengths(&nodes, heap.items[0], 0, max_bits, &len_count);
+    /// Makes the code complete again after `assignLengths` cut depths to `max_bits`.
+    fn limitLengths(self: *HuffmanTree, max_bits: u5) void {
+        // A code of `len` bits takes `1 << (max_bits - len)` of the `1 << max_bits` slots.
+        var len_count: [16]u32 = @splat(0);
+        var slots: u32 = 0;
+        for (self.len.items) |len| {
+            if (len == 0) continue;
+            len_count[len] += 1;
+            slots += @as(u32, 1) << (max_bits - len);
+        }
+        const limit = @as(u32, 1) << max_bits;
+        if (slots <= limit) return;
+
+        // As zlib's gen_bitlen: a leaf above the bottom moves one level down and takes a leaf
+        // of the bottom level as its sibling. Each step frees one slot.
+        while (slots > limit) : (slots -= 1) {
+            var bits = max_bits - 1;
+            while (len_count[bits] == 0) bits -= 1;
+            len_count[bits] -= 1;
+            len_count[bits + 1] += 2;
+            len_count[max_bits] -= 1;
+        }
+
+        // Give the longest codes to the rarest symbols.
+        var symbols: [LIT_LEN_CODES]u16 = undefined;
+        var count: usize = 0;
+        for (self.len.items, 0..) |len, symbol| {
+            if (len == 0) continue;
+            symbols[count] = @intCast(symbol);
+            count += 1;
+        }
+        std.mem.sort(u16, symbols[0..count], self.freq.items, struct {
+            fn lessThan(freq: []const u32, a: u16, b: u16) bool {
+                return freq[a] < freq[b];
+            }
+        }.lessThan);
+        var bits = max_bits;
+        for (symbols[0..count]) |symbol| {
+            while (len_count[bits] == 0) bits -= 1;
+            self.len.items[symbol] = bits;
+            len_count[bits] -= 1;
         }
     }
 
-    fn assignLengths(self: *HuffmanTree, nodes: *std.ArrayList(HuffmanNode), node_idx: usize, depth: u32, max_bits: u5, len_count: *std.ArrayList(u32)) !void {
-        const node = nodes.items[node_idx];
-
-        if (node.left == null and node.right == null) {
-            // Leaf node (symbol)
-            const sym_idx = node.symbol;
-            if (sym_idx < self.len.items.len and self.freq.items[sym_idx] > 0) {
-                self.len.items[sym_idx] = @intCast(@min(depth, max_bits));
-                if (depth <= max_bits) {
-                    len_count.items[@intCast(depth)] += 1;
-                }
-            }
-        } else {
-            if (node.left) |left_idx| {
-                try self.assignLengths(nodes, left_idx, depth + 1, max_bits, len_count);
-            }
-            if (node.right) |right_idx| {
-                try self.assignLengths(nodes, right_idx, depth + 1, max_bits, len_count);
-            }
-        }
+    fn assignLengths(self: *HuffmanTree, nodes: []const HuffmanNode, node_idx: usize, depth: u32, max_bits: u5) void {
+        const node = nodes[node_idx];
+        const left = node.left orelse {
+            // A leaf. `build` adds leaves for no symbol when fewer than two symbols are used.
+            if (node.symbol < self.len.items.len) self.len.items[node.symbol] = @intCast(@min(depth, max_bits));
+            return;
+        };
+        self.assignLengths(nodes, left, depth + 1, max_bits);
+        self.assignLengths(nodes, node.right.?, depth + 1, max_bits); // a node has both or neither
     }
 
     fn genCodes(self: *HuffmanTree) void {
@@ -818,14 +838,6 @@ fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Tok
     try bw.writeBits(eob_code, eob_bits);
 }
 
-fn countNonZero(items: []const u5) u32 {
-    var count: u32 = 0;
-    for (items) |len| {
-        if (len > 0) count += 1;
-    }
-    return count;
-}
-
 // =========================================================================
 // Public API
 // =========================================================================
@@ -860,13 +872,12 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
 
     // Write gzip footer
     try out.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, crc)));
-    try out.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, @intCast(data.len)))));
+    try out.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, @truncate(data.len)))));
 
     return out.toOwnedSlice(allocator);
 }
 
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
-
     var out: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(allocator, uncompressed_size) catch return error.OutOfMemory;
     errdefer out.deinit();
 
@@ -875,17 +886,22 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     var in: std.Io.Reader = .fixed(compressed);
 
     while (true) {
-        // Check if there's another gzip member (need at least magic + method = 3 bytes)
-        if (in.seek >= in.end) break;
         const remaining = compressed[in.seek..];
-        if (remaining.len < 10) break;
+        if (remaining.len < 10) break; // shorter than a member's header
         if (remaining[0] != 0x1f or remaining[1] != 0x8b) break;
 
         // Decompress one gzip member (header + deflate + footer handled by .gzip mode)
+        const start = out.written().len;
         var gz: std.compress.flate.Decompress = .init(&in, .gzip, &[_]u8{});
-        _ = try streamAtMost(&gz.reader, &out.writer, uncompressed_size - out.written().len);
-    }
+        _ = try streamAtMost(&gz.reader, &out.writer, uncompressed_size - start);
 
+        // std's decoder reads the footer without checking it.
+        const member = out.written()[start..];
+        const footer = gz.container_metadata.gzip;
+        if (footer.count != @as(u32, @truncate(member.len))) return error.DecompressionError;
+        if (footer.crc != std.hash.Crc32.hash(member)) return error.DecompressionError;
+    }
+    // `uncompressed_size` bounds the output; some files declare more than the data holds.
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
@@ -909,6 +925,28 @@ fn streamAtMost(r: *std.Io.Reader, w: *std.Io.Writer, max: usize) Error!usize {
 // =========================================================================
 // Tests
 // =========================================================================
+
+test "a Huffman code cut to the depth limit is complete" {
+    var tree = try HuffmanTree.init(std.testing.allocator, LIT_LEN_CODES);
+    defer tree.deinit();
+    for ([_]u5{ 7, 15 }) |max_bits| for (2..40) |count| {
+        var a: u32 = 1;
+        var b: u32 = 1;
+        @memset(tree.freq.items, 0);
+        @memset(tree.len.items, 0);
+        for (tree.freq.items[0..count]) |*freq| {
+            freq.* = a;
+            a, b = .{ b, a +| b };
+        }
+        try tree.build(max_bits);
+        var slots: u32 = 0;
+        for (tree.len.items[0..count]) |len| {
+            try std.testing.expect(len >= 1 and len <= max_bits);
+            slots += @as(u32, 1) << (max_bits - len);
+        }
+        try std.testing.expectEqual(@as(u32, 1) << max_bits, slots);
+    };
+}
 
 test "gzip round-trip" {
     const allocator = std.testing.allocator;
