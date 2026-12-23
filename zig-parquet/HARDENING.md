@@ -85,6 +85,21 @@ Check `uncompressed_size >= rep_len + def_len` before subtraction. Returns `EndO
 **Uuid/Interval slice-to-array conversion** (`src/reader/row_reader.zig`):
 Call sites convert `[]const u8` from column decoder to fixed-size arrays (`[16]u8` for Uuid, `[12]u8` for Interval). Added length checks before the conversion to prevent out-of-bounds access on short data.
 
+### Counts From the Footer and Page Headers
+
+A count from the file sizes an allocation only after a check against the data:
+
+- **Rows** (`src/core/dynamic_reader.zig`, `src/core/arrow_batch.zig`): the row block is allocated once a decoded column has the row group's row count, and batch lists grow with the rows decoded. In the row API, `readColumns` and batches with `read_ahead`, a column with another number of rows returns `InvalidRowCount`.
+- **Decoded entries** (`src/core/leaf_decoder.zig`): run-length levels and dictionary indices expand without bound, so `AllocationLimits.max_decoded_size` limits the decoded bytes held for a column and `max_row_values` the values (rows times columns) of a row read. Both return `AllocationLimitExceeded`. No limit covers the decoded bytes of all columns of a read together.
+- **Schema children** (`format.topLevelIndices`, `src/core/schema_tree.zig`, `src/core/schema.zig`): a child count above the elements left returns `InvalidSchema`, and each recursion has a depth limit.
+- **Dictionary values, page index blobs, Thrift lists**: checked against the page, the file and the bytes left.
+
+`src/tests/malformed_input_test.zig` has a case for each.
+
+### One Owner on Error
+
+An `errdefer` beside an allocation frees it on every error return, so no error path frees it explicitly as well. A slice whose elements a `defer` frees is set to an empty value before the first statement that can fail.
+
 ### Integer Cast Safety
 
 **Safe casting helpers** (`src/core/dynamic_reader.zig`):
@@ -133,20 +148,9 @@ Iterative decompression handles multiple concatenated gzip streams.
 
 ### Current Failures
 
-| File | Error | Category |
-|------|-------|----------|
-| `bad_data/ARROW-GH-41321.parquet` | `InvalidBitWidth` | Intentionally malformed |
-| `bad_data/ARROW-RS-GH-6229-DICTHEADER.parquet` | `InvalidPageSize` | Intentionally malformed |
-| `bad_data/PARQUET-1481.parquet` | `SchemaParseError` | Intentionally malformed |
-| `data/fixed_length_byte_array.parquet` | `EndOfData` | Malformed data |
-| `data/nation.dict-malformed.parquet` | `EndOfData` | Malformed data |
-| `data/datapage_v1-corrupt-checksum.parquet` | `PageChecksumMismatch` | Corrupt checksum (see note) |
-| `data/rle-dict-uncompressed-corrupt-checksum.parquet` | `PageChecksumMismatch` | Corrupt checksum (see note) |
-| `data/hadoop_lz4_compressed.parquet` | `UnsupportedCompression` | Hadoop LZ4 (not planned) |
-| `data/hadoop_lz4_compressed_larger.parquet` | `UnsupportedCompression` | Hadoop LZ4 (not planned) |
-| `data/non_hadoop_lz4_compressed.parquet` | `UnsupportedCompression` | Hadoop LZ4 (not planned) |
+`test-files-wild/README.md` lists the wild files that fail, with the error and the reason of each. Every failure is a proper error.
 
-**Note on checksum failures:** The `pq validate` command enables CRC32 page checksum verification by default. These two files have intentionally corrupt checksums. The library default is `validate_page_checksum: false`, so library users are unaffected. The previous count of 252/260 was measured before checksum verification was added to the validate command.
+**Note on checksum failures:** The `pq validate` command enables CRC32 page checksum verification by default. Two wild files have intentionally corrupt checksums. The library default is `validate_page_checksum: false`, so library users are unaffected.
 
 ### Error Types
 
@@ -167,8 +171,6 @@ cd cli && ./validate-wild.sh        # Show failures only
 cd cli && ./validate-wild.sh --all  # Show all results
 cd zig-parquet && zig build test    # Unit tests
 ```
-
-Current: 250/260 passing (96.2%) — 10 failures are all proper errors (3 Hadoop LZ4, 3 intentionally malformed, 2 corrupt checksums, 2 malformed data).
 
 ## Remaining Work
 

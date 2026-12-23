@@ -84,16 +84,12 @@ const TreeBuilder = struct {
     schema: []const format.SchemaElement,
     next_idx: usize = 1,
     next_physical: usize = 0,
-    /// Nodes being built, from the root's children down.
+    /// Calls of `plain` in progress. `node`, `list` and `map` recurse only through `plain`.
     depth: usize = 0,
 
     /// The node at `next_idx`, under a parent with levels `info`.
     fn node(self: *TreeBuilder, info: LevelInfo) TreeError!Node {
         if (self.next_idx >= self.schema.len) return error.InvalidSchema;
-        // The builder recurses once per level, so the depth is bounded to bound the stack.
-        if (self.depth >= max_schema_depth) return error.InvalidSchema;
-        self.depth += 1;
-        defer self.depth -= 1;
         const idx = self.next_idx;
         if (self.schema[idx].repetition_type == .repeated) {
             // A repeated field outside a LIST or MAP annotation is a list of required elements.
@@ -117,6 +113,10 @@ const TreeBuilder = struct {
 
     /// The node at `next_idx`, ignoring a `repeated` repetition (already applied by the caller).
     fn plain(self: *TreeBuilder, parent: LevelInfo) TreeError!Node {
+        // The builder recurses once per level, so the depth is bounded to bound the stack.
+        if (self.depth >= max_schema_depth) return error.InvalidSchema;
+        self.depth += 1;
+        defer self.depth -= 1;
         const idx = self.next_idx;
         const elem = self.schema[idx];
         const optional = elem.repetition_type == .optional;

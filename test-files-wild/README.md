@@ -12,18 +12,19 @@ Real-world Parquet files from various sources for compatibility testing.
 | Metric | Count | Percentage |
 |--------|-------|------------|
 | **Total files** | 229 | |
-| **Currently passing** | 219 | 95.6% |
-| **Currently failing** | 10 | 4.4% |
+| **Currently passing** | 216 | 94.3% |
+| **Currently failing** | 13 | 5.7% |
 
 ### Adjusted Pass Rates
 
 | Scope | Passing | Total | Rate |
 |-------|---------|-------|------|
-| **Supported features only** | 219 | 219 | **100%** |
+| **Supported features only** | 216 | 216 | **100%** |
 
 **Excluded from adjusted rates:**
 - 3 files: Hadoop LZ4 (deprecated, not planned)
-- 5 files: Intentionally malformed/invalid (expected failures)
+- 7 files: Intentionally malformed/invalid (expected failures)
+- 1 file: A page above the default page size limit
 - 2 files: Intentionally corrupt checksums (detected by CRC32 verification)
 
 ### Failure Breakdown
@@ -31,9 +32,10 @@ Real-world Parquet files from various sources for compatibility testing.
 | Category | Files | Status |
 |----------|-------|--------|
 | Hadoop LZ4 | 3 | Not planned |
-| Intentionally invalid | 4 | Expected failure |
+| Intentionally invalid | 6 | Expected failure |
 | Malformed schema | 1 | Expected failure (PyArrow also fails) |
 | Corrupt checksums | 2 | Detected by CRC32 verification |
+| Above the page size limit | 1 | Expected failure (`AllocationLimits.max_page_size`) |
 
 ---
 
@@ -47,6 +49,8 @@ Real-world Parquet files from various sources for compatibility testing.
 | `fixed_length_byte_array.parquet` | EndOfData | Malformed: REQUIRED column with RLE-encoded nulls | Expected failure |
 | `ARROW-GH-41321.parquet` | InvalidBitWidth | Intentionally malformed bit width | Expected failure |
 | `ARROW-RS-GH-6229-DICTHEADER.parquet` | InvalidPageSize | Invalid dictionary header | Expected failure |
+| `ARROW-RS-GH-6229-LEVELS.parquet` | InvalidRowCount | Too few repetition levels (PyArrow also fails) | Expected failure |
+| `ARROW-GH-45185.parquet` | InvalidPageData | Repetition level 1 at the start of a record (PyArrow also fails) | Expected failure |
 | `PARQUET-1481.parquet` | SchemaParseError | Intentionally malformed schema | Expected failure |
 | `nation.dict-malformed.parquet` | EndOfData | Intentionally corrupted dictionary | Expected failure |
 | `datapage_v1-corrupt-checksum.parquet` | PageChecksumMismatch | Intentionally corrupt CRC32 | Expected failure |
@@ -65,6 +69,8 @@ Legacy Hadoop LZ4 format differs from standard LZ4_RAW. Modern tools use LZ4_RAW
 Files from `bad_data/` designed to test error handling:
 - `PARQUET-1481.parquet` - Malformed schema
 - `ARROW-RS-GH-6229-DICTHEADER.parquet` - Invalid dictionary header
+- `ARROW-RS-GH-6229-LEVELS.parquet` - Too few repetition levels
+- `ARROW-GH-45185.parquet` - Record that starts at repetition level 1
 - `ARROW-GH-41321.parquet` - Malformed bit width
 - `nation.dict-malformed.parquet` - Corrupted dictionary
 
@@ -160,8 +166,9 @@ All shredded variant test cases pass validation.
 
 - **Hadoop LZ4** (3 files) - Deprecated format, replaced by LZ4_RAW
   - Modern Arrow/Spark use LZ4_RAW which we fully support
-- **Intentionally Invalid** (4 files) - Designed to test error handling
+- **Intentionally Invalid** (6 files) - Designed to test error handling
   - `PARQUET-1481.parquet`, `ARROW-RS-GH-6229-DICTHEADER.parquet`
+  - `ARROW-RS-GH-6229-LEVELS.parquet`, `ARROW-GH-45185.parquet`
   - `ARROW-GH-41321.parquet`, `nation.dict-malformed.parquet`
 - **Corrupt Checksums** (2 files) - Intentionally corrupt CRC32
   - `datapage_v1-corrupt-checksum.parquet`, `rle-dict-uncompressed-corrupt-checksum.parquet`

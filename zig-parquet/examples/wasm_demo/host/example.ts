@@ -104,19 +104,15 @@ async function main() {
   const zp_version = getExport<() => number>(exports, "zp_version");
   console.log(`zig-parquet version: ${readCString(memory, zp_version())}`);
 
-  // Copy Parquet data into WASM linear memory
-  const currentPages = memory.buffer.byteLength / 65536;
+  // Copy Parquet data into WASM linear memory. The module uses the memory it has for its
+  // stack, globals and heap, so the data goes into pages added here. The module's allocator
+  // only takes pages that it adds itself.
   const neededBytes = parquetData.length + 4096;
-  const neededPages = Math.ceil(neededBytes / 65536);
-  if (neededPages > currentPages) {
-    memory.grow(neededPages - currentPages + 1);
-  }
-
-  const dataOffset = Math.max(memory.buffer.byteLength - neededBytes - 65536, 65536);
+  const dataOffset = memory.grow(Math.ceil(neededBytes / 65536)) * 65536;
   new Uint8Array(memory.buffer).set(parquetData, dataOffset);
 
   // Scratch space for out-params
-  const scratchOffset = dataOffset + parquetData.length;
+  const scratchOffset = dataOffset + Math.ceil(parquetData.length / 8) * 8;
   const handleOutPtr = scratchOffset;
   const countOutPtr = scratchOffset + 8;
   const count32OutPtr = scratchOffset + 16;

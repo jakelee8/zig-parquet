@@ -247,9 +247,9 @@ pub const Options = struct {
     /// level of its innermost list or map: the entries below it are empty or null lists and
     /// maps, which have no element. Needs `keep_levels`. 0 gives every entry a slot.
     slot_level: u32 = 0,
-    /// Largest decompressed page and dictionary accepted; larger ones return
-    /// `error.AllocationLimitExceeded`. Their sizes come from the page headers and are
-    /// allocated before the data is decoded.
+    /// Largest decompressed page, dictionary and decoded output held accepted; larger ones
+    /// return `error.AllocationLimitExceeded`. The page and dictionary sizes come from the
+    /// page headers and are allocated before the data is decoded.
     limits: parquet_reader.AllocationLimits = .{},
 };
 
@@ -563,6 +563,7 @@ pub const ColumnCursor = struct {
         var builder = Builder{
             .allocator = allocator,
             .large_offsets = options.large_offsets,
+            .max_bytes = options.limits.max_decoded_size,
             .kind = switch (physical) {
                 .boolean => .bits,
                 .int32, .float => .{ .fixed = 4 },
@@ -842,6 +843,8 @@ const Builder = struct {
     allocator: Allocator,
     kind: Kind,
     large_offsets: bool = false,
+    /// `AllocationLimits.max_decoded_size`; see `checkSize`.
+    max_bytes: usize = std.math.maxInt(usize),
     length: usize = 0,
     null_count: usize = 0,
     validity: BufferList = .empty,
@@ -876,6 +879,23 @@ const Builder = struct {
             .fixed => |w| try self.values.ensureTotalCapacity(self.allocator, try mulSize(total, w)),
             .bytes => try self.offsets.ensureTotalCapacity(self.allocator, try mulSize(total + 1, self.offsetWidth())),
         }
+    }
+
+    /// Checks the decoded size of `entries` entries, those held included, when `new_bytes`
+    /// bytes of byte-array data are added to those held. An entry counts as at least one byte.
+    fn checkSize(self: *const Builder, entries: usize, new_bytes: usize) error{AllocationLimitExceeded}!void {
+        const width: usize = switch (self.kind) {
+            .bits => 1,
+            .fixed => |w| @max(w, 1),
+            .bytes => self.offsetWidth(),
+        };
+        const data = if (self.kind == .bytes) self.values.items.len +| new_bytes else 0;
+        if (entries *| width +| data > self.max_bytes) return error.AllocationLimitExceeded;
+    }
+
+    /// The bytes of byte-array data that `checkSize` accepts with `entries` entries.
+    fn bytesLeft(self: *const Builder, entries: usize) usize {
+        return self.max_bytes -| entries *| self.offsetWidth() -| self.values.items.len;
     }
 
     /// Marks `n` more entries valid. Requires `reserve(n)`.
@@ -915,7 +935,7 @@ const Builder = struct {
 
     /// A new builder with copies of entries `start..start + n`.
     fn copyRange(self: *const Builder, start: usize, n: usize) !Builder {
-        var out = Builder{ .allocator = self.allocator, .kind = self.kind, .large_offsets = self.large_offsets };
+        var out = Builder{ .allocator = self.allocator, .kind = self.kind, .large_offsets = self.large_offsets, .max_bytes = self.max_bytes };
         errdefer out.deinit();
         try out.init(n);
         if (n == 0) return out;
@@ -1356,6 +1376,8 @@ const ChunkDecoder = struct {
         non_null: usize,
         encoding: format.Encoding,
     ) !void {
+        // Entries without a slot (`slot_level`) take room in the kept levels only.
+        try b.checkSize(@max(b.length + n, self.out_def.items.len, self.out_rep.items.len), 0);
         try b.reserve(n);
         // A page without nulls takes the same path as a required column.
         const lv = if (non_null == n) null else levels;
@@ -1374,7 +1396,11 @@ const ChunkDecoder = struct {
                     if (data.len < bitBytes(non_null)) return error.EndOfData;
                     appendBits(b, lv, n, PlainBits{ .data = data });
                 },
-                .bytes => try appendBytesPlain(b, lv, n, data),
+                .bytes => {
+                    // Each value's bytes follow its 4-byte length.
+                    try b.checkSize(b.length + n, data.len -| non_null *| 4);
+                    try appendBytesPlain(b, lv, n, data);
+                },
                 .fixed => |w| {
                     if (self.physical == .int96) {
                         const dense = try self.int96ToNanos(data, non_null);
@@ -1417,7 +1443,13 @@ const ChunkDecoder = struct {
             },
             .delta_byte_array => {
                 if (self.physical != .byte_array and self.physical != .fixed_len_byte_array) return error.UnsupportedEncoding;
-                var result = delta_byte_array.decode(self.allocator, data, non_null) catch |e| return mapEncodingError(e);
+                // The decoder allocates every value, which can repeat the one before it.
+                const left = if (b.kind == .bytes) b.bytesLeft(b.length + n) else std.math.maxInt(usize);
+                const max_bytes = @min(left, delta_byte_array.max_decoded_bytes);
+                var result = delta_byte_array.decodeLimited(self.allocator, data, non_null, max_bytes) catch |e| switch (e) {
+                    error.OutputTooLarge => return error.AllocationLimitExceeded,
+                    else => return mapEncodingError(e),
+                };
                 defer result.deinit();
                 try self.appendByteValues(b, lv, n, non_null, result.values);
             },
@@ -1437,7 +1469,12 @@ const ChunkDecoder = struct {
     fn appendByteValues(self: *ChunkDecoder, b: *Builder, levels: ?[]const Level, n: usize, non_null: usize, values: []const []const u8) !void {
         if (values.len < non_null) return error.EndOfData;
         switch (b.kind) {
-            .bytes => try appendBytesList(b, levels, n, values),
+            .bytes => {
+                var total: usize = 0;
+                for (values[0..non_null]) |v| total +|= v.len;
+                try b.checkSize(b.length + n, total);
+                try appendBytesList(b, levels, n, values);
+            },
             .fixed => |w| {
                 if (self.physical != .fixed_len_byte_array) return error.UnsupportedEncoding;
                 const dense = try self.scratchBuffer(try mulSize(non_null, w));
@@ -1655,6 +1692,7 @@ fn appendBytesDict(b: *Builder, dict: BytesDict, levels: ?[]const Level, n: usiz
         if (idx >= count) return error.InvalidPageData;
         total = std.math.add(usize, total, dict.offsets[idx + 1] - dict.offsets[idx]) catch return error.OutOfMemory;
     }
+    try b.checkSize(b.length + n, total);
     try b.values.ensureUnusedCapacity(b.allocator, std.math.add(usize, total, copy_block) catch return error.OutOfMemory);
     var out = b.values.items.len;
     const dst = b.values.items.ptr;

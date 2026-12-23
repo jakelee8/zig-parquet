@@ -3,7 +3,7 @@
 //! Commands:
 //!   pqi schema <file>                   Show schema
 //!   pqi head <file> [-n NUM]            Show first N rows (default 5)
-//!   pqi cat <file> [--json]             Output all rows
+//!   pqi cat <file> [--json] [--max-values NUM]  Output all rows
 //!   pqi stats <file>                    Show file statistics
 //!   pqi count <file>                    Print row count
 //!   pqi rowgroups <file>                Show row group details
@@ -92,6 +92,11 @@ fn printUsage(io: std.Io) !void {
         \\  validate <file>            Validate file integrity (incl. CRC checksums)
         \\  page-index <file>          Show OffsetIndex + ColumnIndex (pages per chunk)
         \\
+        \\Cat options:
+        \\  --max-values NUM           Values (rows times columns) held at once: those of a
+        \\                             row group with --json, else of the file
+        \\                             (default: 268435456, about 6 GiB)
+        \\
         \\Validate options:
         \\  --no-checksum              Skip CRC32 page checksum validation
         \\
@@ -133,23 +138,7 @@ fn runHead(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8)
     }
 
     const file_path = args[0];
-    var num_rows: usize = 5;
-
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "-n")) {
-            if (i + 1 < args.len) {
-                num_rows = std.fmt.parseInt(usize, args[i + 1], 10) catch {
-                    var buf: [4096]u8 = undefined;
-                    var file_writer = std.Io.File.stderr().writerStreaming(io, &buf);
-                    try file_writer.interface.print("Error: invalid number '{s}'\n", .{args[i + 1]});
-                    try file_writer.interface.flush();
-                    std.process.exit(1);
-                };
-                i += 1;
-            }
-        }
-    }
+    const num_rows = try numberOption(io, args[1..], "-n") orelse 5;
 
     const head_cmd = @import("commands/head.zig");
     try head_cmd.run(allocator, io, file_path, num_rows);
@@ -170,7 +159,27 @@ fn runCat(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) 
     }
 
     const cat_cmd = @import("commands/cat.zig");
-    try cat_cmd.run(allocator, io, file_path, json_mode);
+    const max_values = try numberOption(io, args[1..], "--max-values") orelse cat_cmd.default_max_values;
+    try cat_cmd.run(allocator, io, file_path, json_mode, max_values);
+}
+
+/// The number after option `name`, or null when the option is absent or ends the arguments.
+/// Exits with an error when it is not a number.
+fn numberOption(io: std.Io, args: []const [:0]const u8, name: []const u8) !?usize {
+    var number: ?usize = null;
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 1) {
+        if (!std.mem.eql(u8, args[i], name)) continue;
+        i += 1;
+        number = std.fmt.parseInt(usize, args[i], 10) catch {
+            var buf: [4096]u8 = undefined;
+            var file_writer = std.Io.File.stderr().writerStreaming(io, &buf);
+            try file_writer.interface.print("Error: invalid number '{s}'\n", .{args[i]});
+            try file_writer.interface.flush();
+            std.process.exit(1);
+        };
+    }
+    return number;
 }
 
 fn runStats(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {

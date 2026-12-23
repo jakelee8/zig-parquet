@@ -68,8 +68,10 @@ fn encodeGeneric(comptime T: type, allocator: std.mem.Allocator, values: []const
     const deltas = allocator.alloc(i64, values.len - 1) catch return error.OutOfMemory;
     defer allocator.free(deltas);
 
+    // Deltas wrap in the column's type, as the format specifies; the decoder's additions wrap
+    // back.
     for (values[1..], 0..) |val, i| {
-        deltas[i] = @as(i64, val) - @as(i64, values[i]);
+        deltas[i] = val -% values[i];
     }
 
     // Process in blocks
@@ -84,6 +86,12 @@ fn encodeGeneric(comptime T: type, allocator: std.mem.Allocator, values: []const
     }
 
     return buffer.toOwnedSlice(allocator) catch return error.OutOfMemory;
+}
+
+/// `delta - min_delta` as the unsigned offset that is packed. The difference of two i64 values
+/// with `delta >= min_delta` fits in u64, though not always in i64.
+fn relativeDelta(delta: i64, min_delta: i64) u64 {
+    return @bitCast(delta -% min_delta);
 }
 
 /// Encode a single block of deltas
@@ -111,8 +119,7 @@ fn encodeBlock(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, deltas:
         // Find max relative delta to determine bit width
         var max_relative: u64 = 0;
         for (mb_deltas) |d| {
-            const relative: u64 = safe.castTo(u64, d - min_delta) catch unreachable; // d >= min_delta by definition, so difference is non-negative
-            max_relative = @max(max_relative, relative);
+            max_relative = @max(max_relative, relativeDelta(d, min_delta));
         }
 
         bit_widths[mini_block_idx] = bitWidth(max_relative);
@@ -158,7 +165,7 @@ fn packMiniBlock(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, delta
     var bit_pos: usize = 0;
     for (0..MINI_BLOCK_SIZE) |i| {
         const relative: u64 = if (i < deltas.len)
-            safe.castTo(u64, deltas[i] - min_delta) catch unreachable // deltas[i] >= min_delta by definition
+            relativeDelta(deltas[i], min_delta)
         else
             0; // Padding
 

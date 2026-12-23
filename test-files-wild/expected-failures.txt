@@ -18,6 +18,8 @@ parquet-testing/bad_data/ARROW-GH-41321.parquet InvalidBitWidth
 # Repetition level 1 at the start of a record (PyArrow also fails)
 parquet-testing/bad_data/ARROW-GH-45185.parquet InvalidPageData
 parquet-testing/bad_data/ARROW-RS-GH-6229-DICTHEADER.parquet InvalidPageSize
+# A page with too few repetition levels for its row group's rows (PyArrow also fails)
+parquet-testing/bad_data/ARROW-RS-GH-6229-LEVELS.parquet InvalidRowCount
 parquet-testing/bad_data/PARQUET-1481.parquet SchemaParseError
 parquet-testing/data/nation.dict-malformed.parquet EndOfData
 

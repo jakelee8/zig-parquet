@@ -72,19 +72,19 @@ fn printAllColumnsSummary(
         const elem = helpers.getLeafElement(schema, col_idx) orelse continue;
         const col_name = if (col_idx < col_names.len) col_names[col_idx] else "?";
 
-        try stdout.print("{s}: {s}", .{
-            col_name,
+        try stdout.print("{f}: {s}", .{
+            helpers.text(col_name),
             helpers.physicalTypeToString(elem.type_.?),
         });
 
         if (elem.logical_type) |lt| {
             const lt_str = lt.toDetailedString(&logical_type_buf);
-            try stdout.print("/{s}", .{lt_str});
+            try stdout.print("/{f}", .{helpers.text(lt_str)});
         }
 
         try stdout.print(" ({s})", .{helpers.repetitionToString(elem.repetition_type)});
 
-        // Aggregate across row groups
+        // Aggregate across row groups. The counts come from the file, so the sums saturate.
         var total_values: i64 = 0;
         var total_nulls: i64 = 0;
         var total_compressed: i64 = 0;
@@ -94,12 +94,12 @@ fn printAllColumnsSummary(
         for (reader.metadata.row_groups) |rg| {
             if (col_idx >= rg.columns.len) continue;
             if (rg.columns[col_idx].meta_data) |meta| {
-                total_values += meta.num_values;
-                total_compressed += meta.total_compressed_size;
-                total_uncompressed += meta.total_uncompressed_size;
+                total_values +|= meta.num_values;
+                total_compressed +|= meta.total_compressed_size;
+                total_uncompressed +|= meta.total_uncompressed_size;
                 if (meta.statistics) |stats| {
                     if (stats.null_count) |nc| {
-                        total_nulls += nc;
+                        total_nulls +|= nc;
                         has_nulls = true;
                     }
                 }
@@ -133,10 +133,10 @@ fn printColumnDetail(
 
     var logical_type_buf: [64]u8 = undefined;
 
-    try stdout.print("Column: {s}\n", .{col_name});
+    try stdout.print("Column: {f}\n", .{helpers.text(col_name)});
     try stdout.print("  Physical type: {s}\n", .{helpers.physicalTypeToString(elem.type_.?)});
     if (elem.logical_type) |lt| {
-        try stdout.print("  Logical type:  {s}\n", .{lt.toDetailedString(&logical_type_buf)});
+        try stdout.print("  Logical type:  {f}\n", .{helpers.text(lt.toDetailedString(&logical_type_buf))});
     }
     try stdout.print("  Repetition:    {s}\n", .{helpers.repetitionToString(elem.repetition_type)});
     if (elem.type_ == .fixed_len_byte_array) {

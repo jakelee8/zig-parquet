@@ -241,18 +241,64 @@ fn nodeSchema(allocator: Allocator, schema: []const format.SchemaElement, node: 
     return createSchemaNode(allocator, fmt, name, node.nullable, children, ptrs);
 }
 
-/// Map a Parquet SchemaElement to an Arrow format string.
+/// Map a Parquet SchemaElement to an Arrow format string. An annotation that does not go with
+/// the physical type is ignored: the buffers are laid out by the physical type, and a format
+/// of another width would have consumers read past them.
 /// Caller must free the returned sentinel-terminated slice.
 fn parquetTypeToArrowFormat(allocator: Allocator, elem: format.SchemaElement) SchemaConvError![:0]u8 {
     if (elem.logical_type) |lt| {
-        return logicalTypeToArrowFormat(allocator, lt);
+        if (logicalTypeFits(lt, elem)) return logicalTypeToArrowFormat(allocator, lt);
+    } else if (elem.converted_type) |ct| {
+        if (convertedTypeFits(ct, elem)) return convertedTypeToArrowFormat(allocator, ct, elem);
     }
-
-    if (elem.converted_type) |ct| {
-        return convertedTypeToArrowFormat(allocator, ct, elem);
-    }
-
     return physicalTypeToArrowFormat(allocator, elem);
+}
+
+/// Whether the format specification allows logical type `lt` on the element's physical type.
+/// `decimalToArrow` checks the physical type of decimals.
+fn logicalTypeFits(lt: format.LogicalType, elem: format.SchemaElement) bool {
+    return switch (lt) {
+        .string, .enum_, .json, .bson, .geometry, .geography => elem.type_ == .byte_array,
+        .date => elem.type_ == .int32,
+        .uuid => isFixedBytes(elem, 16),
+        .float16 => isFixedBytes(elem, 2),
+        .int => |i| if (i.bit_width == 64) elem.type_ == .int64 else elem.type_ == .int32,
+        .timestamp => elem.type_ == .int64,
+        .time => |t| if (t.unit == .millis) elem.type_ == .int32 else elem.type_ == .int64,
+        .decimal => true,
+    };
+}
+
+/// `logicalTypeFits` for a converted type. Types without an Arrow format of their own fit.
+fn convertedTypeFits(ct: i32, elem: format.SchemaElement) bool {
+    return switch (ct) {
+        format.ConvertedType.UTF8,
+        format.ConvertedType.ENUM,
+        format.ConvertedType.JSON,
+        format.ConvertedType.BSON,
+        => elem.type_ == .byte_array,
+        format.ConvertedType.DATE,
+        format.ConvertedType.TIME_MILLIS,
+        format.ConvertedType.INT_8,
+        format.ConvertedType.INT_16,
+        format.ConvertedType.INT_32,
+        format.ConvertedType.UINT_8,
+        format.ConvertedType.UINT_16,
+        format.ConvertedType.UINT_32,
+        => elem.type_ == .int32,
+        format.ConvertedType.TIME_MICROS,
+        format.ConvertedType.TIMESTAMP_MILLIS,
+        format.ConvertedType.TIMESTAMP_MICROS,
+        format.ConvertedType.INT_64,
+        format.ConvertedType.UINT_64,
+        => elem.type_ == .int64,
+        format.ConvertedType.INTERVAL => isFixedBytes(elem, 12),
+        else => true,
+    };
+}
+
+fn isFixedBytes(elem: format.SchemaElement, len: i32) bool {
+    return elem.type_ == .fixed_len_byte_array and elem.type_length == len;
 }
 
 fn logicalTypeToArrowFormat(allocator: Allocator, lt: format.LogicalType) SchemaConvError![:0]u8 {
@@ -787,9 +833,8 @@ pub const RowGroupOptions = struct {
     /// `parallel`. Then `allocator` and the source must allow concurrent use. Null decodes
     /// them one after another on the calling thread.
     io: ?std.Io = null,
-    /// Largest decompressed page (default 128 MiB) and dictionary (64 MiB) accepted; larger
-    /// ones return `error.AllocationLimitExceeded`. Their sizes come from the file and are
-    /// allocated before the data is decoded.
+    /// Largest decompressed page (default 128 MiB), dictionary (64 MiB) and decoded column
+    /// (4 GiB) accepted; larger ones return `error.AllocationLimitExceeded`.
     limits: parquet_reader.AllocationLimits = .{},
 };
 
@@ -834,6 +879,8 @@ pub fn readColumns(
         .limits = options.limits,
     };
     try parallel.forEach(options.io, allocator, num_cols, &task, ColumnTask.run);
+    // The arrays become children of one struct, whose length must hold for each of them.
+    for (arrays) |*a| if (a.length != rg.num_rows) return error.InvalidRowCount;
 
     var schema = try treeSchema(allocator, metadata.schema, columns, col_indices, false);
     errdefer schema.doRelease();
@@ -890,9 +937,10 @@ pub const BatchOptions = struct {
     /// take, while the caller consumes earlier batches; see `ArrowBatchReader`. 0 decodes
     /// pages as batches need them.
     read_ahead: usize = 0,
-    /// Largest decompressed page (default 128 MiB) and dictionary (64 MiB) accepted; larger
-    /// ones return `error.AllocationLimitExceeded`. Their sizes come from the file and are
-    /// allocated before the data is decoded.
+    /// Largest decompressed page (default 128 MiB), dictionary (64 MiB) and decoded entries
+    /// held for a column (4 GiB) accepted; larger ones return `error.AllocationLimitExceeded`.
+    /// `batch_rows` bounds the entries held: those of one batch and one page. With it null, or
+    /// with `read_ahead`, whole row groups are held.
     limits: parquet_reader.AllocationLimits = .{},
 };
 
@@ -965,8 +1013,8 @@ pub const ArrowBatchReader = struct {
         allocator: Allocator,
         /// Rows of each piece.
         piece_rows: []usize,
-        /// Piece `p` of leaf `k` is `pieces[k * piece_rows.len + p]`.
-        pieces: []leaf_decoder.Leaf,
+        /// Piece `p` of leaf `k` is `pieces[k][p]`.
+        pieces: [][]leaf_decoder.Leaf,
         /// The arrays of the pieces that are whole batches, assembled by the task; their
         /// leaves in `pieces` were moved out.
         batches: []?[]ArrowArray,
@@ -974,17 +1022,16 @@ pub const ArrowBatchReader = struct {
         next_piece: usize = 0,
 
         fn deinit(self: *Decoded) void {
-            const n = self.piece_rows.len;
-            const leaves = if (n > 0) self.pieces.len / n else 0;
-            for (self.next_piece..n) |p| {
+            for (self.next_piece..self.piece_rows.len) |p| {
                 if (self.batches[p]) |arrays| {
                     for (arrays) |*arr| arr.doRelease();
                     self.allocator.free(arrays);
                 } else {
-                    for (0..leaves) |k| self.pieces[k * n + p].deinit(self.allocator);
+                    for (self.pieces) |leaf_pieces| leaf_pieces[p].deinit(self.allocator);
                 }
             }
             self.allocator.free(self.batches);
+            for (self.pieces) |leaf_pieces| self.allocator.free(leaf_pieces);
             self.allocator.free(self.pieces);
             self.allocator.free(self.piece_rows);
         }
@@ -1051,7 +1098,9 @@ pub const ArrowBatchReader = struct {
             .batch_rows = options.batch_rows,
             .large_offsets = options.large_offsets,
             .io = options.io,
-            .read_ahead = options.read_ahead,
+            // Without columns there is nothing to decode ahead, and no data that bounds the
+            // number of batches: they are made one at a time.
+            .read_ahead = if (leaf_count == 0) 0 else options.read_ahead,
             .limits = options.limits,
             .leaf_info = leaf_info,
         };
@@ -1183,8 +1232,7 @@ pub const ArrowBatchReader = struct {
             // Assembled pieces are whole batches, which `next` takes before calling this.
             if (c.batches[c.next_piece] != null) return error.InvalidPageData;
             for (parts) |*p| try p.ensureUnusedCapacity(allocator, 1);
-            const n = c.piece_rows.len;
-            for (parts, 0..) |*p, k| p.appendAssumeCapacity(c.pieces[k * n + c.next_piece]);
+            for (parts, c.pieces) |*p, leaf_pieces| p.appendAssumeCapacity(leaf_pieces[c.next_piece]);
             rows += c.piece_rows[c.next_piece];
             c.next_piece += 1;
         }
@@ -1226,6 +1274,23 @@ pub const ArrowBatchReader = struct {
         }
     }
 
+    /// The rows of the pieces that batches take from a row group, one piece per `next`.
+    const PieceSizes = struct {
+        batch_rows: ?usize,
+        /// Rows in the batch that takes the next piece.
+        fill: usize,
+        /// Rows of the row group not yet in a piece.
+        left: usize,
+
+        fn next(self: *PieceSizes) ?usize {
+            if (self.left == 0) return null;
+            const n = if (self.batch_rows) |b| @min(b - self.fill, self.left) else self.left;
+            self.left -= n;
+            self.fill = if (self.batch_rows) |b| (self.fill + n) % b else 0;
+            return n;
+        }
+    };
+
     /// Decodes the selected columns of a row group and cuts each leaf into the pieces the
     /// batches take: a batch holding `fill` rows takes the first piece. Assembles the pieces
     /// that are whole batches: those that start a batch and fill it, or end the last row
@@ -1253,7 +1318,7 @@ pub const ArrowBatchReader = struct {
             const allocator = job.allocator;
             const num_rows = safe.castTo(usize, job.rg.num_rows) catch return error.InvalidRowCount;
             // Each row has at least one entry in every leaf, so a row count above a chunk's
-            // value count is wrong; the pieces below are sized from it before any decoding.
+            // value count is wrong.
             for (job.leaf_info) |info| {
                 if (info.col_idx >= job.rg.columns.len) return error.InvalidArgument;
                 const meta = job.rg.columns[info.col_idx].meta_data orelse return error.InvalidArgument;
@@ -1261,39 +1326,42 @@ pub const ArrowBatchReader = struct {
                 if (num_rows > values) return error.InvalidRowCount;
             }
 
-            var piece_rows: std.ArrayList(usize) = .empty;
-            defer piece_rows.deinit(allocator);
-            var left = num_rows;
-            var fill = job.fill;
-            while (left > 0) {
-                const n = if (job.batch_rows) |b| @min(b - fill, left) else left;
-                try piece_rows.append(allocator, n);
-                left -= n;
-                fill = if (job.batch_rows) |b| (fill + n) % b else 0;
+            // Pieces whose leaves were moved out to be assembled.
+            var moved: []bool = &.{};
+            defer allocator.free(moved);
+            const num_leaves = job.leaf_info.len;
+            const pieces = try allocator.alloc([]leaf_decoder.Leaf, num_leaves);
+            @memset(pieces, &.{});
+            errdefer {
+                for (pieces) |leaf_pieces| {
+                    for (leaf_pieces, 0..) |*l, p| if (p >= moved.len or !moved[p]) l.deinit(allocator);
+                    allocator.free(leaf_pieces);
+                }
+                allocator.free(pieces);
             }
 
-            const np = piece_rows.items.len;
-            const num_leaves = job.leaf_info.len;
-            const pieces = try allocator.alloc(leaf_decoder.Leaf, num_leaves * np);
-            errdefer allocator.free(pieces);
-            const done = try allocator.alloc(bool, num_leaves);
-            defer allocator.free(done);
-            @memset(done, false);
-            const batches = try allocator.alloc(?[]ArrowArray, np);
-            errdefer allocator.free(batches);
-            @memset(batches, null);
-            // Pieces whose leaves were moved out to be assembled.
-            const moved = try allocator.alloc(bool, np);
-            defer allocator.free(moved);
-            @memset(moved, false);
-            errdefer for (done, 0..) |d, k| if (d) for (0..np) |p| if (!moved[p]) pieces[k * np + p].deinit(allocator);
-            errdefer for (batches) |b| if (b) |arrays| {
-                for (arrays) |*arr| arr.doRelease();
-                allocator.free(arrays);
-            };
-
-            const task: LeafPiecesTask = .{ .job = &job, .piece_rows = piece_rows.items, .pieces = pieces, .done = done };
+            const sizes: PieceSizes = .{ .batch_rows = job.batch_rows, .fill = job.fill, .left = num_rows };
+            const task: LeafPiecesTask = .{ .job = &job, .sizes = sizes, .pieces = pieces };
             try parallel.forEach(job.io, allocator, num_leaves, &task, LeafPiecesTask.run);
+
+            // Each task has cut the same rows into the same pieces. A reader without leaves
+            // does not read ahead.
+            const np = pieces[0].len;
+            const piece_rows = try allocator.alloc(usize, np);
+            errdefer allocator.free(piece_rows);
+            var piece_sizes = sizes;
+            for (piece_rows) |*n| n.* = piece_sizes.next().?;
+            const batches = try allocator.alloc(?[]ArrowArray, np);
+            @memset(batches, null);
+            errdefer {
+                for (batches) |b| if (b) |arrays| {
+                    for (arrays) |*arr| arr.doRelease();
+                    allocator.free(arrays);
+                };
+                allocator.free(batches);
+            }
+            moved = try allocator.alloc(bool, np);
+            @memset(moved, false);
 
             // One list of one piece per leaf, for `Assembly.arrays`.
             const parts = try allocator.alloc(std.ArrayList(leaf_decoder.Leaf), num_leaves);
@@ -1315,28 +1383,29 @@ pub const ArrowBatchReader = struct {
                 .io = job.io,
             };
             var batch_fill = job.fill;
-            for (piece_rows.items, 0..) |n, p| {
+            for (piece_rows, 0..) |n, p| {
                 const whole = if (job.batch_rows) |b| batch_fill == 0 and (n == b or (job.last and p == np - 1)) else true;
                 batch_fill = if (job.batch_rows) |b| (batch_fill + n) % b else 0;
                 if (!whole) continue;
                 moved[p] = true;
-                for (parts, 0..) |*part, k| part.appendAssumeCapacity(pieces[k * np + p]);
+                for (parts, pieces) |*part, leaf_pieces| part.appendAssumeCapacity(leaf_pieces[p]);
                 batches[p] = try assembly.arrays(parts, n);
                 for (parts) |*part| {
                     for (part.items) |*l| l.deinit(allocator);
                     part.clearRetainingCapacity();
                 }
             }
-            return .{ .allocator = allocator, .piece_rows = try piece_rows.toOwnedSlice(allocator), .pieces = pieces, .batches = batches };
+            return .{ .allocator = allocator, .piece_rows = piece_rows, .pieces = pieces, .batches = batches };
         }
     };
 
-    /// Decodes leaf `k` of a `RowGroupJob` into its pieces.
+    /// Decodes leaf `k` of a `RowGroupJob` into its pieces. The row count comes from the
+    /// footer, so the list of pieces grows with the rows decoded, and a column with another
+    /// number of rows returns `error.InvalidRowCount`.
     const LeafPiecesTask = struct {
         job: *const RowGroupJob,
-        piece_rows: []const usize,
-        pieces: []leaf_decoder.Leaf,
-        done: []bool,
+        sizes: PieceSizes,
+        pieces: [][]leaf_decoder.Leaf,
 
         fn run(self: *const LeafPiecesTask, k: usize) ReaderError!void {
             const job = self.job;
@@ -1345,14 +1414,27 @@ pub const ArrowBatchReader = struct {
             var cursor = openCursor(allocator, job.source, job.schema, job.rg, info, job.large_offsets, job.batch_rows, job.limits) catch |e|
                 return asErrorOf(ReaderError, e);
             defer cursor.deinit();
-            const out = self.pieces[k * self.piece_rows.len ..][0..self.piece_rows.len];
-            for (out, self.piece_rows, 0..) |*l, n, p| {
-                l.* = cursor.next(n) catch |e| {
-                    for (out[0..p]) |*prev| prev.deinit(allocator);
-                    return asErrorOf(ReaderError, e);
-                };
+            var out: std.ArrayList(leaf_decoder.Leaf) = .empty;
+            defer {
+                for (out.items) |*l| l.deinit(allocator);
+                out.deinit(allocator);
             }
-            self.done[k] = true;
+            var sizes = self.sizes;
+            while (sizes.next()) |n| {
+                try out.ensureUnusedCapacity(allocator, 1);
+                const leaf = cursor.next(n) catch |e| return asErrorOf(ReaderError, e);
+                out.appendAssumeCapacity(leaf);
+                if (rowCount(&leaf) != n) return error.InvalidRowCount;
+            }
+            var rest = cursor.next(1) catch |e| return asErrorOf(ReaderError, e);
+            defer rest.deinit(allocator);
+            if (rowCount(&rest) != 0) return error.InvalidRowCount;
+            self.pieces[k] = try out.toOwnedSlice(allocator);
+        }
+
+        fn rowCount(leaf: *const leaf_decoder.Leaf) usize {
+            const rep = leaf.rep_levels orelse return levelCount(leaf);
+            return std.mem.countScalar(leaf_decoder.Level, rep, 0);
         }
     };
 
@@ -2427,9 +2509,8 @@ fn arrowToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, idx: us
         if (!arrow.getBit(v[0 .. (n + 7) / 8], idx)) return .null_val;
     }
 
-    if (std.mem.eql(u8, fmt, "+l") or std.mem.eql(u8, fmt, "+L")) {
-        return arrowListToValue(allocator, arr, sch, idx);
-    }
+    if (std.mem.eql(u8, fmt, "+l")) return arrowListToValue(i32, allocator, arr, sch, idx);
+    if (std.mem.eql(u8, fmt, "+L")) return arrowListToValue(i64, allocator, arr, sch, idx);
     if (std.mem.eql(u8, fmt, "+s")) {
         return arrowStructToValue(allocator, arr, sch, idx);
     }
@@ -2563,20 +2644,25 @@ fn arrowLeafToValue(allocator: Allocator, arr: ArrowArray, fmt: []const u8, idx:
     return error.UnsupportedType;
 }
 
-fn arrowListToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, idx: usize) ArrowValueError!Value {
-    const offsets: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
+/// The child entries of list or map `idx` of `arr`, whose offsets are of type `Offset`.
+fn listRange(comptime Offset: type, arr: ArrowArray, idx: usize) ArrowValueError!struct { start: usize, len: usize } {
+    const offsets: [*]align(1) const Offset = @ptrCast(arr.buffers[1].?);
+    const start = safe.castTo(usize, offsets[idx]) catch return error.IntegerOverflow;
+    const end = safe.castTo(usize, offsets[idx + 1]) catch return error.IntegerOverflow;
+    if (end < start) return error.InvalidSchema;
+    return .{ .start = start, .len = end - start };
+}
+
+fn arrowListToValue(comptime Offset: type, allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, idx: usize) ArrowValueError!Value {
     const child_arr_ptr: [*]*ArrowArray = arr.children orelse return error.InvalidSchema;
     const child_sch_ptr: [*]*ArrowSchema = sch.children orelse return error.InvalidSchema;
     const child_arr = child_arr_ptr[0];
     const child_sch = child_sch_ptr[0];
 
-    const start = safe.castTo(usize, offsets[idx]) catch return error.IntegerOverflow;
-    const end = safe.castTo(usize, offsets[idx + 1]) catch return error.IntegerOverflow;
-    const len = end - start;
-
-    var elems = allocator.alloc(Value, len) catch return error.OutOfMemory;
-    for (0..len) |j| {
-        elems[j] = try arrowToValue(allocator, child_arr.*, child_sch.*, start + j);
+    const range = try listRange(Offset, arr, idx);
+    const elems = allocator.alloc(Value, range.len) catch return error.OutOfMemory;
+    for (elems, range.start..) |*elem, j| {
+        elem.* = try arrowToValue(allocator, child_arr.*, child_sch.*, j);
     }
     return .{ .list_val = elems };
 }
@@ -2598,7 +2684,6 @@ fn arrowStructToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, i
 }
 
 fn arrowMapToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, idx: usize) ArrowValueError!Value {
-    const offsets: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
     const entries_arr_ptr: [*]*ArrowArray = arr.children orelse return error.InvalidSchema;
     const entries_sch_ptr: [*]*ArrowSchema = sch.children orelse return error.InvalidSchema;
     const entries_arr = entries_arr_ptr[0];
@@ -2611,15 +2696,12 @@ fn arrowMapToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, idx:
     const key_sch = kv_schs[0];
     const val_sch = kv_schs[1];
 
-    const start = safe.castTo(usize, offsets[idx]) catch return error.IntegerOverflow;
-    const end = safe.castTo(usize, offsets[idx + 1]) catch return error.IntegerOverflow;
-    const len = end - start;
-
-    var entries = allocator.alloc(Value.MapEntryValue, len) catch return error.OutOfMemory;
-    for (0..len) |j| {
-        entries[j] = .{
-            .key = try arrowToValue(allocator, key_arr.*, key_sch.*, start + j),
-            .value = try arrowToValue(allocator, val_arr.*, val_sch.*, start + j),
+    const range = try listRange(i32, arr, idx);
+    const entries = allocator.alloc(Value.MapEntryValue, range.len) catch return error.OutOfMemory;
+    for (entries, range.start..) |*entry, j| {
+        entry.* = .{
+            .key = try arrowToValue(allocator, key_arr.*, key_sch.*, j),
+            .value = try arrowToValue(allocator, val_arr.*, val_sch.*, j),
         };
     }
     return .{ .map_val = entries };
@@ -2723,7 +2805,8 @@ fn writeListColumnTyped(
     const child_validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
     const child_len = safe.castTo(usize, child_arr.length) catch return error.IntegerOverflow;
 
-    var lists = allocator.alloc(Optional([]const Optional(T)), n) catch return error.OutOfMemory;
+    const lists = allocator.alloc(Optional([]const Optional(T)), n) catch return error.OutOfMemory;
+    @memset(lists, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (lists) |l| switch (l) {
             .value => |elems| allocator.free(elems),
@@ -2740,6 +2823,7 @@ fn writeListColumnTyped(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var elems = allocator.alloc(Optional(T), len) catch return error.OutOfMemory;
+            errdefer allocator.free(elems);
             for (0..len) |j| {
                 const idx = start + j;
                 if (idx >= child_len) {
@@ -2771,7 +2855,8 @@ fn writeListColumnBool(
     const child_validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
     const child_len = safe.castTo(usize, child_arr.length) catch return error.IntegerOverflow;
 
-    var lists = allocator.alloc(Optional([]const Optional(bool)), n) catch return error.OutOfMemory;
+    const lists = allocator.alloc(Optional([]const Optional(bool)), n) catch return error.OutOfMemory;
+    @memset(lists, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (lists) |l| switch (l) {
             .value => |elems| allocator.free(elems),
@@ -2788,6 +2873,7 @@ fn writeListColumnBool(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var elems = allocator.alloc(Optional(bool), len) catch return error.OutOfMemory;
+            errdefer allocator.free(elems);
             for (0..len) |j| {
                 const idx = start + j;
                 if (idx >= child_len) {
@@ -2821,7 +2907,8 @@ fn writeListColumnByteArray(
     const child_validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
     const child_len = safe.castTo(usize, child_arr.length) catch return error.IntegerOverflow;
 
-    var lists = allocator.alloc(Optional([]const Optional([]const u8)), n) catch return error.OutOfMemory;
+    const lists = allocator.alloc(Optional([]const Optional([]const u8)), n) catch return error.OutOfMemory;
+    @memset(lists, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (lists) |l| switch (l) {
             .value => |elems| allocator.free(elems),
@@ -2838,6 +2925,7 @@ fn writeListColumnByteArray(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var elems = allocator.alloc(Optional([]const u8), len) catch return error.OutOfMemory;
+            errdefer allocator.free(elems);
             for (0..len) |j| {
                 const idx = start + j;
                 if (idx >= child_len) {
@@ -2881,7 +2969,8 @@ fn writeListColumnWidened(
     const child_validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
     const child_len = safe.castTo(usize, child_arr.length) catch return error.IntegerOverflow;
 
-    var lists = allocator.alloc(Optional([]const Optional(Dst)), n) catch return error.OutOfMemory;
+    const lists = allocator.alloc(Optional([]const Optional(Dst)), n) catch return error.OutOfMemory;
+    @memset(lists, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (lists) |l| switch (l) {
             .value => |elems| allocator.free(elems),
@@ -2898,6 +2987,7 @@ fn writeListColumnWidened(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var elems = allocator.alloc(Optional(Dst), len) catch return error.OutOfMemory;
+            errdefer allocator.free(elems);
             for (0..len) |j| {
                 const idx = start + j;
                 if (idx >= child_len) {
@@ -2930,7 +3020,8 @@ fn writeListColumnFixedByteArray(
     const child_validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
     const child_len = safe.castTo(usize, child_arr.length) catch return error.IntegerOverflow;
 
-    var lists = allocator.alloc(Optional([]const Optional([]const u8)), n) catch return error.OutOfMemory;
+    const lists = allocator.alloc(Optional([]const Optional([]const u8)), n) catch return error.OutOfMemory;
+    @memset(lists, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (lists) |l| switch (l) {
             .value => |elems| allocator.free(elems),
@@ -2947,6 +3038,7 @@ fn writeListColumnFixedByteArray(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var elems = allocator.alloc(Optional([]const u8), len) catch return error.OutOfMemory;
+            errdefer allocator.free(elems);
             for (0..len) |j| {
                 const idx = start + j;
                 if (idx >= child_len) {
@@ -2979,7 +3071,8 @@ fn writeListColumnDate64(
     const child_len = safe.castTo(usize, child_arr.length) catch return error.IntegerOverflow;
 
     const millis_per_day: i64 = 86_400_000;
-    var lists = allocator.alloc(Optional([]const Optional(i32)), n) catch return error.OutOfMemory;
+    const lists = allocator.alloc(Optional([]const Optional(i32)), n) catch return error.OutOfMemory;
+    @memset(lists, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (lists) |l| switch (l) {
             .value => |elems| allocator.free(elems),
@@ -2996,6 +3089,7 @@ fn writeListColumnDate64(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var elems = allocator.alloc(Optional(i32), len) catch return error.OutOfMemory;
+            errdefer allocator.free(elems);
             for (0..len) |j| {
                 const idx = start + j;
                 if (idx >= child_len) {
@@ -3028,7 +3122,8 @@ fn writeListColumnTime32Seconds(
     const child_validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
     const child_len = safe.castTo(usize, child_arr.length) catch return error.IntegerOverflow;
 
-    var lists = allocator.alloc(Optional([]const Optional(i32)), n) catch return error.OutOfMemory;
+    const lists = allocator.alloc(Optional([]const Optional(i32)), n) catch return error.OutOfMemory;
+    @memset(lists, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (lists) |l| switch (l) {
             .value => |elems| allocator.free(elems),
@@ -3045,6 +3140,7 @@ fn writeListColumnTime32Seconds(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var elems = allocator.alloc(Optional(i32), len) catch return error.OutOfMemory;
+            errdefer allocator.free(elems);
             for (0..len) |j| {
                 const idx = start + j;
                 if (idx >= child_len) {
@@ -3076,7 +3172,8 @@ fn writeListColumnTimestampSeconds(
     const child_validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
     const child_len = safe.castTo(usize, child_arr.length) catch return error.IntegerOverflow;
 
-    var lists = allocator.alloc(Optional([]const Optional(i64)), n) catch return error.OutOfMemory;
+    const lists = allocator.alloc(Optional([]const Optional(i64)), n) catch return error.OutOfMemory;
+    @memset(lists, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (lists) |l| switch (l) {
             .value => |elems| allocator.free(elems),
@@ -3093,6 +3190,7 @@ fn writeListColumnTimestampSeconds(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var elems = allocator.alloc(Optional(i64), len) catch return error.OutOfMemory;
+            errdefer allocator.free(elems);
             for (0..len) |j| {
                 const idx = start + j;
                 if (idx >= child_len) {
@@ -3660,7 +3758,8 @@ fn writeMapColumnTyped(
     const offsets: [*]align(1) const i32 = @ptrCast(parent_arr.buffers[1].?);
     const parent_validity: ?[*]const u8 = if (parent_arr.buffers[0]) |b| @ptrCast(b) else null;
 
-    var maps = allocator.alloc(Optional([]const MapEntry(K, V)), n) catch return error.OutOfMemory;
+    const maps = allocator.alloc(Optional([]const MapEntry(K, V)), n) catch return error.OutOfMemory;
+    @memset(maps, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (maps) |m| switch (m) {
             .value => |entries| allocator.free(entries),
@@ -3677,6 +3776,7 @@ fn writeMapColumnTyped(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var entries = allocator.alloc(MapEntry(K, V), len) catch return error.OutOfMemory;
+            errdefer allocator.free(entries);
             for (0..len) |j| {
                 entries[j] = .{
                     .key = readArrowValue(K, key_arr, start + j) catch return error.IntegerOverflow,
@@ -3706,7 +3806,8 @@ fn writeMapColumnBool(
     const val_validity: ?[*]const u8 = if (val_arr.buffers[0]) |b| @ptrCast(b) else null;
     const val_len = safe.castTo(usize, val_arr.length) catch return error.IntegerOverflow;
 
-    var maps = allocator.alloc(Optional([]const MapEntry(K, bool)), n) catch return error.OutOfMemory;
+    const maps = allocator.alloc(Optional([]const MapEntry(K, bool)), n) catch return error.OutOfMemory;
+    @memset(maps, .null_value); // freed by the defer, also when a later row fails
     defer {
         for (maps) |m| switch (m) {
             .value => |entries| allocator.free(entries),
@@ -3723,6 +3824,7 @@ fn writeMapColumnBool(
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             const len = end - start;
             var entries = allocator.alloc(MapEntry(K, bool), len) catch return error.OutOfMemory;
+            errdefer allocator.free(entries);
             for (0..len) |j| {
                 const idx = start + j;
                 entries[j].key = readArrowValue(K, key_arr, idx) catch return error.IntegerOverflow;

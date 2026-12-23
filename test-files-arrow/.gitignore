@@ -10,9 +10,6 @@ __pycache__/
 .venv/
 .pylibs/
 
-# uv
-uv.lock
-
 # IDE
 .idea/
 .vscode/

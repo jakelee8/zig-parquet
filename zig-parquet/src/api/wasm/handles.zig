@@ -170,10 +170,13 @@ pub const ReaderHandle = struct {
         return handle;
     }
 
+    /// Takes ownership of `cb_reader`, also on error.
     pub fn openCallbacks(cb_reader: *CallbackReader) !*ReaderHandle {
         const allocator = backing_allocator;
+        errdefer allocator.destroy(cb_reader);
 
-        const info = parquet_reader.parseFooter(allocator, cb_reader.reader()) catch |e| return e;
+        const info = try parquet_reader.parseFooter(allocator, cb_reader.reader());
+        errdefer info.arena.deinit();
 
         const handle = try allocator.create(ReaderHandle);
         handle.* = .{
@@ -323,6 +326,7 @@ pub const RowReaderHandle = struct {
         return finishInit(allocator, dr);
     }
 
+    /// Takes ownership of `cb_reader`, also on error.
     pub fn openCallbacks(cb_reader: *CallbackReader) !*RowReaderHandle {
         const allocator = backing_allocator;
 
@@ -351,35 +355,21 @@ pub const RowReaderHandle = struct {
 
     fn cacheColumnNames(self: *RowReaderHandle) !void {
         const schema = self.reader.metadata.schema;
-        if (schema.len <= 1) {
-            self.num_top_columns = 0;
-            return;
-        }
-        const num_top = safe.castTo(usize, schema[0].num_children orelse 0) catch 0;
-        self.num_top_columns = num_top;
-        if (num_top == 0) return;
+        const indices = try format.topLevelIndices(self.allocator, schema);
+        defer self.allocator.free(indices);
 
-        self.col_names = try self.allocator.alloc([:0]u8, num_top);
-        var col: usize = 0;
-        var idx: usize = 1;
-        while (col < num_top and idx < schema.len) {
-            self.col_names[col] = try self.allocator.dupeSentinel(u8, schema[idx].name, 0);
-            col += 1;
-            idx = skipSubtree(schema, idx);
+        const names = try self.allocator.alloc([:0]u8, indices.len);
+        var filled: usize = 0;
+        errdefer {
+            for (names[0..filled]) |name| self.allocator.free(name);
+            self.allocator.free(names);
         }
-    }
-
-    fn skipSubtree(schema: []const format.SchemaElement, start: usize) usize {
-        var idx = start;
-        var to_visit: usize = 1;
-        while (to_visit > 0 and idx < schema.len) {
-            to_visit -= 1;
-            if (schema[idx].num_children) |nc| {
-                to_visit += safe.castTo(usize, nc) catch 0;
-            }
-            idx += 1;
+        for (names, indices) |*name, idx| {
+            name.* = try self.allocator.dupeSentinel(u8, schema[idx].name, 0);
+            filled += 1;
         }
-        return idx;
+        self.col_names = names;
+        self.num_top_columns = names.len;
     }
 
     pub fn freeCurrentRows(self: *RowReaderHandle) void {

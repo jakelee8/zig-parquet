@@ -1,6 +1,108 @@
 const std = @import("std");
 const parquet = @import("parquet");
 
+/// Text that comes from a file, for `{f}`. Control characters and bytes that are not valid
+/// UTF-8 are written as escapes, so a file cannot send escape sequences to the terminal.
+pub fn text(bytes: []const u8) Text {
+    return .{ .bytes = bytes };
+}
+
+pub const Text = struct {
+    bytes: []const u8,
+
+    pub fn format(self: Text, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var chars: CharIterator = .{ .bytes = self.bytes };
+        while (chars.next()) |char| {
+            const code = char.code orelse {
+                try writer.print("\\x{x:0>2}", .{char.bytes[0]});
+                continue;
+            };
+            switch (code) {
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                else => if (isControl(code)) {
+                    try writer.print("\\u{x:0>4}", .{code});
+                } else {
+                    try writer.writeAll(char.bytes);
+                },
+            }
+        }
+    }
+};
+
+/// Whether `code` is a C0 control, DEL or a C1 control.
+pub fn isControl(code: u21) bool {
+    return code < 0x20 or (code >= 0x7f and code < 0xa0);
+}
+
+/// The characters of `bytes`. A byte that starts no valid UTF-8 sequence is returned alone,
+/// with a null `code`.
+pub const CharIterator = struct {
+    bytes: []const u8,
+
+    pub const Char = struct { bytes: []const u8, code: ?u21 };
+
+    pub fn next(self: *CharIterator) ?Char {
+        if (self.bytes.len == 0) return null;
+        const char = decodeFirst(self.bytes);
+        self.bytes = self.bytes[char.bytes.len..];
+        return char;
+    }
+
+    fn decodeFirst(bytes: []const u8) Char {
+        const invalid: Char = .{ .bytes = bytes[0..1], .code = null };
+        const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return invalid;
+        if (len > bytes.len) return invalid;
+        const code = std.unicode.utf8Decode(bytes[0..len]) catch return invalid;
+        return .{ .bytes = bytes[0..len], .code = code };
+    }
+};
+
+/// Values that `ColumnReads` reads at once: they take about 800 MB.
+const values_per_read = 32 * 1024 * 1024;
+
+/// Reads the first `num_columns` top-level columns of a row group a few at a time, so that a
+/// wide row group stays below the reader's limit on the values of one read.
+pub const ColumnReads = struct {
+    allocator: std.mem.Allocator,
+    reader: *parquet.DynamicReader,
+    row_group: usize,
+    num_columns: usize,
+    next_column: usize = 0,
+
+    /// The rows of the row group with some of its columns: column `first_column + i` is
+    /// `rows[r].values[i]`. Free it with `deinit`.
+    pub const Part = struct {
+        allocator: std.mem.Allocator,
+        first_column: usize,
+        rows: []parquet.Row,
+
+        pub fn deinit(self: Part) void {
+            for (self.rows) |row| row.deinit();
+            self.allocator.free(self.rows);
+        }
+    };
+
+    pub fn next(self: *ColumnReads) !?Part {
+        const left = self.num_columns - self.next_column;
+        if (left == 0) return null;
+        // A negative row count is an error of the read below.
+        const rows = parquet.safe.cast(self.reader.getRowGroupNumRows(self.row_group)) catch 0;
+        const limit = @min(values_per_read, self.reader.limits.max_row_values);
+        const indices = try self.allocator.alloc(usize, @min(left, @max(1, limit / @max(rows, 1))));
+        defer self.allocator.free(indices);
+        for (indices, self.next_column..) |*index, column| index.* = column;
+        const part: Part = .{
+            .allocator = self.allocator,
+            .first_column = self.next_column,
+            .rows = try self.reader.readRowsProjected(self.row_group, indices),
+        };
+        self.next_column += indices.len;
+        return part;
+    }
+};
+
 pub fn codecToString(codec: parquet.format.CompressionCodec) []const u8 {
     return switch (codec) {
         .uncompressed => "UNCOMPRESSED",

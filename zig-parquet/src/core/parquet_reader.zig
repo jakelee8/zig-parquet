@@ -46,6 +46,18 @@ pub const AllocationLimits = struct {
     /// Maximum string length in bytes (default: 16MB)
     max_string_length: usize = 16 * 1024 * 1024,
 
+    /// Maximum bytes of decoded entries held for one leaf column (default: 4 GiB, or 1 GiB
+    /// where `usize` has 32 bits): the values, or a byte array's bytes and offsets. A few
+    /// bytes of run-length levels or dictionary indices can stand for millions of entries, so
+    /// the size of a page does not bound what it decodes to.
+    max_decoded_size: usize = if (@bitSizeOf(usize) > 32) 4 * 1024 * 1024 * 1024 else 1024 * 1024 * 1024,
+
+    /// Maximum values one row-API read returns, rows times columns (default: 256 Mi, which
+    /// take 6 GiB). A value takes 24 bytes, a decoded boolean one bit, and many columns can
+    /// point to the same page, so neither the file's size nor the size of a decoded column
+    /// bounds the values.
+    max_row_values: usize = 256 * 1024 * 1024,
+
     /// Check if a dictionary size is within limits
     pub fn checkDictionarySize(self: AllocationLimits, size: usize) ReaderError!void {
         if (size > self.max_dictionary_size) return error.AllocationLimitExceeded;
@@ -69,9 +81,10 @@ pub const AllocationLimits = struct {
         .max_dictionary_size = std.math.maxInt(usize),
         .max_page_size = std.math.maxInt(usize),
         .max_string_length = std.math.maxInt(usize),
+        .max_decoded_size = std.math.maxInt(usize),
+        .max_row_values = std.math.maxInt(usize),
     };
 };
-
 
 /// Result of parsing a Parquet file footer
 pub const FooterInfo = struct {
@@ -272,10 +285,7 @@ pub const PageIterator = struct {
 
         // Get the compressed body
         const compressed_size = safe.cast(header.compressed_page_size) catch return error.IntegerOverflow;
-        if (header_end + compressed_size > self.page_data.len) {
-            freePageHeaderContents(self.allocator, &header);
-            return error.InvalidPageData;
-        }
+        if (compressed_size > self.page_data.len - header_end) return error.InvalidPageData;
 
         const body = try safe.slice(self.page_data, header_end, compressed_size);
         const next_pos = header_end + compressed_size;
@@ -284,12 +294,8 @@ pub const PageIterator = struct {
         if (self.checksum_options.validate_page_checksum) {
             if (header.crc) |expected_crc| {
                 const actual_crc = computePageCrc(body);
-                if (actual_crc != expected_crc) {
-                    freePageHeaderContents(self.allocator, &header);
-                    return error.PageChecksumMismatch;
-                }
+                if (actual_crc != expected_crc) return error.PageChecksumMismatch;
             } else if (self.checksum_options.strict_checksum) {
-                freePageHeaderContents(self.allocator, &header);
                 return error.MissingPageChecksum;
             }
         }
@@ -347,6 +353,11 @@ pub const PageIterator = struct {
 
 const dictionary = @import("encoding/dictionary.zig");
 const compress = @import("compress/mod.zig");
+
+/// A dictionary page fails to decode when it is shorter than its value count needs.
+fn dictionaryError(e: anyerror) error{ OutOfMemory, EndOfData } {
+    return if (e == error.OutOfMemory) error.OutOfMemory else error.EndOfData;
+}
 
 /// Container for all dictionary types that might be used when decoding a column.
 /// This eliminates the need to declare 3-4 separate dictionary variables in each
@@ -429,7 +440,7 @@ pub const DictionarySet = struct {
                         self.allocator,
                         dict_data,
                         num_values,
-                    ) catch return error.OutOfMemory;
+                    ) catch |e| return dictionaryError(e);
                 },
                 .fixed_len_byte_array => {
                     // type_length == 0 is valid but meaningless for FLBA; skip silently
@@ -441,7 +452,7 @@ pub const DictionarySet = struct {
                             dict_data,
                             num_values,
                             fixed_len,
-                        ) catch return error.OutOfMemory;
+                        ) catch |e| return dictionaryError(e);
                     }
                 },
                 .int32 => {
@@ -450,7 +461,7 @@ pub const DictionarySet = struct {
                         self.allocator,
                         dict_data,
                         num_values,
-                    ) catch return error.OutOfMemory;
+                    ) catch |e| return dictionaryError(e);
                 },
                 .int64 => {
                     if (self.int64_dict != null) return error.InvalidPageData;
@@ -458,7 +469,7 @@ pub const DictionarySet = struct {
                         self.allocator,
                         dict_data,
                         num_values,
-                    ) catch return error.OutOfMemory;
+                    ) catch |e| return dictionaryError(e);
                 },
                 .float => {
                     if (self.float32_dict != null) return error.InvalidPageData;
@@ -466,7 +477,7 @@ pub const DictionarySet = struct {
                         self.allocator,
                         dict_data,
                         num_values,
-                    ) catch return error.OutOfMemory;
+                    ) catch |e| return dictionaryError(e);
                 },
                 .double => {
                     if (self.float64_dict != null) return error.InvalidPageData;
@@ -474,14 +485,14 @@ pub const DictionarySet = struct {
                         self.allocator,
                         dict_data,
                         num_values,
-                    ) catch return error.OutOfMemory;
+                    ) catch |e| return dictionaryError(e);
                 },
                 .int96 => {
                     self.int96_dict = dictionary.Int96Dictionary.fromPlain(
                         self.allocator,
                         dict_data,
                         num_values,
-                    ) catch return error.OutOfMemory;
+                    ) catch |e| return dictionaryError(e);
                 },
                 else => {},
             }

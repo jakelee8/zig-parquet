@@ -330,18 +330,29 @@ pub const DynamicWriter = struct {
         for (self.pending_columns.items) |col| {
             if (std.mem.eql(u8, col.name, name)) return error.DuplicateColumnName;
         }
+        // The footer is written at `close`; the caller's CRS string need not live that long.
+        var logical = info.logical;
+        if (logical) |*lt| switch (lt.*) {
+            inline .geometry, .geography => |*geo| if (geo.crs) |crs| {
+                geo.crs = try self.dupeSchemaName(crs);
+            },
+            else => {},
+        };
         const duped = self.allocator.dupeSentinel(u8, name, 0) catch return error.OutOfMemory;
         errdefer self.allocator.free(duped);
         self.pending_columns.append(self.allocator, .{
             .name = duped,
             .col_type = info.physical,
-            .logical_type = info.logical,
+            .logical_type = logical,
             .type_length = info.type_length,
             .required = info.required,
             .props = opts,
         }) catch return error.OutOfMemory;
     }
 
+    /// Adds a nested column. `node`, the nodes under it and their strings (field names, CRS)
+    /// must stay valid until `close`; `allocSchemaNode`, `allocSchemaFields` and
+    /// `dupeSchemaName` allocate them for that long.
     pub fn addColumnNested(self: *DynamicWriter, name: []const u8, node: *const SchemaNode, opts: ColumnProperties) DynamicWriterError!void {
         if (self.began) return error.InvalidState;
         for (self.pending_columns.items) |col| {
@@ -495,20 +506,7 @@ pub const DynamicWriter = struct {
         self.target_writer = WriteTargetWriter.init(self.target);
         self.target_writer.target.write(format.PARQUET_MAGIC) catch return error.WriteError;
 
-        errdefer {
-            if (self.column_types.len > 0) allocator.free(self.column_types);
-            if (self.column_logical_types.len > 0) allocator.free(self.column_logical_types);
-            if (self.column_type_lengths.len > 0) allocator.free(self.column_type_lengths);
-            if (self.column_codecs.len > 0) allocator.free(self.column_codecs);
-            if (self.column_props.len > 0) allocator.free(self.column_props);
-            if (self.column_required.len > 0) allocator.free(self.column_required);
-            if (self.column_names_owned.len > 0) allocator.free(self.column_names_owned);
-            if (self.current_row.len > 0) allocator.free(self.current_row);
-            if (self.row_set.len > 0) allocator.free(self.row_set);
-            if (self.column_buffers.len > 0) allocator.free(self.column_buffers);
-            if (self.column_schema_nodes.len > 0) allocator.free(self.column_schema_nodes);
-            if (self.value_builders.len > 0) allocator.free(self.value_builders);
-        }
+        // `deinit` frees these, also when a later one fails.
         self.column_types = allocator.alloc(ColumnType, n) catch return error.OutOfMemory;
         self.column_logical_types = allocator.alloc(?format.LogicalType, n) catch return error.OutOfMemory;
         self.column_type_lengths = allocator.alloc(?i32, n) catch return error.OutOfMemory;
@@ -787,14 +785,19 @@ pub const DynamicWriter = struct {
 
     // -- Row finalization --
 
+    /// Adds the current row. A required column that is not set returns `error.InvalidArgument`;
+    /// the row then stays current and nothing is added.
     pub fn addRow(self: *DynamicWriter) DynamicWriterError!void {
         if (!self.began) return error.InvalidState;
+        // Nothing below fails, so the columns' buffers always hold the same number of rows.
+        for (self.row_set, self.column_required) |set, required| {
+            if (required and !set) return error.InvalidArgument;
+        }
+        for (self.column_buffers) |*buffer| {
+            buffer.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
+        }
         for (0..self.num_columns) |i| {
-            if (!self.row_set[i]) {
-                if (self.column_required[i]) return error.InvalidArgument;
-                self.current_row[i] = .null_val;
-            }
-            self.column_buffers[i].append(self.allocator, self.current_row[i]) catch return error.OutOfMemory;
+            self.column_buffers[i].appendAssumeCapacity(if (self.row_set[i]) self.current_row[i] else .null_val);
             self.current_row[i] = .null_val;
             self.row_set[i] = false;
         }
@@ -823,6 +826,13 @@ pub const DynamicWriter = struct {
         return total;
     }
 
+    /// Whether values of a row not yet added are set or being built.
+    fn hasPendingRow(self: *const DynamicWriter) bool {
+        for (self.row_set) |set| if (set) return true;
+        for (self.value_builders) |*builder| if (!builder.isEmpty()) return true;
+        return false;
+    }
+
     pub fn flush(self: *DynamicWriter) DynamicWriterError!void {
         if (!self.began) return error.InvalidState;
         if (self.column_buffers.len == 0) return;
@@ -832,6 +842,10 @@ pub const DynamicWriter = struct {
         const allocator = self.allocator;
         const writer = self.target_writer.writer();
         const row_group_offset = self.current_offset;
+        const num_rows = safe.castTo(i64, n) catch return error.TooManyValues;
+        // Room for the row group's entries, so that nothing fails once its columns are written.
+        self.row_groups.ensureUnusedCapacity(allocator, 1) catch return error.OutOfMemory;
+        self.page_index_builders.ensureUnusedCapacity(allocator, 1) catch return error.OutOfMemory;
 
         var col_chunks_list: std.ArrayListUnmanaged(format.ColumnChunk) = .empty;
         errdefer {
@@ -912,31 +926,25 @@ pub const DynamicWriter = struct {
 
         const col_chunks = col_chunks_list.toOwnedSlice(allocator) catch return error.OutOfMemory;
 
-        self.row_groups.append(allocator, .{
+        self.row_groups.appendAssumeCapacity(.{
             .columns = col_chunks,
-            .num_rows = safe.castTo(i64, n) catch return error.TooManyValues,
+            .num_rows = num_rows,
             .total_byte_size = total_byte_size,
             .file_offset = row_group_offset,
-        }) catch {
-            allocator.free(col_chunks);
-            return error.OutOfMemory;
-        };
+        });
 
         // Transfer page-index builders for this row group into self's list.
         // `pi_builders` is null when the feature is off.
         if (pi_builders) |pb| {
-            self.page_index_builders.append(allocator, pb) catch {
-                for (pb) |*maybe| if (maybe.*) |*b| b.deinit();
-                allocator.free(pb);
-                return error.OutOfMemory;
-            };
+            self.page_index_builders.appendAssumeCapacity(pb);
             pi_builders = null;
         }
 
         for (0..self.num_columns) |i| {
             self.column_buffers[i].clearRetainingCapacity();
         }
-        _ = self.bytes_arena.reset(.retain_capacity);
+        // A pending row's bytes are in the arena too; they are freed by a later flush.
+        if (!self.hasPendingRow()) _ = self.bytes_arena.reset(.retain_capacity);
         self.rows_in_current_group = 0;
     }
 

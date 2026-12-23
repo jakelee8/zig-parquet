@@ -41,7 +41,12 @@ pub const WkbError = error{
     InvalidDimensions,
     InvalidEndianByte,
     TrailingData,
+    NestingTooDeep,
 };
+
+/// Geometries nested deeper than this are an error, so a malformed value cannot exhaust the
+/// stack: each level of a geometry collection takes only 9 bytes.
+const max_nesting_depth = 32;
 
 /// Low-level WKB buffer reader
 /// Mirrors Arrow's WKBBuffer class
@@ -167,7 +172,7 @@ pub const WkbGeometryBounder = struct {
     /// Returns error for invalid WKB (caller should mark stats as invalid)
     pub fn mergeGeometry(self: *Self, wkb_bytes: []const u8) !void {
         var buf = WkbBuffer.init(wkb_bytes);
-        try self.mergeGeometryInternal(&buf, true);
+        try self.mergeGeometryInternal(&buf, 0);
 
         // Verify all bytes consumed
         if (buf.remaining() != 0) {
@@ -175,7 +180,9 @@ pub const WkbGeometryBounder = struct {
         }
     }
 
-    fn mergeGeometryInternal(self: *Self, buf: *WkbBuffer, record_type: bool) !void {
+    /// `depth` is the number of geometries around this one.
+    fn mergeGeometryInternal(self: *Self, buf: *WkbBuffer, depth: usize) !void {
+        if (depth > max_nesting_depth) return error.NestingTooDeep;
         // Read endian byte
         const endian_byte = try buf.readU8();
         const swap = switch (endian_byte) {
@@ -196,7 +203,7 @@ pub const WkbGeometryBounder = struct {
         const dims: Dimensions = @enumFromInt(safe.castTo(u2, dim_code) catch return error.InvalidGeometryType);
 
         // Record geometry type at top level only (per Arrow convention)
-        if (record_type) {
+        if (depth == 0) {
             try self.geometry_types.put(safe.castTo(i32, wkb_type) catch return error.InvalidGeometryType, {});
         }
 
@@ -223,7 +230,7 @@ pub const WkbGeometryBounder = struct {
                 // Multi* and GeometryCollection: n child geometries
                 const n_geoms = try buf.readU32(swap);
                 for (0..n_geoms) |_| {
-                    try self.mergeGeometryInternal(buf, false); // Don't record child types
+                    try self.mergeGeometryInternal(buf, depth + 1);
                 }
             },
         }

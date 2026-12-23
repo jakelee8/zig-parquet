@@ -29,6 +29,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     defer reader.deinit();
 
     const schema = reader.getSchema();
+    if (schema.len == 0) {
+        try stderr.writeAll("Error: The file has an empty schema\n");
+        try stderr.flush();
+        std.process.exit(1);
+    }
 
     // Find the root element (first element with num_children set)
     var root_idx: usize = 0;
@@ -42,7 +47,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     // Print root
     const root = schema[root_idx];
     const num_children = root.num_children orelse 0;
-    try stdout.print("{s} ({} columns)\n", .{ root.name, num_children });
+    try stdout.print("{f} ({} columns)\n", .{ helpers.text(root.name), num_children });
 
     // Print children (leaf columns)
     var child_count: usize = 0;
@@ -56,11 +61,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
             const type_name = helpers.physicalTypeToString(elem.type_.?);
             const repetition = helpers.repetitionToString(elem.repetition_type);
 
-            try stdout.print("{s}{s}: {s}", .{ prefix, elem.name, type_name });
+            try stdout.print("{s}{f}: {s}", .{ prefix, helpers.text(elem.name), type_name });
 
             if (elem.logical_type) |lt| {
                 const lt_str = lt.toDetailedString(&logical_type_buf);
-                try stdout.print("/{s}", .{lt_str});
+                try stdout.print("/{f}", .{helpers.text(lt_str)});
             }
 
             try stdout.print(" ({s})", .{repetition});

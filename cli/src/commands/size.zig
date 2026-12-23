@@ -84,9 +84,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
                 else
                     0;
                 if (col_idx < num_columns) {
-                    col_sizes[col_idx] += cs;
+                    col_sizes[col_idx] +|= cs;
                 }
-                total_data += cs;
+                total_data +|= cs;
             }
         }
     }
@@ -98,8 +98,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
 
     for (0..num_columns) |col_idx| {
         const col_name = if (col_idx < col_names.len) col_names[col_idx] else "?";
-        try stdout.print("    {s}: {:>10} bytes  ({d:>5.1}%)\n", .{
-            col_name,
+        try stdout.print("    {f}: {:>10} bytes  ({d:>5.1}%)\n", .{
+            helpers.text(col_name),
             col_sizes[col_idx],
             pct(col_sizes[col_idx], file_size_f),
         });

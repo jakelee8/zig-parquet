@@ -66,7 +66,7 @@ pub fn decodeInto(data: []const u8, bit_width: u5, result: anytype) !void {
             const values_to_write = @min(repeat_count, num_values - out_idx);
 
             // Read the value (bit_width bits, rounded up to bytes)
-            const value_bytes = (bit_width + 7) / 8;
+            const value_bytes = (@as(usize, bit_width) + 7) / 8;
             if (pos + value_bytes > data.len) break;
 
             var value: u32 = 0;

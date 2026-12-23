@@ -1,0 +1,807 @@
+//! Input that a hostile file or caller can choose: counts that the data does not back, values
+//! at the edges of their range, and values that fail halfway through a write. Each case must
+//! return an error or a correct result, with no panic, leak or double free, and without
+//! allocating what the input claims.
+
+const std = @import("std");
+const build_options = @import("build_options");
+const parquet = @import("../lib.zig");
+const format = parquet.format;
+const compress = @import("../core/compress/mod.zig");
+const thrift = @import("../core/thrift/mod.zig");
+const parquet_reader = @import("../core/parquet_reader.zig");
+const leaf_decoder = @import("../core/leaf_decoder.zig");
+const schema_tree = @import("../core/schema_tree.zig");
+const arrow_batch = @import("../core/arrow_batch.zig");
+const rle = @import("../core/encoding/rle.zig");
+const dictionary = @import("../core/encoding/dictionary.zig");
+const delta_encoder = @import("../core/encoding/delta_binary_packed_encoder.zig");
+const delta_decoder = @import("../core/encoding/delta_binary_packed.zig");
+const wkb = @import("../core/geo/wkb.zig");
+
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const SchemaNode = parquet.SchemaNode;
+const Value = parquet.Value;
+
+/// An allocator that fails the test's read when it asks for more than `limit` bytes at once.
+fn smallAllocator(state: *LimitedAllocator) Allocator {
+    return .{ .ptr = state, .vtable = &.{
+        .alloc = LimitedAllocator.alloc,
+        .resize = LimitedAllocator.resize,
+        .remap = LimitedAllocator.remap,
+        .free = LimitedAllocator.free,
+    } };
+}
+
+const LimitedAllocator = struct {
+    limit: usize,
+    exceeded: bool = false,
+
+    fn check(self: *LimitedAllocator, len: usize) bool {
+        if (len > self.limit) self.exceeded = true;
+        return len <= self.limit;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *LimitedAllocator = @ptrCast(@alignCast(ctx));
+        return if (self.check(len)) testing.allocator.rawAlloc(len, alignment, ra) else null;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        const self: *LimitedAllocator = @ptrCast(@alignCast(ctx));
+        return self.check(len) and testing.allocator.rawResize(memory, alignment, len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const self: *LimitedAllocator = @ptrCast(@alignCast(ctx));
+        return if (self.check(len)) testing.allocator.rawRemap(memory, alignment, len, ra) else null;
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(memory, alignment, ra);
+    }
+};
+
+/// A file without column data: the magic bytes around the serialized `metadata`.
+fn footerOnlyFile(metadata: *const format.FileMetaData) ![]u8 {
+    var writer = thrift.CompactWriter.init(testing.allocator);
+    defer writer.deinit();
+    try metadata.serialize(&writer);
+    const footer = writer.getWritten();
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(footer.len), .little);
+    return std.mem.concat(testing.allocator, u8, &.{ "PAR1", footer, &len, "PAR1" });
+}
+
+/// `rows` rows of an INT32 column "a" and a string column "b".
+fn twoColumnFile(rows: usize) ![]u8 {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    try writer.addColumn("a", parquet.TypeInfo.int32, .{});
+    try writer.addColumn("b", parquet.TypeInfo.string, .{});
+    try writer.begin();
+    for (0..rows) |i| {
+        try writer.setInt32(0, @intCast(i));
+        try writer.setBytes(1, "value");
+        try writer.addRow();
+    }
+    try writer.close();
+    return writer.toOwnedSlice();
+}
+
+fn freeRows(allocator: Allocator, rows: []parquet.Row) void {
+    for (rows) |row| row.deinit();
+    allocator.free(rows);
+}
+
+// =============================================================================
+// Footers
+// =============================================================================
+
+test "row reader rejects a root that claims more columns than the schema holds" {
+    const row_reader = parquet.c_api.row_reader;
+    // Two claimed children fit in the element count, but the first child spans both elements.
+    const claims = [_]struct { children: i32, first_is_group: bool }{
+        .{ .children = 5, .first_is_group = false },
+        .{ .children = std.math.maxInt(i32), .first_is_group = false },
+        .{ .children = 2, .first_is_group = true },
+    };
+    for (claims) |claim| {
+        var schema = [_]format.SchemaElement{
+            .{ .name = "root", .num_children = claim.children },
+            if (claim.first_is_group) .{ .name = "g", .num_children = 1 } else .{ .name = "a", .type_ = .int32 },
+            .{ .name = "b", .type_ = .int32 },
+        };
+        const bytes = try footerOnlyFile(&.{
+            .version = 2,
+            .schema = &schema,
+            .num_rows = 0,
+            .row_groups = &.{},
+            .key_value_metadata = null,
+            .created_by = null,
+        });
+        defer testing.allocator.free(bytes);
+        var handle: ?*anyopaque = null;
+        try testing.expect(row_reader.zp_row_reader_open_memory(bytes.ptr, bytes.len, &handle) != parquet.c_api.err.ZP_OK);
+        try testing.expect(handle == null);
+    }
+}
+
+test "a footer row count that the columns do not hold is an error on every read path" {
+    const bytes = try twoColumnFile(10);
+    defer testing.allocator.free(bytes);
+
+    // The values of 60 million rows would take 2.9 GB. The decoder reserves room for at most
+    // 64 Mi entries of a column, 512 MiB, before it decodes.
+    comptime std.debug.assert(@sizeOf(Value) == 24);
+    for ([_]i64{ 4, 9, 11, 60_000_000, 1 << 40 }) |claimed| {
+        var limited: LimitedAllocator = .{ .limit = 1024 * 1024 * 1024 };
+        const allocator = smallAllocator(&limited);
+        var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+        defer reader.deinit();
+        const rg = &reader.metadata.row_groups[0];
+        rg.num_rows = claimed;
+        for (rg.columns) |*chunk| chunk.meta_data.?.num_values = claimed;
+
+        const too_many: anyerror = if (claimed == 1 << 40) error.AllocationLimitExceeded else error.InvalidRowCount;
+        try testing.expectError(too_many, reader.readAllRows(0));
+        try testing.expectError(too_many, reader.readRowsProjected(0, &.{}));
+
+        try testing.expectError(error.InvalidRowCount, arrow_batch.readColumns(allocator, reader.getSource(), reader.metadata, 0, .{}));
+
+        // One row per batch: a list of batches sized from the row count would be huge.
+        var batches = try parquet.ArrowBatchReader.init(allocator, reader.getSource(), reader.metadata, .{
+            .batch_rows = 1,
+            .read_ahead = 1,
+            .io = testing.io,
+        });
+        defer batches.deinit();
+        try testing.expectError(error.InvalidRowCount, batches.next());
+
+        try testing.expect(!limited.exceeded);
+    }
+}
+
+test "the values of a row read are limited over all its columns" {
+    // 300 columns that point to the same page of 1000 nulls.
+    const columns = 300;
+    const rows = 1000;
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    try writer.addColumn("b", parquet.TypeInfo.bool_, .{});
+    try writer.begin();
+    for (0..rows) |_| try writer.addRow();
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    for ([_]usize{ columns * rows, columns * rows - 1 }) |limit| {
+        var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{ .limits = .{ .max_row_values = limit } });
+        defer reader.deinit();
+        var schema: [columns + 1]format.SchemaElement = undefined;
+        @memset(&schema, reader.metadata.schema[1]);
+        schema[0] = .{ .name = "root", .num_children = columns };
+        var chunks: [columns]format.ColumnChunk = undefined;
+        @memset(&chunks, reader.metadata.row_groups[0].columns[0]);
+        reader.metadata.schema = &schema;
+        reader.metadata.row_groups[0].columns = &chunks;
+        if (limit == columns * rows) {
+            freeRows(testing.allocator, try reader.readAllRows(0));
+        } else {
+            try testing.expectError(error.AllocationLimitExceeded, reader.readAllRows(0));
+            // Fewer columns stay below the limit.
+            freeRows(testing.allocator, try reader.readRowsProjected(0, &.{ 0, 1 }));
+        }
+    }
+}
+
+test "columns of different lengths are not exported as one struct" {
+    const bytes = try twoColumnFile(10);
+    defer testing.allocator.free(bytes);
+    const short = try twoColumnFile(3);
+    defer testing.allocator.free(short);
+
+    // The second column's chunk comes from the file with 3 rows, placed after the first file.
+    const joined = try std.mem.concat(testing.allocator, u8, &.{ bytes, short });
+    defer testing.allocator.free(joined);
+    var long_reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer long_reader.deinit();
+    var short_reader = try parquet.openBufferDynamic(testing.allocator, short, .{});
+    defer short_reader.deinit();
+    var meta = short_reader.metadata.row_groups[0].columns[1].meta_data.?;
+    const base: i64 = @intCast(bytes.len);
+    meta.data_page_offset += base;
+    if (meta.dictionary_page_offset) |*offset| offset.* += base;
+    long_reader.metadata.row_groups[0].columns[1].meta_data = meta;
+
+    var buffer = parquet.io.BufferReader.init(joined);
+    try testing.expectError(error.InvalidRowCount, arrow_batch.readColumns(testing.allocator, buffer.reader(), long_reader.metadata, 0, .{}));
+}
+
+test "an empty projection returns the rows of the row group" {
+    const bytes = try twoColumnFile(4);
+    defer testing.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readRowsProjected(0, &.{});
+    defer freeRows(testing.allocator, rows);
+    try testing.expectEqual(4, rows.len);
+}
+
+test "an annotation that does not go with the physical type is not exported" {
+    const Case = struct { elem: format.SchemaElement, expected: []const u8 };
+    const millis: format.LogicalType = .{ .timestamp = .{ .is_adjusted_to_utc = true, .unit = .millis } };
+    const cases = [_]Case{
+        .{ .elem = .{ .name = "x", .type_ = .boolean, .logical_type = millis }, .expected = "b" },
+        .{ .elem = .{ .name = "x", .type_ = .int64, .logical_type = millis }, .expected = "tsm:UTC" },
+        .{ .elem = .{ .name = "x", .type_ = .int32, .logical_type = .string }, .expected = "i" },
+        .{ .elem = .{ .name = "x", .type_ = .fixed_len_byte_array, .type_length = 3, .logical_type = .uuid }, .expected = "w:3" },
+        .{ .elem = .{ .name = "x", .type_ = .fixed_len_byte_array, .type_length = 16, .logical_type = .uuid }, .expected = "w:16" },
+        .{ .elem = .{ .name = "x", .type_ = .int32, .logical_type = .{ .int = .{ .bit_width = 64, .is_signed = true } } }, .expected = "i" },
+        .{ .elem = .{ .name = "x", .type_ = .boolean, .converted_type = format.ConvertedType.INT_64 }, .expected = "b" },
+        .{ .elem = .{ .name = "x", .type_ = .int32, .converted_type = format.ConvertedType.UTF8 }, .expected = "i" },
+        .{ .elem = .{ .name = "x", .type_ = .byte_array, .converted_type = format.ConvertedType.UTF8 }, .expected = "u" },
+        .{ .elem = .{ .name = "x", .type_ = .fixed_len_byte_array, .type_length = 4, .converted_type = format.ConvertedType.INTERVAL }, .expected = "w:4" },
+    };
+    for (cases) |case| {
+        var schema = [_]format.SchemaElement{ .{ .name = "root", .num_children = 1 }, case.elem };
+        var exported = try parquet.exportSchemaAsArrow(testing.allocator, .{
+            .version = 2,
+            .schema = &schema,
+            .num_rows = 0,
+            .row_groups = &.{},
+            .key_value_metadata = null,
+            .created_by = null,
+        });
+        defer exported.doRelease();
+        try testing.expectEqualStrings(case.expected, std.mem.sliceTo(exported.children.?[0].format, 0));
+    }
+}
+
+test "schema builders bound depth, child counts and work" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const list = format.ConvertedType.LIST;
+
+    // LIST groups whose repeated field, a LIST group with two fields, is the element.
+    const chain = try a.alloc(format.SchemaElement, 200_000);
+    for (chain) |*elem| elem.* = .{ .name = "l", .num_children = 2, .converted_type = list, .repetition_type = .repeated };
+    chain[0] = .{ .name = "root", .num_children = 1 };
+    try testing.expectError(error.InvalidSchema, schema_tree.buildSchemaTree(a, chain));
+
+    // Repeated groups that own no element, so that the element after them would be built twice.
+    const doubled = try a.alloc(format.SchemaElement, 120);
+    for (doubled, 0..) |*elem, i| elem.* = if (i % 3 == 1)
+        .{ .name = "list", .num_children = 0, .repetition_type = .repeated }
+    else if (i % 3 == 2)
+        .{ .name = "s", .num_children = 2 }
+    else
+        .{ .name = "l", .num_children = 1, .converted_type = list };
+    try testing.expectError(error.InvalidSchema, SchemaNode.buildFromElements(a, doubled, 0));
+
+    const claims_many = [_]format.SchemaElement{
+        .{ .name = "s", .num_children = std.math.maxInt(i32) },
+        .{ .name = "a", .type_ = .int32 },
+    };
+    try testing.expectError(error.InvalidSchema, SchemaNode.buildFromElements(a, &claims_many, 0));
+
+    // A repeated group with several fields is the list's element.
+    const two_level = [_]format.SchemaElement{
+        .{ .name = "l", .num_children = 1, .converted_type = list, .repetition_type = .required },
+        .{ .name = "element", .num_children = 2, .repetition_type = .repeated },
+        .{ .name = "a", .type_ = .int32, .repetition_type = .required },
+        .{ .name = "b", .type_ = .int64, .repetition_type = .required },
+    };
+    const built = try SchemaNode.buildFromElements(a, &two_level, 0);
+    try testing.expectEqual(4, built.next_idx);
+    try testing.expectEqual(2, built.node.list.struct_.fields.len);
+}
+
+test "Thrift lists and maps of the zero-width stop type are rejected" {
+    // A list of 4 elements of type 0 (stop), a map of 2 stop entries.
+    var list = thrift.CompactReader.init(&.{ 0x40, 0, 0, 0, 0 });
+    try testing.expectError(error.InvalidListType, list.skip(.list));
+    var map = thrift.CompactReader.init(&.{ 0x02, 0x00, 0, 0, 0 });
+    try testing.expectError(error.InvalidFieldType, map.skip(.map));
+    // Some writers put type 0 in the header of an empty list.
+    var empty = thrift.CompactReader.init(&.{0x00});
+    try empty.skip(.list);
+}
+
+test "page index blobs must lie in the file and not be shared" {
+    const data: [200]u8 = @splat(0);
+    var buffer = parquet.io.BufferReader.init(&data);
+    var limited: LimitedAllocator = .{ .limit = 1024 * 1024 };
+    var reader = parquet.PageIndexReader.init(smallAllocator(&limited), buffer.reader());
+
+    var chunk: format.ColumnChunk = .{ .file_path = null, .file_offset = 0, .meta_data = null };
+    chunk.offset_index_offset = 4;
+    chunk.offset_index_length = std.math.maxInt(i32);
+    try testing.expectError(error.InvalidPageIndex, reader.readOffsetIndex(&chunk));
+    try testing.expect(!limited.exceeded);
+
+    chunk.offset_index_length = 100;
+    var chunks: [50]format.ColumnChunk = undefined;
+    @memset(&chunks, chunk);
+    const rg: format.RowGroup = .{ .columns = &chunks, .total_byte_size = 0, .num_rows = 0 };
+    try testing.expectError(error.InvalidPageIndex, reader.readOffsetIndexesForRowGroup(&rg));
+}
+
+// =============================================================================
+// Pages and encodings
+// =============================================================================
+
+test "RLE runs decode at every bit width" {
+    for (1..32) |width| {
+        const value: u32 = (@as(u32, 1) << @intCast(width)) - 1;
+        var data: [5]u8 = undefined;
+        data[0] = 3 << 1; // a run of 3
+        std.mem.writeInt(u32, data[1..5], value, .little);
+        var out: [3]u32 = undefined;
+        try rle.decodeInto(data[0 .. 1 + (width + 7) / 8], @intCast(width), @as([]u32, &out));
+        try testing.expectEqualSlices(u32, &.{ value, value, value }, &out);
+    }
+}
+
+test "a string dictionary's value count is checked before it is allocated" {
+    var limited: LimitedAllocator = .{ .limit = 1024 };
+    try testing.expectError(error.EndOfData, dictionary.StringDictionary.fromPlain(smallAllocator(&limited), "", std.math.maxInt(i32)));
+    try testing.expect(!limited.exceeded);
+}
+
+test "delta encoding round-trips values at the ends of the range" {
+    const min64 = std.math.minInt(i64);
+    const max64 = std.math.maxInt(i64);
+    const longs = [_]i64{ min64, max64, min64, 0, max64, -1, 1, min64, min64, max64, max64, 0 };
+    const encoded64 = try delta_encoder.encodeInt64(testing.allocator, &longs);
+    defer testing.allocator.free(encoded64);
+    const decoded64 = try delta_decoder.decodeInt64(testing.allocator, encoded64, longs.len);
+    defer testing.allocator.free(decoded64);
+    try testing.expectEqualSlices(i64, &longs, decoded64);
+
+    const min32 = std.math.minInt(i32);
+    const max32 = std.math.maxInt(i32);
+    const ints = [_]i32{ min32, max32, min32, 0, max32, -1, 1, min32, min32, max32 };
+    const encoded32 = try delta_encoder.encodeInt32(testing.allocator, &ints);
+    defer testing.allocator.free(encoded32);
+    const decoded32 = try delta_decoder.decodeInt32(testing.allocator, encoded32, ints.len);
+    defer testing.allocator.free(decoded32);
+    try testing.expectEqualSlices(i32, &ints, decoded32);
+}
+
+test "decoded entries are limited, whatever the size of the page" {
+    // 1000 repeats of one 100-byte string, in a dictionary page and in PLAIN pages, and nulls.
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    try writer.addColumn("dictionary", parquet.TypeInfo.string, .{});
+    try writer.addColumn("nulls", parquet.TypeInfo.int64, .{});
+    try writer.addColumn("plain", parquet.TypeInfo.string, .{ .encoding = .plain });
+    try writer.begin();
+    const value: [100]u8 = @splat('x');
+    for (0..1000) |_| {
+        try writer.setBytes(0, &value);
+        try writer.setBytes(2, &value);
+        try writer.addRow();
+    }
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    // Strings: 100,000 bytes and 1000 offsets of 8 bytes. Nulls: 1000 entries of 8 bytes.
+    for ([_]struct { column: usize, fits: usize }{
+        .{ .column = 0, .fits = 108_000 },
+        .{ .column = 1, .fits = 8_000 },
+        .{ .column = 2, .fits = 108_000 },
+    }) |case| {
+        for ([_]bool{ true, false }) |fits| {
+            const limit = if (fits) case.fits else case.fits - 1;
+            var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{ .limits = .{ .max_decoded_size = limit } });
+            defer reader.deinit();
+            if (fits) {
+                freeRows(testing.allocator, try reader.readRowsProjected(0, &.{case.column}));
+            } else {
+                try testing.expectError(error.AllocationLimitExceeded, reader.readRowsProjected(0, &.{case.column}));
+            }
+        }
+    }
+}
+
+test "delta-encoded strings count toward the decoded size limit" {
+    const encoders = parquet.internals.encoding;
+    const value: [100]u8 = @splat('x');
+    var values: [1000][]const u8 = undefined;
+    @memset(&values, &value);
+    const bodies = [_][]u8{
+        try encoders.delta_byte_array_encoder.encode(testing.allocator, &values),
+        try encoders.delta_length_byte_array_encoder.encode(testing.allocator, &values),
+    };
+    defer for (bodies) |body| testing.allocator.free(body);
+
+    for (bodies, [_]format.Encoding{ .delta_byte_array, .delta_length_byte_array }) |body, encoding| {
+        var writer = thrift.CompactWriter.init(testing.allocator);
+        defer writer.deinit();
+        const size: i32 = @intCast(body.len);
+        const header: format.PageHeader = .{
+            .type_ = .data_page,
+            .uncompressed_page_size = size,
+            .compressed_page_size = size,
+            .data_page_header = .{
+                .num_values = values.len,
+                .encoding = encoding,
+                .definition_level_encoding = .rle,
+                .repetition_level_encoding = .rle,
+            },
+        };
+        try header.serialize(&writer);
+        const page = try std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), body });
+        defer testing.allocator.free(page);
+
+        var path = [_][]const u8{"s"};
+        const meta: format.ColumnMetaData = .{
+            .type_ = .byte_array,
+            .encodings = &.{},
+            .path_in_schema = &path,
+            .codec = .uncompressed,
+            .num_values = values.len,
+            .total_uncompressed_size = @intCast(page.len),
+            .total_compressed_size = @intCast(page.len),
+            .data_page_offset = 0,
+        };
+        const info: format.ColumnInfo = .{
+            .element = .{ .name = "s", .type_ = .byte_array },
+            .max_def_level = 0,
+            .max_rep_level = 0,
+            .column_index = 0,
+        };
+        // 100,000 bytes and 1000 offsets of 4 bytes.
+        var leaf = try leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, .{ .limits = .{ .max_decoded_size = 104_000 } });
+        leaf.deinit(testing.allocator);
+        try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, .{ .limits = .{ .max_decoded_size = 103_999 } }));
+    }
+}
+
+test "PageIterator frees a header's statistics once when a page is rejected" {
+    var writer = thrift.CompactWriter.init(testing.allocator);
+    defer writer.deinit();
+    const header: format.PageHeader = .{
+        .type_ = .data_page,
+        .uncompressed_page_size = 4,
+        .compressed_page_size = 4,
+        .crc = 1,
+        .data_page_header = .{
+            .num_values = 1,
+            .encoding = .plain,
+            .definition_level_encoding = .rle,
+            .repetition_level_encoding = .rle,
+            .statistics = .{ .min_value = "min", .max_value = "max" },
+        },
+    };
+    try header.serialize(&writer);
+    const with_body = try std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), "body" });
+    defer testing.allocator.free(with_body);
+
+    var truncated = parquet_reader.PageIterator.init(testing.allocator, with_body[0 .. with_body.len - 1]);
+    try testing.expectError(error.InvalidPageData, truncated.next());
+    var bad_crc = parquet_reader.PageIterator.initWithOptions(testing.allocator, with_body, .{ .validate_page_checksum = true });
+    try testing.expectError(error.PageChecksumMismatch, bad_crc.next());
+}
+
+// =============================================================================
+// Codecs
+// =============================================================================
+
+test "every codec returns an error or at most the requested size on damaged input" {
+    @setEvalBranchQuota(10_000);
+    const plain = "abcabcabcabc the quick brown fox abcabcabc jumps over the lazy dog" ++ "0123456789abcdef";
+    inline for (.{ "zstd", "snappy", "gzip", "lz4", "brotli" }) |name| {
+        inline for (.{ "", "zig_" }) |prefix| {
+            if (@field(build_options, "enable_" ++ prefix ++ name)) {
+                try decompressDamaged(@field(compress, prefix ++ name), plain);
+            }
+        }
+    }
+}
+
+fn decompressDamaged(codec: type, plain: []const u8) !void {
+    const allocator = testing.allocator;
+    const good = try codec.compress(allocator, plain);
+    defer allocator.free(good);
+
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    var buf: [256]u8 = undefined;
+    for (0..6000) |round| {
+        // A damaged or cut copy of valid data, or a few random bytes.
+        const input = if (round % 2 == 0) blk: {
+            const copy = buf[0..good.len];
+            @memcpy(copy, good);
+            for (0..random.intRangeAtMost(usize, 1, 4)) |_| copy[random.uintLessThan(usize, copy.len)] = random.int(u8);
+            break :blk copy[0..random.intRangeAtMost(usize, 1, copy.len)];
+        } else blk: {
+            const bytes = buf[0..random.intRangeAtMost(usize, 1, 24)];
+            random.bytes(bytes);
+            break :blk bytes;
+        };
+        const out = codec.decompress(allocator, input, plain.len) catch continue;
+        defer allocator.free(out);
+        try testing.expect(out.len <= plain.len);
+    }
+}
+
+// =============================================================================
+// Arrow input
+// =============================================================================
+
+fn leafArray(length: i64, buffers: []?*anyopaque) parquet.ArrowArray {
+    return .{
+        .length = length,
+        .null_count = 0,
+        .offset = 0,
+        .n_buffers = @intCast(buffers.len),
+        .n_children = 0,
+        .buffers = buffers.ptr,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
+    };
+}
+
+fn leafSchema(fmt: [*:0]const u8, name: [*:0]const u8) parquet.ArrowSchema {
+    return .{
+        .format = fmt,
+        .name = name,
+        .metadata = null,
+        .flags = 0,
+        .n_children = 0,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
+    };
+}
+
+test "a list value out of range fails the write without freeing unset rows" {
+    var values = [_]u64{ 1, 2, 1 << 63, 4 };
+    var offsets = [_]i32{ 0, 2, 3, 4 };
+    var child_buffers = [_]?*anyopaque{ null, &values };
+    var child = leafArray(values.len, &child_buffers);
+    var children = [_]*parquet.ArrowArray{&child};
+    var buffers = [_]?*anyopaque{ null, &offsets };
+    var array = leafArray(3, &buffers);
+    array.n_children = 1;
+    array.children = &children;
+
+    var child_schema = leafSchema("L", "element");
+    var schema_children = [_]*parquet.ArrowSchema{&child_schema};
+    var schema = leafSchema("+l", "l");
+    schema.n_children = 1;
+    schema.children = &schema_children;
+
+    var root_children = [_]*parquet.ArrowSchema{&schema};
+    var root = leafSchema("+s", "");
+    root.n_children = 1;
+    root.children = &root_children;
+    const columns = try parquet.importSchemaFromArrow(testing.allocator, &root);
+    defer parquet.freeImportedColumnDefs(testing.allocator, columns);
+
+    var writer = try parquet.writeToBuffer(testing.allocator, columns);
+    defer writer.deinit();
+    try testing.expectError(error.IntegerOverflow, parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array}, &.{schema}));
+}
+
+test "nested large lists are read with 64-bit offsets" {
+    // Rows [[1, 2], [3]] and [[4, 5, 6]] of list<large_list<int32>>.
+    var values = [_]i32{ 1, 2, 3, 4, 5, 6 };
+    var inner_offsets = [_]i64{ 0, 2, 3, 6 };
+    var outer_offsets = [_]i32{ 0, 2, 3 };
+    var leaf_buffers = [_]?*anyopaque{ null, &values };
+    var leaf = leafArray(values.len, &leaf_buffers);
+    var inner_children = [_]*parquet.ArrowArray{&leaf};
+    var inner_buffers = [_]?*anyopaque{ null, &inner_offsets };
+    var inner = leafArray(3, &inner_buffers);
+    inner.n_children = 1;
+    inner.children = &inner_children;
+    var outer_children = [_]*parquet.ArrowArray{&inner};
+    var outer_buffers = [_]?*anyopaque{ null, &outer_offsets };
+    var outer = leafArray(2, &outer_buffers);
+    outer.n_children = 1;
+    outer.children = &outer_children;
+
+    var leaf_schema = leafSchema("i", "element");
+    var inner_schema_children = [_]*parquet.ArrowSchema{&leaf_schema};
+    var inner_schema = leafSchema("+L", "element");
+    inner_schema.n_children = 1;
+    inner_schema.children = &inner_schema_children;
+    var outer_schema_children = [_]*parquet.ArrowSchema{&inner_schema};
+    var outer_schema = leafSchema("+l", "l");
+    outer_schema.n_children = 1;
+    outer_schema.children = &outer_schema_children;
+    var root_children = [_]*parquet.ArrowSchema{&outer_schema};
+    var root = leafSchema("+s", "");
+    root.n_children = 1;
+    root.children = &root_children;
+
+    const columns = try parquet.importSchemaFromArrow(testing.allocator, &root);
+    defer parquet.freeImportedColumnDefs(testing.allocator, columns);
+    var writer = try parquet.writeToBuffer(testing.allocator, columns);
+    defer writer.deinit();
+    try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{outer}, &.{outer_schema});
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(testing.allocator, rows);
+    try testing.expectEqual(2, rows.len);
+    const first = rows[0].values[0].list_val;
+    try testing.expectEqual(2, first.len);
+    try testing.expectEqual(2, first[0].list_val[1].int32_val);
+    try testing.expectEqual(3, first[1].list_val[0].int32_val);
+    const second = rows[1].values[0].list_val;
+    try testing.expectEqual(1, second.len);
+    try testing.expectEqual(3, second[0].list_val.len);
+    try testing.expectEqual(6, second[0].list_val[2].int32_val);
+}
+
+// =============================================================================
+// Written values
+// =============================================================================
+
+test "a row rejected by addRow leaves nothing behind" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    try writer.addColumn("a", parquet.TypeInfo.int32, .{});
+    try writer.addColumn("b", parquet.TypeInfo.int32.asRequired(), .{});
+    try writer.begin();
+    try writer.setInt32(0, 1);
+    try testing.expectError(error.InvalidArgument, writer.addRow());
+    // The rejected row stays current and can be completed.
+    try writer.setInt32(1, 2);
+    try writer.addRow();
+    try writer.setInt32(0, 3);
+    try writer.setInt32(1, 4);
+    try writer.addRow();
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(testing.allocator, rows);
+    try testing.expectEqual(2, rows.len);
+    for (rows, 0..) |row, r| for (row.values, 0..) |value, c| {
+        try testing.expectEqual(@as(i32, @intCast(r * 2 + c + 1)), value.int32_val);
+    };
+}
+
+test "flush keeps the bytes of a row that is not added yet" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    const element = try writer.allocSchemaNode(.{ .byte_array = .{} });
+    const list = try writer.allocSchemaNode(.{ .list = element });
+    try writer.addColumn("s", parquet.TypeInfo.string, .{});
+    try writer.addColumnNested("l", list, .{});
+    try writer.begin();
+    try writer.setBytes(0, "first");
+    try writer.addRow();
+
+    try writer.setBytes(0, "pending");
+    try writer.beginList(1);
+    try writer.appendNestedBytes(1, "item");
+    try writer.flush();
+    // New bytes would reuse the memory of the pending ones, had it been released.
+    try writer.appendNestedBytes(1, "XXXXXXXXXXXXXXXXXXXXXXXX");
+    try writer.endList(1);
+    try writer.addRow();
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    try testing.expectEqual(2, reader.getNumRowGroups());
+    const rows = try reader.readAllRows(1);
+    defer freeRows(testing.allocator, rows);
+    try testing.expectEqualStrings("pending", rows[0].values[0].bytes_val);
+    try testing.expectEqualStrings("item", rows[0].values[1].list_val[0].bytes_val);
+}
+
+test "a list after a longer sibling list starts at its own row" {
+    // list<struct<x: list<int32>, y: list<int32>>>, and the same with a map in place of x.
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    const int = try writer.allocSchemaNode(.{ .int32 = .{} });
+    const ints = try writer.allocSchemaNode(.{ .list = int });
+    const map = try writer.allocSchemaNode(.{ .map = .{ .key = int, .value = int } });
+    for ([_]*const SchemaNode{ ints, map }, [_][]const u8{ "lists", "maps" }) |x, name| {
+        const fields = try writer.allocSchemaFields(2);
+        fields[0] = .{ .name = "x", .node = x };
+        fields[1] = .{ .name = "y", .node = ints };
+        const item = try writer.allocSchemaNode(.{ .struct_ = .{ .fields = fields } });
+        try writer.addColumnNested(name, try writer.allocSchemaNode(.{ .list = item }), .{});
+    }
+    try writer.begin();
+    const one: Value = .{ .int32_val = 1 };
+    const pair: Value = .{ .list_val = &.{ one, one } };
+    const pair_map: Value = .{ .map_val = &.{ .{ .key = one, .value = one }, .{ .key = one, .value = one } } };
+    const rows_written = 3;
+    var ys: [rows_written][1]Value = undefined;
+    for (&ys, 0..) |*y, i| {
+        y.* = .{.{ .int32_val = @intCast(i) }};
+        for ([_]Value{ pair, pair_map }, 0..) |x, column| {
+            try writer.beginList(column);
+            try writer.beginStruct(column);
+            try writer.setStructField(column, 0, x);
+            try writer.setStructField(column, 1, .{ .list_val = y });
+            try writer.endStruct(column);
+            try writer.endList(column);
+        }
+        try writer.addRow();
+    }
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(testing.allocator, rows);
+    try testing.expectEqual(rows_written, rows.len);
+    for (rows, 0..) |row, i| for (row.values) |column| {
+        try testing.expectEqual(1, column.list_val.len);
+        const y = column.list_val[0].struct_val[1].value.list_val;
+        try testing.expectEqual(1, y.len);
+        try testing.expectEqual(@as(i32, @intCast(i)), y[0].int32_val);
+    };
+}
+
+test "a geometry column's CRS is copied when the column is added" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    var crs = "EPSG:4326".*;
+    var info = parquet.TypeInfo.geometry;
+    info.logical = .{ .geometry = .{ .crs = &crs } };
+    try writer.addColumn("g", info, .{});
+    @memset(&crs, 'X');
+    try writer.begin();
+    try writer.setNull(0);
+    try writer.addRow();
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    try testing.expectEqualStrings("EPSG:4326", reader.getSchema()[1].logical_type.?.geometry.crs.?);
+}
+
+test "WKB collections nested past the limit are an error" {
+    const collection = [_]u8{ 1, 7, 0, 0, 0, 1, 0, 0, 0 };
+    const point = [_]u8{ 1, 1, 0, 0, 0 } ++ @as([16]u8, @splat(0));
+    for ([_]usize{ 32, 33, 200_000 }) |depth| {
+        const value = try testing.allocator.alloc(u8, depth * collection.len + point.len);
+        defer testing.allocator.free(value);
+        for (0..depth) |i| value[i * collection.len ..][0..collection.len].* = collection;
+        value[depth * collection.len ..][0..point.len].* = point;
+
+        var bounder = wkb.WkbGeometryBounder.init(testing.allocator);
+        defer bounder.deinit();
+        if (depth <= 32) {
+            try bounder.mergeGeometry(value);
+        } else {
+            try testing.expectError(error.NestingTooDeep, bounder.mergeGeometry(value));
+        }
+    }
+}
+
+test "Uuid.parse rejects digits in place of hyphens" {
+    const Uuid = parquet.types.Uuid;
+    try testing.expectError(error.InvalidUuidFormat, Uuid.parse("0123456789abcdef0123456789abcdef0123"));
+    const uuid = try Uuid.parse("01234567-89ab-cdef-0123-456789abcdef");
+    try testing.expectEqual(0xef, uuid.bytes[15]);
+}

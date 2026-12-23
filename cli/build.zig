@@ -59,6 +59,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    integration_test_mod.addImport("parquet", parquet_dep.module("parquet"));
     const integration_tests = b.addTest(.{
         .root_module = integration_test_mod,
     });

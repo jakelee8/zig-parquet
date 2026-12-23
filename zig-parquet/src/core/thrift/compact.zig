@@ -174,6 +174,8 @@ pub const CompactReader = struct {
         // Every element takes at least one byte, so a list cannot hold more elements than
         // there are bytes left. Callers allocate `size` elements before reading them.
         if (size > self.data.len - self.pos) return error.ListTooLong;
+        // `stop` is not a value type and takes no bytes, so such a list would break the bound.
+        if (size > 0 and element_type == .stop) return error.InvalidListType;
 
         return .{ .element_type = element_type, .size = size };
     }
@@ -241,6 +243,8 @@ pub const CompactReader = struct {
                 // Mask to 4 bits: (0-15) always fits in u4
                 const key_type = std.enums.fromInt(Type, @as(u4, @truncate((types >> 4) & 0x0F))) orelse return error.InvalidFieldType;
                 const val_type = std.enums.fromInt(Type, @as(u4, @truncate(types & 0x0F))) orelse return error.InvalidFieldType;
+                // `stop` takes no bytes, so entries of it would break the bound above.
+                if (key_type == .stop or val_type == .stop) return error.InvalidFieldType;
                 for (0..safe.castTo(usize, size) catch return error.IntegerOverflow) |_| {
                     try self.skipElement(key_type, depth + 1);
                     try self.skipElement(val_type, depth + 1);

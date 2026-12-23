@@ -114,6 +114,7 @@ pub const PageIndexReader = struct {
         // blob, pull it in one go, then parse each from its local offset.
         var span_lo: ?u64 = null;
         var span_hi: u64 = 0;
+        var blob_bytes: u64 = 0;
         for (rg.columns) |*chunk| {
             const off_opt = switch (kind) {
                 .offset => chunk.offset_index_offset,
@@ -131,6 +132,7 @@ pub const PageIndexReader = struct {
             const end = std.math.add(u64, o, l) catch return error.IntegerOverflow;
             span_lo = if (span_lo) |s| @min(s, o) else o;
             if (end > span_hi) span_hi = end;
+            blob_bytes = std.math.add(u64, blob_bytes, l) catch return error.IntegerOverflow;
         }
 
         if (span_lo == null) {
@@ -140,7 +142,9 @@ pub const PageIndexReader = struct {
         }
 
         // The blobs must lie in the file; the span is allocated before it is read.
-        if (span_hi > self.source.size()) return error.InvalidPageIndex;
+        // Each chunk has a blob of its own, so together they are no larger than the file. More
+        // means that chunks share blobs, and each copy would be parsed and kept.
+        if (span_hi > self.source.size() or blob_bytes > self.source.size()) return error.InvalidPageIndex;
         const total_len_u64 = span_hi - span_lo.?;
         const total_len = safe.castTo(usize, total_len_u64) catch return error.IntegerOverflow;
         const buffer = try self.allocator.alloc(u8, total_len);
@@ -185,6 +189,9 @@ pub const PageIndexReader = struct {
         if (offset < 0 or length < 0) return error.InvalidPageIndex;
         const o: u64 = @intCast(offset);
         const len = safe.castTo(usize, @as(u64, @intCast(length))) catch return error.IntegerOverflow;
+        // The blob must lie in the file; it is allocated before it is read.
+        const source_size = self.source.size();
+        if (o > source_size or len > source_size - o) return error.InvalidPageIndex;
 
         const buffer = try self.allocator.alloc(u8, len);
         errdefer self.allocator.free(buffer);

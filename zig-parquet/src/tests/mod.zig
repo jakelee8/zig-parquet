@@ -41,4 +41,5 @@ test {
     _ = @import("writer_page_index_test.zig");
     _ = @import("writer_options_test.zig");
     _ = @import("corrupt_read_test.zig");
+    _ = @import("malformed_input_test.zig");
 }
