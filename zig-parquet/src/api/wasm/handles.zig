@@ -170,10 +170,13 @@ pub const ReaderHandle = struct {
         return handle;
     }
 
+    /// Takes ownership of `cb_reader`, also on error.
     pub fn openCallbacks(cb_reader: *CallbackReader) !*ReaderHandle {
         const allocator = backing_allocator;
+        errdefer allocator.destroy(cb_reader);
 
-        const info = parquet_reader.parseFooter(allocator, cb_reader.reader()) catch |e| return e;
+        const info = try parquet_reader.parseFooter(allocator, cb_reader.reader());
+        errdefer info.arena.deinit();
 
         const handle = try allocator.create(ReaderHandle);
         handle.* = .{

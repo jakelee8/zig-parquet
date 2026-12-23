@@ -194,6 +194,11 @@ int zp_reader_get_schema(zp_reader_t handle,
 /**
  * Read a row group as Arrow arrays.
  *
+ * Fails with ZP_ERROR_INVALID_DATA for a page above 128 MiB, a dictionary
+ * above 64 MiB, or a column that decodes to more than 4 GiB (1 GiB on
+ * 32-bit targets). Read such a row group with a stream, whose options set
+ * the page and column limits and the rows per batch.
+ *
  * @param handle       Reader handle.
  * @param rg_index     Row group index (0-based).
  * @param col_indices  Column indices to read, or NULL for all columns.
@@ -309,9 +314,11 @@ typedef struct zp_stream_options {
     int threads;            /* decoding threads, including the caller's; 0, 1: one */
     int read_ahead;         /* row groups decoded ahead; needs threads >= 2 */
     int64_t max_page_size;  /* largest decompressed page in bytes; 0: 128 MiB */
+    int64_t max_decoded_size; /* largest decoded data held for one column in
+                                 bytes; 0: 4 GiB (1 GiB on 32-bit targets) */
 } zp_stream_options;
 
-#define ZP_STREAM_OPTIONS_INIT { sizeof(zp_stream_options), 0, NULL, 0, NULL, 0, 0, 0, 0, 0 }
+#define ZP_STREAM_OPTIONS_INIT { sizeof(zp_stream_options), 0, NULL, 0, NULL, 0, 0, 0, 0, 0, 0 }
 
 /**
  * Like zp_reader_get_stream(), configured by options (NULL: the defaults).
@@ -340,6 +347,11 @@ typedef struct zp_stream_options {
  * between batches, and an error in a row group is returned by the first
  * batch that takes rows from it. WASM builds decode on the calling thread
  * and ignore threads and read_ahead.
+ *
+ * A page above max_page_size, or a column with more than max_decoded_size
+ * bytes of decoded data held, fails with ZP_ERROR_INVALID_DATA. With
+ * batch_rows > 0 and read_ahead 0, a column holds the entries of one batch
+ * and one page; otherwise it holds whole row groups.
  *
  * The stream copies what it needs from options.
  *
@@ -477,6 +489,11 @@ void zp_writer_free(zp_writer_t handle);
  * are valid until the next read_row_group, read_row_group_projected,
  * next_all or close call. next_all frees the rows of the current row
  * group when it moves to the next one, so copy the values you keep.
+ *
+ * A row group is decoded whole. Reading one fails with
+ * ZP_ERROR_INVALID_DATA above the limits of zp_reader_read_row_group(), or
+ * when it has more than 256 Mi values (rows times columns read). Read
+ * fewer columns with read_row_group_projected, or use an Arrow stream.
  * ======================================================================== */
 
 #define ZP_ROW_END          11  /* Returned by next() when no more rows */

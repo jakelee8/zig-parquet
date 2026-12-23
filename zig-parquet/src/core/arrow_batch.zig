@@ -833,9 +833,8 @@ pub const RowGroupOptions = struct {
     /// `parallel`. Then `allocator` and the source must allow concurrent use. Null decodes
     /// them one after another on the calling thread.
     io: ?std.Io = null,
-    /// Largest decompressed page (default 128 MiB) and dictionary (64 MiB) accepted; larger
-    /// ones return `error.AllocationLimitExceeded`. Their sizes come from the file and are
-    /// allocated before the data is decoded.
+    /// Largest decompressed page (default 128 MiB), dictionary (64 MiB) and decoded column
+    /// (4 GiB) accepted; larger ones return `error.AllocationLimitExceeded`.
     limits: parquet_reader.AllocationLimits = .{},
 };
 
@@ -938,9 +937,10 @@ pub const BatchOptions = struct {
     /// take, while the caller consumes earlier batches; see `ArrowBatchReader`. 0 decodes
     /// pages as batches need them.
     read_ahead: usize = 0,
-    /// Largest decompressed page (default 128 MiB) and dictionary (64 MiB) accepted; larger
-    /// ones return `error.AllocationLimitExceeded`. Their sizes come from the file and are
-    /// allocated before the data is decoded.
+    /// Largest decompressed page (default 128 MiB), dictionary (64 MiB) and decoded entries
+    /// held for a column (4 GiB) accepted; larger ones return `error.AllocationLimitExceeded`.
+    /// `batch_rows` bounds the entries held: those of one batch and one page. With it null, or
+    /// with `read_ahead`, whole row groups are held.
     limits: parquet_reader.AllocationLimits = .{},
 };
 
@@ -1400,8 +1400,8 @@ pub const ArrowBatchReader = struct {
     };
 
     /// Decodes leaf `k` of a `RowGroupJob` into its pieces. The row count comes from the
-    /// footer, so the list of pieces grows with the rows decoded, and a column with fewer rows
-    /// returns `error.InvalidRowCount`.
+    /// footer, so the list of pieces grows with the rows decoded, and a column with another
+    /// number of rows returns `error.InvalidRowCount`.
     const LeafPiecesTask = struct {
         job: *const RowGroupJob,
         sizes: PieceSizes,
@@ -1426,6 +1426,9 @@ pub const ArrowBatchReader = struct {
                 out.appendAssumeCapacity(leaf);
                 if (rowCount(&leaf) != n) return error.InvalidRowCount;
             }
+            var rest = cursor.next(1) catch |e| return asErrorOf(ReaderError, e);
+            defer rest.deinit(allocator);
+            if (rowCount(&rest) != 0) return error.InvalidRowCount;
             self.pieces[k] = try out.toOwnedSlice(allocator);
         }
 

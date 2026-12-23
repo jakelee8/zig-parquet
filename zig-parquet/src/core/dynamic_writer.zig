@@ -350,6 +350,9 @@ pub const DynamicWriter = struct {
         }) catch return error.OutOfMemory;
     }
 
+    /// Adds a nested column. `node`, the nodes under it and their strings (field names, CRS)
+    /// must stay valid until `close`; `allocSchemaNode`, `allocSchemaFields` and
+    /// `dupeSchemaName` allocate them for that long.
     pub fn addColumnNested(self: *DynamicWriter, name: []const u8, node: *const SchemaNode, opts: ColumnProperties) DynamicWriterError!void {
         if (self.began) return error.InvalidState;
         for (self.pending_columns.items) |col| {

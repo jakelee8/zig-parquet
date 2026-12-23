@@ -638,7 +638,7 @@ test "C ABI: reader get_stream iterates row groups" {
 const StreamOptions = @import("../api/stream_options.zig").StreamOptions;
 
 /// Stream options with the given fields; the others keep their defaults.
-fn streamOptions(fields: struct { cols: ?[]const c_int = null, row_groups: ?[]const c_int = null, batch_rows: i64 = 0, flags: u32 = 0, threads: c_int = 0, read_ahead: c_int = 0, max_page_size: i64 = 0 }) StreamOptions {
+fn streamOptions(fields: struct { cols: ?[]const c_int = null, row_groups: ?[]const c_int = null, batch_rows: i64 = 0, flags: u32 = 0, threads: c_int = 0, read_ahead: c_int = 0, max_page_size: i64 = 0, max_decoded_size: i64 = 0 }) StreamOptions {
     return .{
         .size = @sizeOf(StreamOptions),
         .flags = fields.flags,
@@ -650,6 +650,7 @@ fn streamOptions(fields: struct { cols: ?[]const c_int = null, row_groups: ?[]co
         .threads = fields.threads,
         .read_ahead = fields.read_ahead,
         .max_page_size = fields.max_page_size,
+        .max_decoded_size = fields.max_decoded_size,
     };
 }
 
@@ -841,6 +842,31 @@ test "C ABI: stream with options reads the selected row groups in the given orde
         try std.testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &end));
         try std.testing.expect(end.release == null);
     }
+}
+
+test "C ABI: a stream refuses columns above max_decoded_size" {
+    const allocator = std.testing.allocator;
+    const buf = try createTestParquetBuffer(allocator);
+    defer allocator.free(buf);
+
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    defer c_reader.zp_reader_close(handle);
+
+    // The five INT32 ids take 20 bytes.
+    for ([_]i64{ 0, 20, 19 }) |limit| {
+        const options = streamOptions(.{ .cols = &.{0}, .max_decoded_size = limit });
+        var stream: ArrowArrayStream = undefined;
+        try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
+        defer stream.release.?(&stream);
+        var batch: ArrowArray = undefined;
+        const rc = stream.get_next.?(&stream, &batch);
+        try std.testing.expectEqual(limit == 19, rc != 0);
+        if (rc == 0) batch.doRelease();
+    }
+    const negative = streamOptions(.{ .max_decoded_size = -1 });
+    var stream: ArrowArrayStream = undefined;
+    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, c_reader.zp_reader_get_stream_with_options(handle, &negative, &stream));
 }
 
 test "C ABI: stream get_last_error returns null when no error" {

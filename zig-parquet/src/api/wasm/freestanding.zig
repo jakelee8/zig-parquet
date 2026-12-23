@@ -240,8 +240,7 @@ export fn zp_reader_open_host(ctx: u32) i32 {
     };
 
     const handle = ReaderHandle.openCallbacks(cb) catch |e| {
-        allocator.destroy(cb);
-        allocator.destroy(host_ctx);
+        allocator.destroy(host_ctx); // openCallbacks freed `cb`
         return -err.mapError(e);
     };
 

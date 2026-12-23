@@ -893,6 +893,11 @@ const Builder = struct {
         if (entries *| width +| data > self.max_bytes) return error.AllocationLimitExceeded;
     }
 
+    /// The bytes of byte-array data that `checkSize` accepts with `entries` entries.
+    fn bytesLeft(self: *const Builder, entries: usize) usize {
+        return self.max_bytes -| entries *| self.offsetWidth() -| self.values.items.len;
+    }
+
     /// Marks `n` more entries valid. Requires `reserve(n)`.
     fn validRun(self: *Builder, n: usize) void {
         const need = bitBytes(self.length + n) - self.validity.items.len;
@@ -1391,7 +1396,11 @@ const ChunkDecoder = struct {
                     if (data.len < bitBytes(non_null)) return error.EndOfData;
                     appendBits(b, lv, n, PlainBits{ .data = data });
                 },
-                .bytes => try appendBytesPlain(b, lv, n, data),
+                .bytes => {
+                    // Each value's bytes follow its 4-byte length.
+                    try b.checkSize(b.length + n, data.len -| non_null *| 4);
+                    try appendBytesPlain(b, lv, n, data);
+                },
                 .fixed => |w| {
                     if (self.physical == .int96) {
                         const dense = try self.int96ToNanos(data, non_null);
@@ -1434,7 +1443,13 @@ const ChunkDecoder = struct {
             },
             .delta_byte_array => {
                 if (self.physical != .byte_array and self.physical != .fixed_len_byte_array) return error.UnsupportedEncoding;
-                var result = delta_byte_array.decode(self.allocator, data, non_null) catch |e| return mapEncodingError(e);
+                // The decoder allocates every value, which can repeat the one before it.
+                const left = if (b.kind == .bytes) b.bytesLeft(b.length + n) else std.math.maxInt(usize);
+                const max_bytes = @min(left, delta_byte_array.max_decoded_bytes);
+                var result = delta_byte_array.decodeLimited(self.allocator, data, non_null, max_bytes) catch |e| switch (e) {
+                    error.OutputTooLarge => return error.AllocationLimitExceeded,
+                    else => return mapEncodingError(e),
+                };
                 defer result.deinit();
                 try self.appendByteValues(b, lv, n, non_null, result.values);
             },
@@ -1454,7 +1469,12 @@ const ChunkDecoder = struct {
     fn appendByteValues(self: *ChunkDecoder, b: *Builder, levels: ?[]const Level, n: usize, non_null: usize, values: []const []const u8) !void {
         if (values.len < non_null) return error.EndOfData;
         switch (b.kind) {
-            .bytes => try appendBytesList(b, levels, n, values),
+            .bytes => {
+                var total: usize = 0;
+                for (values[0..non_null]) |v| total +|= v.len;
+                try b.checkSize(b.length + n, total);
+                try appendBytesList(b, levels, n, values);
+            },
             .fixed => |w| {
                 if (self.physical != .fixed_len_byte_array) return error.UnsupportedEncoding;
                 const dense = try self.scratchBuffer(try mulSize(non_null, w));

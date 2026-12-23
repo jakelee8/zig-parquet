@@ -49,6 +49,12 @@ jobs:
         working-directory: zig-parquet
         run: zig build wasm-smoke
 
+      - name: WASM failed-open test
+        working-directory: zig-parquet
+        run: |
+          zig build -Dwasm_freestanding
+          deno run --allow-read src/tests/wasm_failed_open.ts zig-out/bin/parquet_freestanding.wasm
+
       - name: Build examples
         run: make examples
 

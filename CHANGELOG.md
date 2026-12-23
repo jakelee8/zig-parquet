@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Breaking changes
 - A column whose number of rows differs from its row group's returns `error.InvalidRowCount` in the row API, `readColumns` and batches with `read_ahead`. Before, the row API filled missing rows with nulls and dropped extra ones.
-- Reads refuse a column that decodes to more than 4 GiB (1 GiB on 32-bit targets) held at once, and row reads refuse more than 128 Mi rows per row group, with `error.AllocationLimitExceeded`. Raise the limits with `.limits`: `max_decoded_size` and `max_rows`.
+- Reads refuse a column that decodes to more than 4 GiB (1 GiB on 32-bit targets) held at once, and row reads refuse more than 256 Mi values (rows times columns) per row group, with `error.AllocationLimitExceeded`. Raise the limits with `.limits`: `max_decoded_size` and `max_row_values`. C and WASM streams take `max_decoded_size` in `zp_stream_options`; the C and WASM row readers have the default limits.
 - Arrow export ignores a logical or converted type that the Parquet format does not allow on the column's physical type, and exports the physical type.
 - `pqi` prints control characters and invalid UTF-8 in file text as escapes (`\n`, `\u001b`, `\xff`); `pqi cat --json` replaces invalid UTF-8 with U+FFFD.
 
@@ -18,6 +18,8 @@ All notable changes to this project will be documented in this file.
 - `SchemaNode.buildFromElements` reads a repeated group with several fields as the list's element.
 - `Uuid.parse` compiles.
 - `pqi stats` crashed on files with nested columns.
+- A dictionary page shorter than its value count returns `error.EndOfData`; it returned `error.OutOfMemory`.
+- `zp_row_reader_open_file` leaked an allocation when the file could not be opened.
 
 ### Security
 - Memory errors: the C and WASM row readers freed uninitialised column names; the C codecs freed the output twice on corrupt data (`c-only` and `c-<codec>` builds); the WASM row readers freed the callback adapter twice when an open failed; the Arrow list and map writers freed unset rows after a value out of range; `PageIterator` freed page statistics twice; Arrow export could describe more data than a buffer holds.

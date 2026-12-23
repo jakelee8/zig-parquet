@@ -35,9 +35,15 @@ pub const Error = error{
 /// N^2 / 2 bytes.
 pub const max_decoded_bytes: usize = 256 * 1024 * 1024;
 
-/// Decode DELTA_BYTE_ARRAY encoded strings
-/// Returns `error.InvalidValueCount` when the data declares more than `max_values` values.
+/// `decodeLimited` with `max_decoded_bytes`.
 pub fn decode(allocator: std.mem.Allocator, data: []const u8, max_values: usize) Error!DecodeResult {
+    return decodeLimited(allocator, data, max_values, max_decoded_bytes);
+}
+
+/// Decode DELTA_BYTE_ARRAY encoded strings
+/// Returns `error.InvalidValueCount` when the data declares more than `max_values` values, and
+/// `error.OutputTooLarge` when the values take more than `max_bytes` bytes.
+pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values: usize, max_bytes: usize) Error!DecodeResult {
     if (data.len == 0) {
         return .{
             .values = &[_][]const u8{},
@@ -113,7 +119,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8, max_values: usize)
         // Allocate space for this value
         const value_len = prefix_length + suffix_length;
         decoded_bytes += value_len;
-        if (decoded_bytes > max_decoded_bytes) return error.OutputTooLarge;
+        if (decoded_bytes > max_bytes) return error.OutputTooLarge;
         const value = allocator.alloc(u8, value_len) catch return error.OutOfMemory;
         errdefer allocator.free(value);
         

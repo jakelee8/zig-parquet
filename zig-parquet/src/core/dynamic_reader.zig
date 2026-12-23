@@ -59,8 +59,8 @@ pub const DynamicReaderOptions = struct {
     /// after another on the calling thread.
     io: ?std.Io = null,
     /// Largest decompressed page (default 128 MiB), dictionary (64 MiB), decoded column
-    /// (4 GiB) and number of rows (128 Mi) accepted by a row read; larger ones return
-    /// `error.AllocationLimitExceeded`.
+    /// (4 GiB) and number of values, rows times columns (256 Mi), accepted by a row read;
+    /// larger ones return `error.AllocationLimitExceeded`.
     limits: parquet_reader.AllocationLimits = .{},
 };
 
@@ -473,7 +473,6 @@ pub const DynamicReader = struct {
         // Ranges that overlap (from a damaged page index) can count more rows than the row
         // group holds; the rows are allocated from this count.
         if (num_rows > rg_rows) return error.InvalidPageIndex;
-        if (num_rows > self.limits.max_rows) return error.AllocationLimitExceeded;
 
         if (num_rows == 0 or num_leaf_columns == 0) {
             return try self.allocator.alloc(Row, 0);
@@ -508,6 +507,8 @@ pub const DynamicReader = struct {
         };
         defer if (col_indices == null) self.allocator.free(output_indices);
         const num_out = output_indices.len;
+        // Rows without columns take memory too.
+        if (num_rows *| @max(num_out, 1) > self.limits.max_row_values) return error.AllocationLimitExceeded;
         if (num_out == 0) {
             // No column shows whether the row count holds: check it against the first leaf.
             var rl = try self.decodeRowLeaf(0, src, true);

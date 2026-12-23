@@ -431,9 +431,13 @@ pub const RowReaderHandle = struct {
         const io = cIo();
         const fr = try allocator.create(FileReader);
 
-        const file = std.Io.Dir.cwd().openFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
+        const file = std.Io.Dir.cwd().openFile(io, std.mem.span(path), .{}) catch {
+            allocator.destroy(fr);
+            return error.InputOutput;
+        };
         fr.* = FileReader.init(file, io) catch |e| {
             file.close(io);
+            allocator.destroy(fr);
             return e;
         };
 

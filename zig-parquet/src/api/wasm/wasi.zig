@@ -114,8 +114,7 @@ export fn zp_reader_open_callbacks(
     };
 
     const handle = ReaderHandle.openCallbacks(cb_reader) catch |e| {
-        allocator.destroy(cb_reader);
-        allocator.destroy(adapter);
+        allocator.destroy(adapter); // openCallbacks freed `cb_reader`
         return err.mapError(e);
     };
     out.* = @ptrCast(handle);
