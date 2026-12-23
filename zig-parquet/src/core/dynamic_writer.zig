@@ -612,8 +612,8 @@ pub const DynamicWriter = struct {
         if (col >= self.num_columns) return error.InvalidArgument;
         // `addRow` checks nested columns, whose values can also come from the builders.
         if (self.column_types[col].toPhysicalType()) |physical| {
-            if (if (val == .null_val) self.column_required[col] else !leafFits(physical, self.column_type_lengths[col], val))
-                return error.InvalidArgument;
+            const fits = if (val == .null_val) !self.column_required[col] else leafFits(physical, self.column_type_lengths[col], val);
+            if (!fits) return error.InvalidArgument;
         }
         self.current_row[col] = val;
         self.row_set[col] = true;
@@ -628,7 +628,7 @@ pub const DynamicWriter = struct {
             .float => val == .float_val,
             .double => val == .double_val,
             .byte_array => if (val.asBytes()) |b| b.len <= std.math.maxInt(i32) else false,
-            .fixed_len_byte_array => if (val.asBytes()) |b| type_length != null and b.len == type_length.? else false,
+            .fixed_len_byte_array => if (val.asBytes()) |b| std.math.cast(i32, b.len) == type_length else false,
             .int96 => false,
         };
     }

@@ -20,9 +20,53 @@ const build_options = @import("build_options");
 
 const Optional = types.Optional;
 
-/// Maps the values of a dictionary under construction to their indices.
-pub fn DictMap(comptime K: type) type {
-    return std.HashMap(K, u32, DictHashContext(K), std.hash_map.default_max_load_percentage);
+/// The distinct values of a column chunk in the order they first appear, and the index of the
+/// entry of each value.
+pub fn DictBuilder(comptime K: type) type {
+    return struct {
+        indices: std.ArrayList(u32),
+        entries: std.ArrayList(K) = .empty,
+        /// Size of the PLAIN-encoded entries.
+        bytes: usize = 0,
+        index_of: std.HashMap(K, u32, DictHashContext(K), std.hash_map.default_max_load_percentage),
+
+        const Self = @This();
+
+        pub fn init(allocator: std.mem.Allocator, num_values: usize) error{OutOfMemory}!Self {
+            const indices: std.ArrayList(u32) = try .initCapacity(allocator, num_values);
+            return .{ .indices = indices, .index_of = .initContext(allocator, .init(indices.items.ptr)) };
+        }
+
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            self.indices.deinit(allocator);
+            self.entries.deinit(allocator);
+            self.index_of.deinit();
+        }
+
+        /// Adds the next value, of at most the `num_values` of `init`. Returns false when the
+        /// entries exceed `size_limit` bytes; the dictionary is then incomplete.
+        pub fn add(self: *Self, allocator: std.mem.Allocator, value: K, size_limit: ?usize) ColumnWriteError!bool {
+            const is_bytes = K == []const u8;
+            if (is_bytes and value.len > std.math.maxInt(i32)) return error.ValueTooLarge;
+            const entry = try self.index_of.getOrPut(value);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = try safe.castTo(u32, self.entries.items.len);
+                try self.entries.append(allocator, value);
+                self.bytes += if (is_bytes) 4 + value.len else @sizeOf(K);
+                if (size_limit) |limit| if (self.bytes > limit) return false;
+            }
+            self.indices.appendAssumeCapacity(entry.value_ptr.*);
+            return true;
+        }
+
+        /// Whether more than the share `threshold` of the first `count` values is distinct.
+        /// Fewer than 1024 values do not tell.
+        pub fn exceedsCardinality(self: *const Self, threshold: ?f32, count: usize) bool {
+            if (threshold == null or count < 1024) return false;
+            const ratio = @as(f32, @floatFromInt(self.entries.items.len)) / @as(f32, @floatFromInt(count));
+            return ratio > threshold.?;
+        }
+    };
 }
 
 /// Hash context for dictionary keys. Values can come from untrusted input, so the hash is keyed:
@@ -191,38 +235,17 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
     errdefer if (stats) |s| freeStatistics(allocator, s);
 
     // Build dictionary from non-null values
-    var dict_values: std.ArrayListUnmanaged(T) = .empty;
-    defer dict_values.deinit(allocator);
-
     var non_null_count: usize = 0;
     for (values) |v| {
         if (v != .null_value) non_null_count += 1;
     }
+    var dict = try DictBuilder(T).init(allocator, non_null_count);
+    defer dict.deinit(allocator);
 
-    var indices = allocator.alloc(u32, non_null_count) catch return error.OutOfMemory;
-    defer allocator.free(indices);
-    var unique_map = DictMap(T).initContext(allocator, .init(indices.ptr));
-    defer unique_map.deinit();
-
-    var idx: usize = 0;
-    var dict_bytes: usize = 0;
-    // The dictionary is given up as soon as it exceeds a limit.
     const within_limits = for (values) |v| {
         if (v == .null_value) continue;
-        const val = v.value;
-        const entry = unique_map.getOrPut(val) catch return error.OutOfMemory;
-        if (!entry.found_existing) {
-            entry.value_ptr.* = try safe.castTo(u32, dict_values.items.len);
-            dict_values.append(allocator, val) catch return error.OutOfMemory;
-            dict_bytes += @sizeOf(T);
-            if (dictionary_size_limit) |limit| if (dict_bytes > limit) break false;
-        }
-        indices[idx] = entry.value_ptr.*;
-        idx += 1;
-        if (dictionary_cardinality_threshold) |threshold| if (idx >= 1024) {
-            const ratio = @as(f32, @floatFromInt(dict_values.items.len)) / @as(f32, @floatFromInt(idx));
-            if (ratio > threshold) break false;
-        };
+        if (!try dict.add(allocator, v.value, dictionary_size_limit)) break false;
+        if (dict.exceedsCardinality(dictionary_cardinality_threshold, dict.indices.items.len)) break false;
     } else true;
     if (!within_limits) {
         if (stats) |s| freeStatistics(allocator, s);
@@ -230,14 +253,14 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
         return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
     }
 
-    const dict_size = dict_values.items.len;
+    const indices = dict.indices.items;
+    const dict_size = dict.entries.items.len;
 
     // Write dictionary page (PLAIN encoded)
-    const bytes_per_value = @sizeOf(T);
-    const dict_data = allocator.alloc(u8, dict_size * bytes_per_value) catch return error.OutOfMemory;
+    const dict_data = allocator.alloc(u8, dict.bytes) catch return error.OutOfMemory;
     defer allocator.free(dict_data);
 
-    for (dict_values.items, 0..) |v, i| {
+    for (dict.entries.items, 0..) |v, i| {
         if (T == i32) {
             std.mem.writeInt(i32, dict_data[i * 4 ..][0..4], v, .little);
         } else if (T == i64) {
@@ -451,39 +474,17 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
     errdefer if (stats) |s| freeStatistics(allocator, s);
 
     // Build dictionary from non-null values
-    var dict_values: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer dict_values.deinit(allocator);
-
     var non_null_count: usize = 0;
     for (values) |v| {
         if (v != .null_value) non_null_count += 1;
     }
+    var dict = try DictBuilder([]const u8).init(allocator, non_null_count);
+    defer dict.deinit(allocator);
 
-    var indices = allocator.alloc(u32, non_null_count) catch return error.OutOfMemory;
-    defer allocator.free(indices);
-    var unique_map = DictMap([]const u8).initContext(allocator, .init(indices.ptr));
-    defer unique_map.deinit();
-
-    var dict_bytes: usize = 0;
-    var idx: usize = 0;
-    // The dictionary is given up as soon as it exceeds a limit.
     const within_limits = for (values) |v| {
         if (v == .null_value) continue;
-        const val = v.value;
-        if (val.len > std.math.maxInt(i32)) return error.ValueTooLarge;
-        const entry = unique_map.getOrPut(val) catch return error.OutOfMemory;
-        if (!entry.found_existing) {
-            entry.value_ptr.* = try safe.castTo(u32, dict_values.items.len);
-            dict_values.append(allocator, val) catch return error.OutOfMemory;
-            dict_bytes += 4 + val.len;
-            if (dictionary_size_limit) |limit| if (dict_bytes > limit) break false;
-        }
-        indices[idx] = entry.value_ptr.*;
-        idx += 1;
-        if (dictionary_cardinality_threshold) |threshold| if (idx >= 1024) {
-            const ratio = @as(f32, @floatFromInt(dict_values.items.len)) / @as(f32, @floatFromInt(idx));
-            if (ratio > threshold) break false;
-        };
+        if (!try dict.add(allocator, v.value, dictionary_size_limit)) break false;
+        if (dict.exceedsCardinality(dictionary_cardinality_threshold, dict.indices.items.len)) break false;
     } else true;
     if (!within_limits) {
         if (stats) |s| freeStatistics(allocator, s);
@@ -491,14 +492,15 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
         return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
     }
 
-    const dict_size = dict_values.items.len;
+    const indices = dict.indices.items;
+    const dict_size = dict.entries.items.len;
 
     // Write dictionary page (length-prefixed byte arrays)
-    const dict_data = allocator.alloc(u8, dict_bytes) catch return error.OutOfMemory;
+    const dict_data = allocator.alloc(u8, dict.bytes) catch return error.OutOfMemory;
     defer allocator.free(dict_data);
 
     var dict_offset: usize = 0;
-    for (dict_values.items) |v| {
+    for (dict.entries.items) |v| {
         std.mem.writeInt(u32, dict_data[dict_offset..][0..4], try safe.castTo(u32, v.len), .little);
         dict_offset += 4;
         @memcpy(dict_data[dict_offset..][0..v.len], v);

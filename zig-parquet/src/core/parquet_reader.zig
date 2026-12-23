@@ -88,7 +88,7 @@ pub const AllocationLimits = struct {
 
 /// The parsed metadata may take this many bytes, plus `max_metadata_ratio` for each byte of the
 /// footer. A list element of one byte parses to a struct of hundreds of bytes, so a footer of
-/// some megabytes could take many gigabytes. Footers with real column chunks stay below 20.
+/// some megabytes could take many gigabytes. Footers of the test files stay below 20.
 const min_metadata_bytes: usize = 16 * 1024 * 1024;
 const max_metadata_ratio: usize = 64;
 
@@ -194,11 +194,10 @@ pub fn parseFooter(allocator: std.mem.Allocator, source: SeekableReader) ReaderE
     // The arena allocates through `limited` for the parse only: it frees with `allocator`.
     var limited: LimitedAllocator = .{ .child = allocator, .left = min_metadata_bytes +| footer_data.len *| max_metadata_ratio };
     arena.child_allocator = limited.allocator();
-    defer arena.child_allocator = allocator;
     var thrift_reader = thrift.CompactReader.init(footer_data);
-    const metadata = format.FileMetaData.parse(arena.allocator(), &thrift_reader) catch |e|
-        return if (limited.exceeded) error.FooterTooLarge else e;
+    const parsed = format.FileMetaData.parse(arena.allocator(), &thrift_reader);
     arena.child_allocator = allocator;
+    const metadata = parsed catch |e| return if (limited.exceeded) error.FooterTooLarge else e;
 
     return .{
         .metadata = metadata,

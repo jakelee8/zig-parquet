@@ -188,18 +188,14 @@ const HuffmanTable = struct {
         // Peek up to 8 bits for primary table index
         const available = reader.bitsAvailable();
         const peek_bits: u5 = if (available >= PRIMARY_TABLE_BITS) PRIMARY_TABLE_BITS else @intCast(available);
-        const idx = if (peek_bits > 0) try reader.peekBits(peek_bits) else 0;
-        const primary_idx = if (peek_bits < PRIMARY_TABLE_BITS) idx else idx;
+        const primary_idx = try reader.peekBits(peek_bits);
         if (primary_idx >= self.entries.len) return error.DecompressionError;
 
         const entry = self.entries[primary_idx];
 
         if (entry.bits <= PRIMARY_TABLE_BITS) {
-            if (entry.bits <= peek_bits) {
-                reader.dropBits(@intCast(entry.bits));
-            } else {
-                return error.DecompressionError;
-            }
+            if (entry.bits > peek_bits) return error.DecompressionError;
+            reader.dropBits(@intCast(entry.bits));
             return entry.value;
         }
 

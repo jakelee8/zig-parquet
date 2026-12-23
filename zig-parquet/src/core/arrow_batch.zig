@@ -2403,7 +2403,7 @@ fn writeArrowColumnToParquet(
             'S' => try writeWidenedColumn(u16, i32, writer, allocator, col_idx, arr, n),
             'i' => try writeTypedColumn(i32, writer, allocator, col_idx, arr, n),
             'I' => switch (IntTarget.ofColumn(writer, col_idx)) {
-                .unsigned => try writeTypedColumn(i32, writer, allocator, col_idx, arr, n),
+                .unsigned32 => try writeTypedColumn(i32, writer, allocator, col_idx, arr, n),
                 .int32 => try writeWidenedColumn(u32, i32, writer, allocator, col_idx, arr, n),
                 .int64, .unsigned64 => try writeWidenedColumn(u32, i64, writer, allocator, col_idx, arr, n),
             },
@@ -2587,7 +2587,7 @@ fn arrowLeafToValue(allocator: Allocator, arr: ArrowArray, fmt: []const u8, int_
             'I' => {
                 const data: [*]align(1) const u32 = @ptrCast(arr.buffers[1].?);
                 return switch (int_target) {
-                    .unsigned => .{ .int32_val = @bitCast(data[idx]) },
+                    .unsigned32 => .{ .int32_val = @bitCast(data[idx]) },
                     .int32 => .{ .int32_val = try safe.castTo(i32, data[idx]) },
                     .int64, .unsigned64 => .{ .int64_val = data[idx] },
                 };
@@ -2705,8 +2705,10 @@ fn arrowListToValue(comptime Offset: type, allocator: Allocator, arr: ArrowArray
 
     const range = try listRange(Offset, arr, idx);
     const elems = allocator.alloc(Value, range.len) catch return error.OutOfMemory;
-    const inner = unwrapOptional(node);
-    const element = if (inner) |n| (if (n.* == .list) n.list else null) else null;
+    const element = if (unwrapOptional(node)) |n| switch (n.*) {
+        .list => |element| element,
+        else => null,
+    } else null;
     for (elems, range.start..) |*elem, j| {
         elem.* = try arrowToValue(allocator, child_arr.*, child_sch.*, element, j);
     }
@@ -2719,8 +2721,10 @@ fn arrowStructToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, n
     const child_schs: [*]*ArrowSchema = sch.children orelse return error.InvalidSchema;
 
     var fields = allocator.alloc(Value.FieldValue, nc) catch return error.OutOfMemory;
-    const inner = unwrapOptional(node);
-    const node_fields: []const SchemaNode.Field = if (inner) |n| (if (n.* == .struct_) n.struct_.fields else &.{}) else &.{};
+    const node_fields: []const SchemaNode.Field = if (unwrapOptional(node)) |n| switch (n.*) {
+        .struct_ => |s| s.fields,
+        else => &.{},
+    } else &.{};
     for (0..nc) |i| {
         const child_name = if (child_schs[i].name) |n| std.mem.sliceTo(n, 0) else "";
         // Values are matched to fields by name (`nested.flattenValue`), which are mostly in order.
@@ -2752,12 +2756,14 @@ fn arrowMapToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, node
 
     const range = try listRange(i32, arr, idx);
     const entries = allocator.alloc(Value.MapEntryValue, range.len) catch return error.OutOfMemory;
-    const inner = unwrapOptional(node);
-    const map = if (inner) |n| (if (n.* == .map) n.map else null) else null;
+    const key_node, const val_node = if (unwrapOptional(node)) |n| switch (n.*) {
+        .map => |m| .{ m.key, m.value },
+        else => .{ null, null },
+    } else .{ null, null };
     for (entries, range.start..) |*entry, j| {
         entry.* = .{
-            .key = try arrowToValue(allocator, key_arr.*, key_sch.*, if (map) |m| m.key else null, j),
-            .value = try arrowToValue(allocator, val_arr.*, val_sch.*, if (map) |m| m.value else null, j),
+            .key = try arrowToValue(allocator, key_arr.*, key_sch.*, key_node, j),
+            .value = try arrowToValue(allocator, val_arr.*, val_sch.*, val_node, j),
         };
     }
     return .{ .map_val = entries };
@@ -2792,7 +2798,7 @@ fn writeListFromArrow(
             'S' => try writeListColumnWidened(u16, i32, writer, allocator, col_idx, arr, child_arr.*, n),
             'i' => try writeListColumnTyped(i32, writer, allocator, col_idx, arr, child_arr.*, n),
             'I' => switch (IntTarget.ofColumn(writer, col_idx)) {
-                .unsigned => try writeListColumnTyped(i32, writer, allocator, col_idx, arr, child_arr.*, n),
+                .unsigned32 => try writeListColumnTyped(i32, writer, allocator, col_idx, arr, child_arr.*, n),
                 .int32 => try writeListColumnWidened(u32, i32, writer, allocator, col_idx, arr, child_arr.*, n),
                 .int64, .unsigned64 => try writeListColumnWidened(u32, i64, writer, allocator, col_idx, arr, child_arr.*, n),
             },
@@ -3341,7 +3347,7 @@ fn writeStructFieldFromArrow(
             'S' => try writeStructFieldWidened(u16, i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
             'i' => try writeStructFieldTyped(i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
             'I' => switch (IntTarget.ofField(writer, struct_col_idx, field_idx)) {
-                .unsigned => try writeStructFieldTyped(i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
+                .unsigned32 => try writeStructFieldTyped(i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
                 .int32 => try writeStructFieldWidened(u32, i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
                 .int64, .unsigned64 => try writeStructFieldWidened(u32, i64, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
             },
@@ -3979,21 +3985,16 @@ fn writeTypedColumn(
 /// out of its range is an error.
 const IntTarget = enum {
     /// INT32 annotated as unsigned.
-    unsigned,
+    unsigned32,
     /// INT64 annotated as unsigned.
     unsigned64,
     int32,
     int64,
 
     fn of(physical: format.PhysicalType, logical: ?format.LogicalType, converted: ?i32) IntTarget {
-        const is_unsigned = if (logical) |l|
-            l == .int and !l.int.is_signed
-        else switch (converted orelse -1) {
-            format.ConvertedType.UINT_8, format.ConvertedType.UINT_16, format.ConvertedType.UINT_32, format.ConvertedType.UINT_64 => true,
-            else => false,
-        };
+        const is_unsigned = format.isUnsigned(logical, converted);
         if (physical == .int64) return if (is_unsigned) .unsigned64 else .int64;
-        return if (is_unsigned) .unsigned else .int32;
+        return if (is_unsigned) .unsigned32 else .int32;
     }
 
     /// The target of a flat column, or of the elements of a list column.
@@ -4012,9 +4013,8 @@ const IntTarget = enum {
 
     /// The target of a leaf of a nested column. Values without a leaf are not written.
     fn ofNode(maybe_node: ?*const SchemaNode) IntTarget {
-        const node = maybe_node orelse return .int64;
+        const node = unwrapOptional(maybe_node) orelse return .int64;
         return switch (node.*) {
-            .optional => |child| ofNode(child),
             .int32 => |leaf| of(.int32, leaf.logical, null),
             .int64 => |leaf| of(.int64, leaf.logical, null),
             else => .int64,

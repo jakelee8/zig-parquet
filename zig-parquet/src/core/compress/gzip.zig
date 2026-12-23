@@ -893,7 +893,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         // Decompress one gzip member (header + deflate + footer handled by .gzip mode)
         const start = out.written().len;
         var gz: std.compress.flate.Decompress = .init(&in, .gzip, &[_]u8{});
-        _ = try streamAtMost(&gz.reader, &out.writer, uncompressed_size - start);
+        try streamAtMost(&gz.reader, &out.writer, uncompressed_size - start);
 
         // std's decoder reads the footer without checking it.
         const member = out.written()[start..];
@@ -908,13 +908,13 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 /// Streams `r` into `w` until the end of the stream, or until more than `max` bytes would be
 /// written: then `error.DecompressionError`. A page's output is bounded by its declared
 /// uncompressed size, so a damaged or hostile stream cannot grow it without limit.
-fn streamAtMost(r: *std.Io.Reader, w: *std.Io.Writer, max: usize) Error!usize {
+fn streamAtMost(r: *std.Io.Reader, w: *std.Io.Writer, max: usize) Error!void {
     var total: usize = 0;
     while (true) {
         // One byte past `max` tells a stream that is too long from one that ends at `max`.
         const room = (max - total) +| 1;
         const n = r.stream(w, .limited(room)) catch |e| switch (e) {
-            error.EndOfStream => return total,
+            error.EndOfStream => return,
             else => return error.DecompressionError,
         };
         total += n;

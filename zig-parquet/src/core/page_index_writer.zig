@@ -249,19 +249,14 @@ const BoundOrder = enum {
     other,
 
     fn of(leaf: format.SchemaElement) BoundOrder {
+        if (format.isUnsigned(leaf.logical_type, leaf.converted_type)) return .unsigned_int;
         if (leaf.logical_type) |logical| return switch (logical) {
             .geometry, .geography, .float16 => .other,
-            .int => |int| if (int.is_signed) .same else .unsigned_int,
             .decimal => decimal(leaf.type_),
             else => .same,
         };
         return switch (leaf.converted_type orelse return if (leaf.type_ == .int96) .other else .same) {
             format.ConvertedType.INTERVAL => .other,
-            format.ConvertedType.UINT_8,
-            format.ConvertedType.UINT_16,
-            format.ConvertedType.UINT_32,
-            format.ConvertedType.UINT_64,
-            => .unsigned_int,
             format.ConvertedType.DECIMAL => decimal(leaf.type_),
             else => .same,
         };
@@ -278,17 +273,15 @@ const BoundOrder = enum {
     /// Whether `min` and `max`, as the writers compute them, are the bounds in the column's
     /// order too. `negative` is the sign that all earlier bounds of the column chunk had.
     fn holds(self: BoundOrder, min: []const u8, max: []const u8, negative: *?bool) bool {
-        if (self == .same) return true;
+        std.debug.assert(self != .same); // `removeMisorderedBounds` keeps those bounds unseen
         if (self == .other or min.len == 0 or max.len == 0) return false;
         // The sign bit is in the last byte of a little-endian integer.
-        const signs = if (self == .unsigned_int)
-            .{ min[min.len - 1] >= 0x80, max[max.len - 1] >= 0x80 }
-        else
-            .{ min[0] >= 0x80, max[0] >= 0x80 };
-        if (signs[0] != signs[1]) return false;
-        if (negative.*) |n| if (n != signs[0]) return false;
-        negative.* = signs[0];
-        return true;
+        const min_byte = if (self == .unsigned_int) min[min.len - 1] else min[0];
+        const max_byte = if (self == .unsigned_int) max[max.len - 1] else max[0];
+        const min_negative = min_byte >= 0x80;
+        const expected = negative.* orelse min_negative;
+        negative.* = expected;
+        return min_negative == expected and (max_byte >= 0x80) == expected;
     }
 };
 

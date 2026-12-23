@@ -313,43 +313,20 @@ fn Dictionary(comptime kind: Kind) type {
         /// Builds the dictionary, or returns null when it exceeds the size or cardinality
         /// limit in `opts`.
         fn build(allocator: Allocator, vals: []const Elem(kind), opts: NestedEncodingOpts) ColumnWriteError!?@This() {
-            var entries: std.ArrayListUnmanaged(Elem(kind)) = .empty;
-            defer entries.deinit(allocator);
-
-            const indices = try allocator.alloc(u32, vals.len);
-            errdefer allocator.free(indices);
-            var map = column_writer.DictMap(Elem(kind)).initContext(allocator, .init(indices.ptr));
-            defer map.deinit();
-
-            var byte_count: usize = 0;
+            var dict = try column_writer.DictBuilder(Elem(kind)).init(allocator, vals.len);
+            defer dict.deinit(allocator);
             for (vals, 0..) |v, i| {
-                if (comptime isBytes(kind)) if (v.len > std.math.maxInt(i32)) return error.ValueTooLarge;
-                const gop = try map.getOrPut(v);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = try safe.castTo(u32, entries.items.len);
-                    try entries.append(allocator, v);
-                    byte_count += if (comptime isBytes(kind)) 4 + v.len else @sizeOf(Elem(kind));
-                    if (opts.dictionary_size_limit) |limit| if (byte_count > limit) {
-                        allocator.free(indices);
-                        return null;
-                    };
-                }
-                indices[i] = gop.value_ptr.*;
-
-                if (opts.dictionary_cardinality_threshold) |threshold| if (i >= 1024) {
-                    const ratio = @as(f32, @floatFromInt(entries.items.len)) / @as(f32, @floatFromInt(i));
-                    if (ratio > threshold) {
-                        allocator.free(indices);
-                        return null;
-                    }
-                };
+                if (!try dict.add(allocator, v, opts.dictionary_size_limit)) return null;
+                if (dict.exceedsCardinality(opts.dictionary_cardinality_threshold, i)) return null;
             }
 
-            const n = entries.items.len;
+            const n = dict.entries.items.len;
             const bit_width: u5 = if (n <= 1) 0 else try safe.castTo(u5, std.math.log2_int(usize, n - 1) + 1);
+            const page = try encodeValues(kind, allocator, dict.entries.items, .plain, 0);
+            errdefer allocator.free(page);
             return .{
-                .indices = indices,
-                .page = try encodeValues(kind, allocator, entries.items, .plain, 0),
+                .indices = try dict.indices.toOwnedSlice(allocator),
+                .page = page,
                 .count = n,
                 .bit_width = bit_width,
             };

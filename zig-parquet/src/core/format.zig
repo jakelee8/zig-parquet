@@ -89,3 +89,13 @@ pub const ConvertedType = struct {
     pub const BSON: i32 = 20;
     pub const INTERVAL: i32 = 21;
 };
+
+/// Whether a leaf's annotation makes its values unsigned integers. `converted_type` counts only
+/// without a logical type.
+pub fn isUnsigned(logical_type: ?LogicalType, converted_type: ?i32) bool {
+    if (logical_type) |logical| return logical == .int and !logical.int.is_signed;
+    return switch (converted_type orelse return false) {
+        ConvertedType.UINT_8, ConvertedType.UINT_16, ConvertedType.UINT_32, ConvertedType.UINT_64 => true,
+        else => false,
+    };
+}
