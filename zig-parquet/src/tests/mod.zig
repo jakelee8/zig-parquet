@@ -45,4 +45,5 @@ test {
     _ = @import("codec_edge_test.zig");
     _ = @import("unsigned_test.zig");
     _ = @import("writer_shape_test.zig");
+    _ = @import("filter_order_test.zig");
 }

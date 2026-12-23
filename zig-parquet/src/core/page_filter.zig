@@ -16,6 +16,8 @@ const std = @import("std");
 const format = @import("format.zig");
 const row_ranges = @import("row_ranges.zig");
 
+const ColumnOrder = format.ColumnOrder;
+
 pub const RowRanges = row_ranges.RowRanges;
 pub const RowRange = row_ranges.RowRange;
 
@@ -40,7 +42,9 @@ pub const RawProducer = *const fn (
 
 /// A column-scoped filter. The variant determines how a `ColumnIndex` entry
 /// is tested; a page is "kept" when its min/max range might contain a value
-/// the predicate accepts.
+/// the predicate accepts. The bounds are compared in the order of the column's type. An
+/// unsigned column takes the bits of the value: `cmpI32(col, .eq, @bitCast(@as(u32,
+/// 4_000_000_000)))`, as `DynamicWriter.setInt32` does.
 ///
 /// Every variant can be evaluated by `evaluate` to produce `RowRanges`.
 pub const ColumnFilter = struct {
@@ -65,19 +69,23 @@ pub const ColumnFilter = struct {
         raw: struct { producer: RawProducer, ctx: *anyopaque },
     };
 
-    /// Evaluate the predicate against a chunk's indexes. When `ci` is null the
-    /// predicate can't distinguish pages — we conservatively return a full
-    /// range covering every page described by `oi` (i.e. "keep everything").
+    /// Evaluate the predicate against a chunk's indexes. `order` is the order of the chunk's
+    /// bounds (`FileMetaData.columnOrder`); a raw producer does not get it. Every page is kept
+    /// when `ci` is null, and when the predicate does not fit the order: `i32` predicates fit
+    /// `int32` and `uint32`, `i64` predicates `int64` and `uint64`, `f32` `float`, `f64`
+    /// `double`, and byte predicates `bytes`, `signed_bytes` and `float16`. With the order
+    /// `none`, which a file without `column_orders` has, no predicate fits.
     pub fn evaluate(
         self: ColumnFilter,
         ci: ?*const format.ColumnIndex,
         oi: *const format.OffsetIndex,
+        order: ColumnOrder,
         rg_num_rows: u64,
         allocator: std.mem.Allocator,
     ) !RowRanges {
         return switch (self.predicate) {
             .raw => |r| r.producer(r.ctx, ci, oi, rg_num_rows, allocator),
-            else => evaluateTyped(self.predicate, ci, oi, rg_num_rows, allocator),
+            else => evaluateTyped(self.predicate, ci, oi, order, rg_num_rows, allocator),
         };
     }
 };
@@ -90,6 +98,7 @@ fn evaluateTyped(
     pred: ColumnFilter.Predicate,
     ci_opt: ?*const format.ColumnIndex,
     oi: *const format.OffsetIndex,
+    order: ColumnOrder,
     rg_num_rows: u64,
     allocator: std.mem.Allocator,
 ) !RowRanges {
@@ -119,15 +128,10 @@ fn evaluateTyped(
     var kept = try std.ArrayList(RowRange).initCapacity(allocator, num_pages);
     errdefer kept.deinit(allocator);
 
+    const readable = fits(pred, order);
     for (0..num_pages) |i| {
-        const null_page = ci.null_pages[i];
-        const min_bytes = ci.min_values[i];
-        const max_bytes = ci.max_values[i];
-
-        const keep = if (null_page)
-            pageOfAllNullsKept(pred)
-        else
-            pageKeptTyped(pred, min_bytes, max_bytes);
+        // A page of only nulls can never match a typed value predicate (null ≠ anything).
+        const keep = !readable or (!ci.null_pages[i] and pageKept(pred, order, ci.min_values[i], ci.max_values[i]));
 
         if (!keep) continue;
 
@@ -150,115 +154,52 @@ fn evaluateTyped(
     return .{ .ranges = try kept.toOwnedSlice(allocator) };
 }
 
-/// A page containing only nulls can never match a typed value predicate
-/// (null ≠ anything). The `.raw` variant is handled in `evaluate`.
-fn pageOfAllNullsKept(pred: ColumnFilter.Predicate) bool {
-    _ = pred;
-    return false;
-}
-
-fn pageKeptTyped(pred: ColumnFilter.Predicate, min_bytes: []const u8, max_bytes: []const u8) bool {
-    switch (pred) {
-        .i32_cmp => |c| {
-            const lo = decodeI32(min_bytes) orelse return true;
-            const hi = decodeI32(max_bytes) orelse return true;
-            return overlapsCmp(i32, c.op, c.value, lo, hi);
-        },
-        .i64_cmp => |c| {
-            const lo = decodeI64(min_bytes) orelse return true;
-            const hi = decodeI64(max_bytes) orelse return true;
-            return overlapsCmp(i64, c.op, c.value, lo, hi);
-        },
-        .f32_cmp => |c| {
-            const lo = decodeF32(min_bytes) orelse return true;
-            const hi = decodeF32(max_bytes) orelse return true;
-            return overlapsCmp(f32, c.op, c.value, lo, hi);
-        },
-        .f64_cmp => |c| {
-            const lo = decodeF64(min_bytes) orelse return true;
-            const hi = decodeF64(max_bytes) orelse return true;
-            return overlapsCmp(f64, c.op, c.value, lo, hi);
-        },
-        .bytes_cmp => |c| return overlapsCmpBytes(c.op, c.value, min_bytes, max_bytes),
-        .i32_between => |b| {
-            const lo = decodeI32(min_bytes) orelse return true;
-            const hi = decodeI32(max_bytes) orelse return true;
-            return b.min <= hi and b.max >= lo;
-        },
-        .i64_between => |b| {
-            const lo = decodeI64(min_bytes) orelse return true;
-            const hi = decodeI64(max_bytes) orelse return true;
-            return b.min <= hi and b.max >= lo;
-        },
-        .f32_between => |b| {
-            const lo = decodeF32(min_bytes) orelse return true;
-            const hi = decodeF32(max_bytes) orelse return true;
-            return b.min <= hi and b.max >= lo;
-        },
-        .f64_between => |b| {
-            const lo = decodeF64(min_bytes) orelse return true;
-            const hi = decodeF64(max_bytes) orelse return true;
-            return b.min <= hi and b.max >= lo;
-        },
-        .bytes_between => |b| {
-            return byteLE(b.min, max_bytes) and byteLE(min_bytes, b.max);
-        },
+/// Whether the predicate's values can be compared with bounds in `order`.
+fn fits(pred: ColumnFilter.Predicate, order: ColumnOrder) bool {
+    return switch (pred) {
+        .i32_cmp, .i32_between => order == .int32 or order == .uint32,
+        .i64_cmp, .i64_between => order == .int64 or order == .uint64,
+        .f32_cmp, .f32_between => order == .float,
+        .f64_cmp, .f64_between => order == .double,
+        .bytes_cmp, .bytes_between => order == .bytes or order == .signed_bytes or order == .float16,
         .raw => unreachable, // handled in evaluate()
-    }
-}
-
-/// Does a predicate `op value` overlap the page range `[lo, hi]`?
-fn overlapsCmp(comptime T: type, op: Op, value: T, lo: T, hi: T) bool {
-    return switch (op) {
-        .eq => value >= lo and value <= hi,
-        .ne => !(lo == hi and lo == value),
-        .lt => lo < value,
-        .le => lo <= value,
-        .gt => hi > value,
-        .ge => hi >= value,
     };
 }
 
-/// Byte-wise variant of `overlapsCmp` using lexicographic order.
-fn overlapsCmpBytes(op: Op, value: []const u8, lo: []const u8, hi: []const u8) bool {
-    return switch (op) {
-        .eq => byteLE(lo, value) and byteLE(value, hi),
-        .ne => !(std.mem.eql(u8, lo, hi) and std.mem.eql(u8, lo, value)),
-        .lt => byteLT(lo, value),
-        .le => byteLE(lo, value),
-        .gt => byteLT(value, hi),
-        .ge => byteLE(value, hi),
+/// Whether a page with the PLAIN bounds `lo` and `hi` can hold a value the predicate accepts.
+fn pageKept(pred: ColumnFilter.Predicate, order: ColumnOrder, lo: []const u8, hi: []const u8) bool {
+    return switch (pred) {
+        inline .i32_cmp, .i64_cmp, .f32_cmp, .f64_cmp => |c| overlaps(order, c.op, &plainBytes(c.value), lo, hi),
+        inline .i32_between, .i64_between, .f32_between, .f64_between => |b| overlaps(order, .ge, &plainBytes(b.min), lo, hi) and
+            overlaps(order, .le, &plainBytes(b.max), lo, hi),
+        .bytes_cmp => |c| overlaps(order, c.op, c.value, lo, hi),
+        .bytes_between => |b| overlaps(order, .ge, b.min, lo, hi) and overlaps(order, .le, b.max, lo, hi),
+        .raw => unreachable, // handled in evaluate()
     };
 }
 
-fn byteLT(a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
-}
-fn byteLE(a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b) or std.mem.eql(u8, a, b);
+/// The PLAIN encoding of a number.
+fn plainBytes(value: anytype) [@sizeOf(@TypeOf(value))]u8 {
+    const Bits = @Int(.unsigned, @bitSizeOf(@TypeOf(value)));
+    var bytes: [@sizeOf(@TypeOf(value))]u8 = undefined;
+    std.mem.writeInt(Bits, &bytes, @bitCast(value), .little);
+    return bytes;
 }
 
-// =============================================================================
-// Decoders for PLAIN-encoded min/max bytes
-// =============================================================================
-
-fn decodeI32(bytes: []const u8) ?i32 {
-    if (bytes.len < 4) return null;
-    return std.mem.readInt(i32, bytes[0..4], .little);
-}
-fn decodeI64(bytes: []const u8) ?i64 {
-    if (bytes.len < 8) return null;
-    return std.mem.readInt(i64, bytes[0..8], .little);
-}
-fn decodeF32(bytes: []const u8) ?f32 {
-    if (bytes.len < 4) return null;
-    const bits = std.mem.readInt(u32, bytes[0..4], .little);
-    return @bitCast(bits);
-}
-fn decodeF64(bytes: []const u8) ?f64 {
-    if (bytes.len < 8) return null;
-    const bits = std.mem.readInt(u64, bytes[0..8], .little);
-    return @bitCast(bits);
+/// Whether `op value` can hold in the range `[lo, hi]`. True when the three have no order.
+fn overlaps(order: ColumnOrder, op: Op, value: []const u8, lo: []const u8, hi: []const u8) bool {
+    // The bounds do not tell of NaN, which differs from every value.
+    if (op == .ne and (order == .float or order == .double or order == .float16)) return true;
+    const low = order.compare(lo, value) orelse return true;
+    const high = order.compare(hi, value) orelse return true;
+    return switch (op) {
+        .eq => low != .gt and high != .lt,
+        .ne => low != .eq or high != .eq,
+        .lt => low == .lt,
+        .le => low != .gt,
+        .gt => high == .gt,
+        .ge => high != .lt,
+    };
 }
 
 // =============================================================================
@@ -341,7 +282,7 @@ test "evaluate: i32 equality keeps only pages whose range covers value" {
 
     // eq 15 → only page 1 (range [10,20]) covers it.
     const filter = cmpI32(0, .eq, 15);
-    var ranges = try filter.evaluate(&ci, &oi, 100, testing.allocator);
+    var ranges = try filter.evaluate(&ci, &oi, .int32, 100, testing.allocator);
     defer ranges.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 1), ranges.ranges.len);
@@ -379,7 +320,7 @@ test "evaluate: i32 between merges adjacent kept pages" {
 
     // between 5..25 → pages 0, 1, 2 kept; page 3 dropped.
     const filter = betweenI32(0, 5, 25);
-    var ranges = try filter.evaluate(&ci, &oi, 100, testing.allocator);
+    var ranges = try filter.evaluate(&ci, &oi, .int32, 100, testing.allocator);
     defer ranges.deinit(testing.allocator);
 
     // Kept pages are contiguous, so fromUnsorted-style merging in evaluate's
@@ -413,11 +354,30 @@ test "evaluate: all-null pages are dropped for typed predicates" {
     const oi = format.OffsetIndex{ .page_locations = &locs };
 
     const filter = cmpI32(0, .eq, 15);
-    var ranges = try filter.evaluate(&ci, &oi, 20, testing.allocator);
+    var ranges = try filter.evaluate(&ci, &oi, .int32, 20, testing.allocator);
     defer ranges.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), ranges.ranges.len);
     try testing.expectEqual(@as(u64, 0), ranges.ranges[0].first);
     try testing.expectEqual(@as(u64, 10), ranges.ranges[0].last);
+}
+
+test "evaluate: an empty decimal bound is zero" {
+    // A page of the BYTE_ARRAY decimals "", 5 and 7.
+    var mins = [_][]const u8{""};
+    var maxs = [_][]const u8{"\x07"};
+    var nulls = [_]bool{false};
+    const ci = format.ColumnIndex{ .null_pages = &nulls, .min_values = &mins, .max_values = &maxs, .boundary_order = .ascending };
+    var locs = [_]format.PageLocation{.{ .offset = 0, .compressed_page_size = 0, .first_row_index = 0 }};
+    const oi = format.OffsetIndex{ .page_locations = &locs };
+
+    for ([_]ColumnFilter{ cmpBytes(0, .eq, "\x00"), cmpBytes(0, .lt, "\x05"), cmpBytes(0, .ne, "\x05") }) |filter| {
+        var ranges = try filter.evaluate(&ci, &oi, .signed_bytes, 3, testing.allocator);
+        defer ranges.deinit(testing.allocator);
+        try testing.expect(ranges.isFull(3));
+    }
+    var none = try cmpBytes(0, .lt, "\x00").evaluate(&ci, &oi, .signed_bytes, 3, testing.allocator);
+    defer none.deinit(testing.allocator);
+    try testing.expect(none.isEmpty());
 }
 
 test "evaluate: missing column index keeps everything" {
@@ -427,7 +387,7 @@ test "evaluate: missing column index keeps everything" {
     const oi = format.OffsetIndex{ .page_locations = &locs };
 
     const filter = cmpI32(0, .eq, 42);
-    var ranges = try filter.evaluate(null, &oi, 50, testing.allocator);
+    var ranges = try filter.evaluate(null, &oi, .int32, 50, testing.allocator);
     defer ranges.deinit(testing.allocator);
     try testing.expect(ranges.isFull(50));
 }
@@ -453,7 +413,7 @@ test "raw producer plugs in same contract" {
     };
     const oi = format.OffsetIndex{ .page_locations = &locs };
     const filter = raw(0, producer, &ctx);
-    var ranges = try filter.evaluate(null, &oi, 100, testing.allocator);
+    var ranges = try filter.evaluate(null, &oi, .none, 100, testing.allocator);
     defer ranges.deinit(testing.allocator);
     try testing.expectEqual(@as(u64, 10), ranges.rowCount());
 }

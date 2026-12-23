@@ -1374,6 +1374,32 @@ def generate_multipage_with_page_index() -> dict:
     )
 
 
+def generate_multipage_filter_bounds() -> dict:
+    """Two pages of four rows per column, whose bounds a reader can misread.
+
+    The bounds of `u32` cross the sign bit, those of `dec` are negative and
+    positive big-endian bytes, a page of `dbl` holds a NaN, and the low four
+    bytes of the bounds of `i64` do not order as the values do.
+    """
+    import decimal
+
+    table = pa.table({
+        "u32": pa.array([1, 5, 4294967294, 2, 10, 11, 12, 13], type=pa.uint32()),
+        "dec": pa.array([decimal.Decimal(v) for v in (-5, 3, 7, -9, 100, 101, 102, 103)],
+                        type=pa.decimal128(25, 0)),
+        "dbl": pa.array([1.0, float("nan"), 1.0, 1.0, 2.0, 2.0, 2.0, 2.0], type=pa.float64()),
+        "i64": pa.array([5, 4294967296, 6, 7, 100, 101, 102, 103], type=pa.int64()),
+    })
+    return write_with_options(
+        table, "multipage", "filter_bounds",
+        use_dictionary=False,
+        compression=None,
+        data_page_size=1,
+        write_batch_size=4,
+        write_page_index=True,
+    )
+
+
 # =============================================================================
 # Main
 # =============================================================================
@@ -1460,6 +1486,7 @@ def main():
         print("\nGenerating multipage files...")
         files.append(generate_multipage_large_column())
         files.append(generate_multipage_with_page_index())
+        files.append(generate_multipage_filter_bounds())
         
         # Edge cases
         print("\nGenerating edge case files...")

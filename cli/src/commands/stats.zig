@@ -104,21 +104,20 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     defer allocator.free(leaves);
     for (leaves, 0..) |leaf, col_idx| {
         const elem = leaf.element;
-        const col_type = elem.type_;
         const stats = reader.getColumnStatistics(col_idx, 0);
 
         try stdout.print("  [{:>2}] {f} ({s}): ", .{
             col_idx,
             helpers.text(elem.name),
-            if (col_type) |t| helpers.physicalTypeToString(t) else "?",
+            if (elem.type_) |t| helpers.physicalTypeToString(t) else "?",
         });
 
         if (stats) |s| {
             try stdout.writeAll("min=");
-            try helpers.printStatValue(stdout, s.getMinBytes(), col_type);
+            try helpers.printStatValue(stdout, s.getMinBytes(), elem);
 
             try stdout.writeAll(", max=");
-            try helpers.printStatValue(stdout, s.getMaxBytes(), col_type);
+            try helpers.printStatValue(stdout, s.getMaxBytes(), elem);
 
             if (s.null_count) |nc| {
                 try stdout.print(", nulls={}", .{nc});

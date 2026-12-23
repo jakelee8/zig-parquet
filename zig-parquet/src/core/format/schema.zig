@@ -21,6 +21,9 @@ pub const SchemaElement = struct {
     precision: ?i32 = null,
     field_id: ?i32 = null,
     logical_type: ?LogicalType = null, // Field 10
+    /// The file has a logical type that `LogicalType.parse` does not know. Such a column is
+    /// read as one without it, but its values have no order (`ColumnOrder.of`).
+    unknown_annotation: bool = false,
 
     const Self = @This();
 
@@ -46,7 +49,10 @@ pub const SchemaElement = struct {
                 7 => elem.scale = try reader.readI32(), // scale
                 8 => elem.precision = try reader.readI32(), // precision
                 9 => elem.field_id = try reader.readI32(), // field_id
-                10 => elem.logical_type = try LogicalType.parse(allocator, reader), // logical_type
+                10 => { // logical_type
+                    elem.logical_type = try LogicalType.parse(allocator, reader);
+                    elem.unknown_annotation = elem.logical_type == null;
+                },
                 else => try reader.skip(field.field_type),
             }
         }

@@ -177,22 +177,22 @@ pub fn formatFileSize(writer: *std.Io.Writer, bytes: u64) !void {
     try writer.writeAll("\n");
 }
 
-pub fn printStatValue(writer: *std.Io.Writer, value: ?[]const u8, col_type: ?parquet.format.PhysicalType) !void {
+/// Prints a min or max value of the leaf column `element`, or its bytes in hex without one.
+pub fn printStatValue(writer: *std.Io.Writer, value: ?[]const u8, element: ?parquet.format.SchemaElement) !void {
     const bytes = value orelse {
         try writer.writeAll("null");
         return;
     };
 
-    const ptype = col_type orelse {
-        try printHex(writer, bytes);
-        return;
-    };
+    const leaf = element orelse return printHex(writer, bytes);
+    const ptype = leaf.type_ orelse return printHex(writer, bytes);
+    const unsigned = parquet.format.isUnsigned(leaf.logical_type, leaf.converted_type);
 
     switch (ptype) {
         .int32 => {
             if (bytes.len >= 4) {
                 const val = std.mem.readInt(i32, bytes[0..4], .little);
-                try writer.print("{}", .{val});
+                if (unsigned) try writer.print("{}", .{@as(u32, @bitCast(val))}) else try writer.print("{}", .{val});
             } else {
                 try printHex(writer, bytes);
             }
@@ -200,7 +200,7 @@ pub fn printStatValue(writer: *std.Io.Writer, value: ?[]const u8, col_type: ?par
         .int64 => {
             if (bytes.len >= 8) {
                 const val = std.mem.readInt(i64, bytes[0..8], .little);
-                try writer.print("{}", .{val});
+                if (unsigned) try writer.print("{}", .{@as(u64, @bitCast(val))}) else try writer.print("{}", .{val});
             } else {
                 try printHex(writer, bytes);
             }

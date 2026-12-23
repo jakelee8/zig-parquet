@@ -167,15 +167,14 @@ fn printColumnDetail(
             if (stats.distinct_count) |dc| {
                 try stdout.print("    Distinct:     {}\n", .{dc});
             }
-            const col_type: ?parquet.format.PhysicalType = meta.type_;
             if (stats.getMinBytes() != null) {
                 try stdout.writeAll("    Min:          ");
-                try helpers.printStatValue(stdout, stats.getMinBytes(), col_type);
+                try helpers.printStatValue(stdout, stats.getMinBytes(), elem);
                 try stdout.writeAll("\n");
             }
             if (stats.getMaxBytes() != null) {
                 try stdout.writeAll("    Max:          ");
-                try helpers.printStatValue(stdout, stats.getMaxBytes(), col_type);
+                try helpers.printStatValue(stdout, stats.getMaxBytes(), elem);
                 try stdout.writeAll("\n");
             }
         }
