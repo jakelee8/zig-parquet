@@ -14,14 +14,8 @@ pub const BoundingBoxBuilder = struct {
 
     const Self = @This();
 
-    pub fn init(allocator: std.mem.Allocator) Self {
-        return .{
-            .bounder = wkb.WkbGeometryBounder.init(allocator),
-        };
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.bounder.deinit();
+    pub fn init() Self {
+        return .{ .bounder = .init() };
     }
 
     pub fn reset(self: *Self) void {
@@ -104,16 +98,13 @@ pub const BoundingBoxBuilder = struct {
 // =============================================================================
 
 test "BoundingBoxBuilder single point" {
-    const allocator = std.testing.allocator;
-
     // WKB Point(10.0, 20.0)
     const wkb_data = [_]u8{
         0x01, // Little endian
         0x01, 0x00, 0x00, 0x00, // Type = 1 (Point XY)
     } ++ @as([8]u8, @bitCast(@as(f64, 10.0))) ++ @as([8]u8, @bitCast(@as(f64, 20.0)));
 
-    var builder = BoundingBoxBuilder.init(allocator);
-    defer builder.deinit();
+    var builder = BoundingBoxBuilder.init();
 
     builder.update(&wkb_data);
 
@@ -128,10 +119,7 @@ test "BoundingBoxBuilder single point" {
 }
 
 test "BoundingBoxBuilder multiple points" {
-    const allocator = std.testing.allocator;
-
-    var builder = BoundingBoxBuilder.init(allocator);
-    defer builder.deinit();
+    var builder = BoundingBoxBuilder.init();
 
     // Point 1: (0, 0)
     const p1 = [_]u8{0x01} ++ [_]u8{ 0x01, 0, 0, 0 } ++ @as([8]u8, @bitCast(@as(f64, 0.0))) ++ @as([8]u8, @bitCast(@as(f64, 0.0)));
@@ -150,10 +138,7 @@ test "BoundingBoxBuilder multiple points" {
 }
 
 test "BoundingBoxBuilder invalid WKB" {
-    const allocator = std.testing.allocator;
-
-    var builder = BoundingBoxBuilder.init(allocator);
-    defer builder.deinit();
+    var builder = BoundingBoxBuilder.init();
 
     // Invalid: too short
     const invalid = [_]u8{ 0x01, 0x01 };
@@ -164,10 +149,7 @@ test "BoundingBoxBuilder invalid WKB" {
 }
 
 test "BoundingBoxBuilder empty returns null" {
-    const allocator = std.testing.allocator;
-
-    var builder = BoundingBoxBuilder.init(allocator);
-    defer builder.deinit();
+    var builder = BoundingBoxBuilder.init();
 
     // No updates
     try std.testing.expect(builder.build() == null);

@@ -822,3 +822,26 @@ test "PyArrow interop: write bounds" {
 
     try writer.close();
 }
+
+test "PyArrow interop: unused bytes between column chunks" {
+    const allocator = std.testing.allocator;
+
+    try ensureOutputDir();
+
+    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/unused_bytes.parquet", .{});
+    defer file.close(io);
+
+    var writer = try parquet.writeToFile(allocator, file, io, &.{
+        .{ .name = "fixed_col", .type_ = .fixed_len_byte_array, .type_length = 4 },
+        .{ .name = "int_col", .type_ = .int32 },
+    });
+    defer writer.deinit();
+    writer.max_page_size = 4; // one value per page
+    writer.write_page_index = true;
+
+    // Two pages reach the file before the third value is refused.
+    try std.testing.expectError(error.InvalidFixedLength, writer.writeColumnFixedByteArray(0, &.{ "aaaa", "bbbb", "cc" }));
+    try writer.writeColumnFixedByteArray(0, &.{ "xxxx", "yyyy", "zzzz" });
+    try writer.writeColumn(i32, 1, &.{ 1, 2, 3 });
+    try writer.close();
+}

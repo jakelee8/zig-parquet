@@ -7,7 +7,6 @@
 const std = @import("std");
 const format = @import("format.zig");
 const Optional = @import("types.zig").Optional;
-const geo = @import("geo/mod.zig");
 
 const ColumnOrder = format.ColumnOrder;
 
@@ -225,82 +224,6 @@ pub fn StatisticsBuilder(comptime T: type) type {
         }
     };
 }
-
-/// Geospatial statistics builder for GEOMETRY and GEOGRAPHY columns.
-/// Computes bounding box and geometry types from WKB values.
-/// Note: Min/max statistics are NOT written for geospatial types (undefined sort order).
-pub const GeospatialStatisticsBuilder = struct {
-    bbox_builder: geo.BoundingBoxBuilder,
-    null_count: i64 = 0,
-    allocator: std.mem.Allocator,
-
-    const Self = @This();
-
-    pub fn init(allocator: std.mem.Allocator) Self {
-        return .{
-            .bbox_builder = geo.BoundingBoxBuilder.init(allocator),
-            .allocator = allocator,
-        };
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.bbox_builder.deinit();
-    }
-
-    /// Update with a slice of WKB values.
-    pub fn update(self: *Self, values: []const []const u8) void {
-        for (values) |v| {
-            self.bbox_builder.update(v);
-        }
-    }
-
-    /// Update with a single WKB value.
-    fn updateValue(self: *Self, value: []const u8) void {
-        self.bbox_builder.update(value);
-    }
-
-    /// Update with a slice of nullable WKB values.
-    fn updateNullable(self: *Self, values: []const ?[]const u8) void {
-        for (values) |v| {
-            if (v) |val| {
-                self.bbox_builder.update(val);
-            } else {
-                self.null_count += 1;
-            }
-        }
-    }
-
-    /// Update with a slice of Optional WKB values (unified API).
-    pub fn updateOptional(self: *Self, values: []const Optional([]const u8)) void {
-        for (values) |v| {
-            switch (v) {
-                .value => |val| self.bbox_builder.update(val),
-                .null_value => self.null_count += 1,
-            }
-        }
-    }
-
-    /// Add to null count.
-    pub fn addNulls(self: *Self, count: i64) void {
-        self.null_count += count;
-    }
-
-    /// Build regular Statistics (only null_count, no min/max for geospatial).
-    pub fn buildStatistics(self: *const Self) ?format.Statistics {
-        if (self.null_count > 0) {
-            return format.Statistics{
-                .null_count = self.null_count,
-            };
-        }
-        return null;
-    }
-
-    /// Reset to initial state.
-    pub fn reset(self: *Self) void {
-        self.bbox_builder.reset();
-        self.null_count = 0;
-    }
-};
 
 // =============================================================================
 // Tests

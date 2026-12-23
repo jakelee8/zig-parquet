@@ -31,7 +31,6 @@ const thrift = @import("thrift/mod.zig");
 const column_writer = @import("column_writer.zig");
 const geo = @import("geo/mod.zig");
 const build_options = @import("build_options");
-const statistics = @import("statistics.zig");
 const map_encoder = @import("map_encoder.zig");
 const types = @import("types.zig");
 const schema_mod = @import("schema.zig");
@@ -45,6 +44,7 @@ const leaf_table = @import("leaf_table.zig");
 
 const Optional = types.Optional;
 const Leaf = leaf_table.Leaf;
+const WrittenChunk = column_writer.WrittenChunk;
 const LeafEntries = values_writer.LeafEntries;
 const MapEntry = map_encoder.MapEntry;
 pub const SchemaNode = schema_mod.SchemaNode;
@@ -86,20 +86,23 @@ const Shape = union(enum) {
 
 /// Writer state
 const State = enum {
-    initialized,
-    writing_columns,
+    open,
     closed,
 };
 
 pub const WriterError = types.WriterError;
 
 /// Parquet file writer
+///
+/// Each column write and `close` take effect whole or not at all: after an error the call can
+/// be repeated, and what it had already written stays in the file as unused bytes. Only a
+/// write that the target refused is final: every later write and `close` then return
+/// `error.WriteError`.
 pub const Writer = struct {
     allocator: std.mem.Allocator,
     target_writer: WriteTargetWriter,
     columns: []const ColumnDef,
     state: State,
-    current_offset: i64,
     num_rows: ?i64,
 
     /// Owns `schema` and `leaves`.
@@ -108,10 +111,8 @@ pub const Writer = struct {
     schema: []format.SchemaElement,
     /// The leaf columns of each column, from `schema`.
     leaves: []const []const Leaf,
-    columns_written: []bool,
-    column_chunks: []?format.ColumnChunk,
-
-    geo_stats_builders: GeoStatsBuilders,
+    /// Per leaf column, its chunk; null for a column not yet written.
+    slots: []?WrittenChunk,
 
     sorting_columns: ?[]const format.SortingColumn = null,
 
@@ -127,9 +128,6 @@ pub const Writer = struct {
     write_page_index: bool = false,
     /// `write_page_index` when the first column was written.
     page_index_on: ?bool = null,
-    /// Per physical column, the page index entries of its data pages. Null for a column not
-    /// yet written, and for every column when `write_page_index` is off.
-    page_index_builders: []?page_index_writer.PageIndexBuilder,
     /// With `write_page_index`, the names of the top-level columns that get a page index;
     /// the other columns get none. Null indexes every column. Set before writing columns.
     page_index_columns: ?[]const []const u8 = null,
@@ -149,41 +147,6 @@ pub const Writer = struct {
 
     const Self = @This();
 
-    /// The geospatial statistics builders of the GEOMETRY and GEOGRAPHY columns, by column index. Without the build option
-    /// `enable_geospatial`, the writer has none: it tracks no bounding box and writes no GeoParquet footer, and links no geospatial code.
-    const GeoStatsBuilders = if (build_options.enable_geospatial) std.AutoHashMapUnmanaged(usize, *statistics.GeospatialStatisticsBuilder) else void;
-
-    /// Initialize geospatial statistics builders for geometry/geography columns
-    fn initGeoStatsBuilders(
-        allocator: std.mem.Allocator,
-        columns: []const ColumnDef,
-        builders: *std.AutoHashMapUnmanaged(usize, *statistics.GeospatialStatisticsBuilder),
-    ) !void {
-        errdefer deinitGeoStatsBuilders(allocator, builders);
-        for (columns, 0..) |col, idx| {
-            if (col.logical_type) |lt| {
-                switch (lt) {
-                    .geometry, .geography => {
-                        const builder = try allocator.create(statistics.GeospatialStatisticsBuilder);
-                        errdefer allocator.destroy(builder);
-                        builder.* = statistics.GeospatialStatisticsBuilder.init(allocator);
-                        try builders.put(allocator, idx, builder);
-                    },
-                    else => {},
-                }
-            }
-        }
-    }
-
-    fn deinitGeoStatsBuilders(allocator: std.mem.Allocator, builders: *std.AutoHashMapUnmanaged(usize, *statistics.GeospatialStatisticsBuilder)) void {
-        var it = builders.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.*.deinit();
-            allocator.destroy(entry.value_ptr.*);
-        }
-        builders.deinit(allocator);
-    }
-
     /// Initialize a writer with a WriteTarget. The caller manages target lifetime
     /// unless _backend_cleanup is set (by convenience constructors in api/zig/).
     pub fn initWithTarget(
@@ -195,82 +158,29 @@ pub const Writer = struct {
         errdefer schema_arena.deinit();
         const schema = try buildSchema(schema_arena.allocator(), columns);
         const leaves = try leaf_table.build(schema_arena.allocator(), schema);
-        const num_physical = leaf_table.count(leaves);
+        const slots = allocator.alloc(?WrittenChunk, leaf_table.count(leaves)) catch return error.OutOfMemory;
+        errdefer allocator.free(slots);
+        @memset(slots, null);
 
-        const columns_written = allocator.alloc(bool, num_physical) catch return error.OutOfMemory;
-        errdefer allocator.free(columns_written);
-        @memset(columns_written, false);
-
-        const column_chunks = allocator.alloc(?format.ColumnChunk, num_physical) catch return error.OutOfMemory;
-        errdefer allocator.free(column_chunks);
-        @memset(column_chunks, null);
-
-        const page_index_builders = allocator.alloc(?page_index_writer.PageIndexBuilder, num_physical) catch return error.OutOfMemory;
-        errdefer allocator.free(page_index_builders);
-        @memset(page_index_builders, null);
-
-        var geo_stats_builders: GeoStatsBuilders = if (build_options.enable_geospatial) .empty else {};
-        if (build_options.enable_geospatial) initGeoStatsBuilders(allocator, columns, &geo_stats_builders) catch return error.OutOfMemory;
-        errdefer if (build_options.enable_geospatial) deinitGeoStatsBuilders(allocator, &geo_stats_builders);
-
-        target.write(format.PARQUET_MAGIC) catch return error.WriteError;
-
-        return Self{
+        var self: Self = .{
             .allocator = allocator,
             .target_writer = WriteTargetWriter.init(target),
             .columns = columns,
-            .state = .initialized,
-            .current_offset = 4,
+            .state = .open,
             .num_rows = null,
             .schema_arena = schema_arena,
             .schema = schema,
             .leaves = leaves,
-            .columns_written = columns_written,
-            .column_chunks = column_chunks,
-            .geo_stats_builders = geo_stats_builders,
-            .page_index_builders = page_index_builders,
+            .slots = slots,
         };
-    }
-
-    fn getWriter(self: *Self) *std.Io.Writer {
-        return self.target_writer.writer();
-    }
-
-    fn flushWriter(self: *Self) WriterError!void {
-        self.target_writer.flush() catch return error.WriteError;
+        self.target_writer.write(format.PARQUET_MAGIC) catch return error.WriteError;
+        return self;
     }
 
     /// Clean up resources
     pub fn deinit(self: *Self) void {
-        // Free column chunk metadata
-        for (self.column_chunks) |*maybe_chunk| {
-            if (maybe_chunk.*) |*chunk| {
-                if (chunk.meta_data) |*md| {
-                    self.allocator.free(md.encodings);
-                    for (md.path_in_schema) |path| {
-                        self.allocator.free(path);
-                    }
-                    self.allocator.free(md.path_in_schema);
-                    // Free statistics if present
-                    if (md.statistics) |stats| {
-                        if (stats.min) |m| self.allocator.free(m);
-                        if (stats.max) |m| self.allocator.free(m);
-                        if (stats.min_value) |m| self.allocator.free(m);
-                        if (stats.max_value) |m| self.allocator.free(m);
-                    }
-                    // Free geospatial statistics if present
-                    if (md.geospatial_statistics) |geo_stats| {
-                        if (geo_stats.geospatial_types) |gt| self.allocator.free(gt);
-                    }
-                }
-            }
-        }
-        self.allocator.free(self.column_chunks);
-        self.allocator.free(self.columns_written);
-        for (self.page_index_builders) |*maybe| if (maybe.*) |*b| b.deinit();
-        self.allocator.free(self.page_index_builders);
-
-        if (build_options.enable_geospatial) deinitGeoStatsBuilders(self.allocator, &self.geo_stats_builders);
+        for (self.slots) |*slot| if (slot.*) |*chunk| chunk.deinit(self.allocator);
+        self.allocator.free(self.slots);
         self.schema_arena.deinit();
 
         if (self._backend_cleanup) |cleanup| {
@@ -321,27 +231,29 @@ pub const Writer = struct {
     /// Supports: i32, i64, f32, f64, bool, []const u8
     pub fn writeColumnOptional(self: *Self, comptime T: type, column_index: usize, values: []const Optional(T)) WriterError!void {
         const physical_type = comptime physicalTypeFor(T);
-        const leaf = try self.validateColumnWrite(column_index, physical_type);
-        const physical_idx = leaf.info.column_index;
-
+        const leaves = try self.validateColumnWrite(column_index, physical_type);
+        const rows = try self.checkWrite(leaves, values.len);
+        const leaf = leaves[0];
         const col_def = self.columns[column_index];
-        const writer = self.getWriter();
 
-        const page_index = try self.pageIndexFor(physical_idx, col_def.name, leaf.order);
-        const bounds: column_writer.ChunkBounds = .{ .order = leaf.order, .max_bound_len = self.statistics_max_bytes };
-        var result = if (T == []const u8)
+        var page_index = self.pageIndexFor(leaf);
+        errdefer if (page_index) |*p| p.deinit();
+        const builder = if (page_index) |*p| p else null;
+        const writer = self.target_writer.writer();
+        const bounds = self.chunkBounds(leaf);
+        const result = if (T == []const u8)
             column_writer.writeColumnChunkByteArrayOptionalWithEncoding(
                 self.allocator,
                 writer,
                 leaf.path,
                 values,
                 col_def.optional,
-                self.current_offset,
+                self.target_writer.position,
                 col_def.codec,
                 .plain,
                 self.max_page_size,
                 true, // write_page_checksum
-                page_index,
+                builder,
                 bounds,
             ) catch |e| return mapColumnError(e)
         else
@@ -352,31 +264,18 @@ pub const Writer = struct {
                 leaf.path,
                 values,
                 col_def.optional,
-                self.current_offset,
+                self.target_writer.position,
                 col_def.codec,
                 .plain,
                 self.max_page_size,
                 true, // write_page_checksum
-                page_index,
+                builder,
                 bounds,
             ) catch |e| return mapColumnError(e);
 
-        // For byte_array geometry/geography columns, update bbox tracking
-        if (build_options.enable_geospatial and T == []const u8) {
-            if (col_def.logical_type) |lt| {
-                switch (lt) {
-                    .geometry, .geography => {
-                        if (self.geo_stats_builders.get(column_index)) |builder| {
-                            builder.updateOptional(values);
-                        }
-                    },
-                    else => {},
-                }
-            }
-        }
-
-        try self.flushWriter();
-        try self.recordColumnWrite(physical_idx, &result, values.len);
+        var chunk: WrittenChunk = .init(result, page_index);
+        if (T == []const u8) chunk.bbox = boundingBox(col_def, values);
+        self.commit(leaves, &.{chunk}, rows);
     }
 
     /// Write a fixed length byte array column (non-nullable)
@@ -395,43 +294,33 @@ pub const Writer = struct {
     /// This is the preferred method - accepts the same Optional type that Reader returns.
     /// Works for both required and optional columns (uses schema to control def levels).
     pub fn writeColumnFixedByteArrayOptional(self: *Self, column_index: usize, values: []const Optional([]const u8)) WriterError!void {
-        const leaf = try self.validateColumnWrite(column_index, .fixed_len_byte_array);
-        const physical_idx = leaf.info.column_index;
-
+        const leaves = try self.validateColumnWrite(column_index, .fixed_len_byte_array);
+        const rows = try self.checkWrite(leaves, values.len);
+        const leaf = leaves[0];
         const col_def = self.columns[column_index];
         const fixed_len = try safe.castTo(u32, leaf.info.element.type_length orelse return error.InvalidFixedLength);
-        const writer = self.getWriter();
 
-        var result = column_writer.writeColumnChunkFixedByteArrayOptionalWithEncoding(
+        var page_index = self.pageIndexFor(leaf);
+        errdefer if (page_index) |*p| p.deinit();
+        const result = column_writer.writeColumnChunkFixedByteArrayOptionalWithEncoding(
             self.allocator,
-            writer,
+            self.target_writer.writer(),
             leaf.path,
             values,
             fixed_len,
             col_def.optional,
-            self.current_offset,
+            self.target_writer.position,
             col_def.codec,
             col_def.value_encoding,
             self.max_page_size,
             true, // write_page_checksum
-            try self.pageIndexFor(physical_idx, col_def.name, leaf.order),
-            .{ .order = leaf.order, .max_bound_len = self.statistics_max_bytes },
+            if (page_index) |*p| p else null,
+            self.chunkBounds(leaf),
         ) catch |e| return mapColumnError(e);
 
-        // For geometry/geography columns, update bbox tracking
-        if (col_def.logical_type) |lt| {
-            switch (lt) {
-                .geometry, .geography => {
-                    if (build_options.enable_geospatial) if (self.geo_stats_builders.get(column_index)) |builder| {
-                        builder.updateOptional(values);
-                    };
-                },
-                else => {},
-            }
-        }
-
-        try self.flushWriter();
-        try self.recordColumnWrite(physical_idx, &result, values.len);
+        var chunk: WrittenChunk = .init(result, page_index);
+        chunk.bbox = boundingBox(col_def, values);
+        self.commit(leaves, &.{chunk}, rows);
     }
 
     /// Write a list column of i32 values
@@ -453,7 +342,8 @@ pub const Writer = struct {
         lists: []const Optional([]const Optional(T)),
     ) WriterError!void {
         const pt = comptime physicalTypeFor(T);
-        const column = try self.validateListColumnWrite(column_index, pt);
+        const leaves = try self.validateListColumnWrite(column_index, pt);
+        const rows = try self.checkWrite(leaves, lists.len);
         const col_def = self.columns[column_index];
 
         // Definition levels: 0 for a null list (optional list only), `empty_def` for an empty
@@ -484,23 +374,18 @@ pub const Writer = struct {
             },
         };
 
-        try self.writeNestedLeaf(T, column, &leaf, max_def, 1, col_def.codec);
-        try self.setRowCount(lists.len);
-        self.state = .writing_columns;
+        const chunk = try self.writeEntries(T, leaves[0], &leaf, max_def, 1, col_def.codec);
+        self.commit(leaves, &.{chunk}, rows);
     }
 
-    fn validateListColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError!Leaf {
+    fn validateListColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError![]const Leaf {
         if (self.state == .closed) return error.InvalidState;
         if (column_index >= self.columns.len) return error.InvalidColumnIndex;
 
         const col_def = self.columns[column_index];
         if (try Shape.of(col_def) != .list) return error.TypeMismatch;
-        const leaf = self.leaves[column_index][0];
-        if (self.columns_written[leaf.info.column_index]) return error.ColumnAlreadyWritten;
         if (col_def.type_ != expected_type) return error.TypeMismatch;
-
-        self.state = .writing_columns;
-        return leaf;
+        return self.leaves[column_index];
     }
 
     // =========================================================================
@@ -521,8 +406,9 @@ pub const Writer = struct {
         parent_nulls: []const bool,
     ) WriterError!void {
         const physical_type = comptime physicalTypeFor(T);
-        const column = try self.validateStructFieldWrite(struct_col_index, field_index, physical_type);
+        const leaves = try self.validateStructFieldWrite(struct_col_index, field_index, physical_type);
         if (parent_nulls.len != values.len) return error.RowCountMismatch;
+        const rows = try self.checkWrite(leaves, values.len);
 
         const col_def = self.columns[struct_col_index];
         const field = col_def.struct_fields.?[field_index]; // a struct column has its fields
@@ -546,12 +432,12 @@ pub const Writer = struct {
             }
         }
 
-        try self.writeNestedLeaf(T, column, &leaf, max_def, 0, col_def.codec);
-        try self.setRowCount(values.len);
-        self.state = .writing_columns;
+        const chunk = try self.writeEntries(T, leaves[0], &leaf, max_def, 0, col_def.codec);
+        self.commit(leaves, &.{chunk}, rows);
     }
 
-    fn validateStructFieldWrite(self: *Self, struct_col_index: usize, field_index: usize, expected_type: format.PhysicalType) WriterError!Leaf {
+    /// The leaf of the struct field, as a slice of one.
+    fn validateStructFieldWrite(self: *Self, struct_col_index: usize, field_index: usize, expected_type: format.PhysicalType) WriterError![]const Leaf {
         if (self.state == .closed) return error.InvalidState;
         if (struct_col_index >= self.columns.len) return error.InvalidColumnIndex;
 
@@ -561,12 +447,7 @@ pub const Writer = struct {
         };
         if (field_index >= fields.len) return error.InvalidColumnIndex;
         if (fields[field_index].type_ != expected_type) return error.TypeMismatch;
-
-        const leaf = self.leaves[struct_col_index][field_index];
-        if (self.columns_written[leaf.info.column_index]) return error.ColumnAlreadyWritten;
-
-        self.state = .writing_columns;
-        return leaf;
+        return self.leaves[struct_col_index][field_index..][0..1];
     }
 
     // =========================================================================
@@ -586,7 +467,8 @@ pub const Writer = struct {
     ) WriterError!void {
         const key_pt = comptime zigTypeToPhysicalType(K);
         const value_pt = comptime zigTypeToPhysicalType(V);
-        const columns = try self.validateMapColumnWrite(column_index, key_pt, value_pt);
+        const leaves = try self.validateMapColumnWrite(column_index, key_pt, value_pt);
+        const rows = try self.checkWrite(leaves, maps.len);
         const col_def = self.columns[column_index];
 
         // Definition levels of both leaves: 0 for a null map (optional map only), `empty_def`
@@ -625,10 +507,10 @@ pub const Writer = struct {
             },
         };
 
-        try self.writeNestedLeaf(K, columns[0], &keys, key_max_def, 1, col_def.codec);
-        try self.writeNestedLeaf(V, columns[1], &vals, value_max_def, 1, col_def.codec);
-        try self.setRowCount(maps.len);
-        self.state = .writing_columns;
+        var key_chunk = try self.writeEntries(K, leaves[0], &keys, key_max_def, 1, col_def.codec);
+        errdefer key_chunk.deinit(self.allocator);
+        const value_chunk = try self.writeEntries(V, leaves[1], &vals, value_max_def, 1, col_def.codec);
+        self.commit(leaves, &.{ key_chunk, value_chunk }, rows);
     }
 
     /// Write a map column with string keys and i32 values.
@@ -688,6 +570,7 @@ pub const Writer = struct {
             else => return error.TypeMismatch,
         };
         const leaves = self.leaves[column_index];
+        const row_count = try self.checkWrite(leaves, rows.len);
 
         const infos = try self.allocator.alloc(format.ColumnInfo, leaves.len);
         defer self.allocator.free(infos);
@@ -699,43 +582,21 @@ pub const Writer = struct {
             split.commit();
         }
 
-        for (split.leaves, leaves) |*entries, leaf| {
-            switch (entries.entries) {
-                inline else => |_, kind| {
+        const chunks = try self.allocator.alloc(WrittenChunk, leaves.len);
+        defer self.allocator.free(chunks);
+        var written: usize = 0;
+        errdefer for (chunks[0..written]) |*chunk| chunk.deinit(self.allocator);
+        for (split.leaves, leaves, chunks) |*entries, leaf, *chunk| {
+            chunk.* = switch (entries.entries) {
+                inline else => |_, kind| blk: {
                     const committed = entries.committed(kind);
-                    var result = values_writer.writeLeafChunk(
-                        kind,
-                        self.allocator,
-                        self.getWriter(),
-                        leaf.path,
-                        committed.values,
-                        .{ .def = committed.def, .rep = committed.rep, .max_def = entries.max_def, .max_rep = leaf.info.max_rep_level },
-                        self.current_offset,
-                        col_def.codec,
-                        .{ .order = leaf.order, .max_bound_len = self.statistics_max_bytes },
-                        .{
-                            .max_page_size = self.max_page_size,
-                            .page_index = try self.pageIndexFor(leaf.info.column_index, col_def.name, leaf.order),
-                        },
-                    ) catch |e| return mapColumnError(e);
-                    try self.flushWriter();
-                    // Keeps the metadata: no result.deinit.
-                    try self.storeChunk(leaf.info.column_index, &result);
+                    const levels: values_writer.Levels = .{ .def = committed.def, .rep = committed.rep, .max_def = entries.max_def, .max_rep = leaf.info.max_rep_level };
+                    break :blk try self.writeLeaf(kind, leaf, committed.values, levels, col_def.codec);
                 },
-            }
+            };
+            written += 1;
         }
-
-        // Set row count
-        if (self.num_rows) |existing| {
-            if (existing != (safe.castTo(i64, rows.len) catch return error.RowCountMismatch)) {
-                return error.RowCountMismatch;
-            }
-        } else {
-            if (rows.len > std.math.maxInt(i64)) return error.TooManyRows;
-            self.num_rows = try safe.castTo(i64, rows.len);
-        }
-
-        self.state = .writing_columns;
+        self.commit(leaves, chunks, row_count);
     }
 
     /// The key and value leaves of the map column.
@@ -751,11 +612,7 @@ pub const Writer = struct {
         if (col_def.type_ != expected_key_type) return error.TypeMismatch;
         if (value_type != expected_value_type) return error.TypeMismatch;
 
-        const leaves = self.leaves[column_index];
-        if (self.columns_written[leaves[0].info.column_index]) return error.ColumnAlreadyWritten;
-
-        self.state = .writing_columns;
-        return leaves;
+        return self.leaves[column_index];
     }
 
     /// Finalize and close the Parquet writer.
@@ -766,10 +623,26 @@ pub const Writer = struct {
         try self.checkPageIndexUnchanged();
         // Callers set `schema_name` after init.
         self.schema[0].name = self.schema_name;
-        if (self.write_page_index) try self.writePageIndexes();
-        try self.writeFooterToWriter(self.getWriter(), self.schema);
-        try self.flushWriter();
-        self.target_writer.target.close() catch return error.WriteError;
+
+        // The footer's copies of the chunks, which get the locations of the page indexes.
+        const chunks = self.allocator.alloc(format.ColumnChunk, self.slots.len) catch return error.OutOfMemory;
+        defer self.allocator.free(chunks);
+        for (self.slots, chunks) |slot, *chunk| chunk.* = (slot orelse return error.ColumnNotWritten).chunk;
+
+        if (self.write_page_index) {
+            // Every ColumnIndex, then every OffsetIndex; DynamicWriter uses the same order.
+            for (std.enums.values(column_writer.PageIndexPart)) |part| {
+                for (self.slots, chunks) |*slot, *chunk| {
+                    slot.*.?.writePageIndex(self.allocator, &self.target_writer, part, chunk) catch |e| return switch (e) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.WriteError => error.WriteError,
+                        error.IntegerOverflow => error.IntegerOverflow,
+                    };
+                }
+            }
+        }
+        try self.writeFooter(chunks);
+        self.target_writer.close() catch return error.WriteError;
 
         self.state = .closed;
     }
@@ -783,29 +656,17 @@ pub const Writer = struct {
         return func(self._to_owned_slice_ctx.?) catch return error.OutOfMemory;
     }
 
-    /// Build and serialize the footer metadata. Caller must free the returned bytes.
-    fn buildSerializedFooter(self: *Self, schema: []format.SchemaElement) WriterError![]u8 {
-        // Verify all physical columns were written and have valid chunks
-        for (self.columns_written, self.column_chunks) |written, maybe_chunk| {
-            if (!written) return error.ColumnNotWritten;
-            if (maybe_chunk == null) return error.ColumnNotWritten;
-        }
-
-        // Build row group with all physical columns
-        const column_chunks = self.allocator.alloc(format.ColumnChunk, self.column_chunks.len) catch return error.OutOfMemory;
-        defer self.allocator.free(column_chunks);
-
+    /// Writes the footer of the one row group of `chunks`, its length and the closing magic.
+    fn writeFooter(self: *Self, chunks: []format.ColumnChunk) WriterError!void {
         var total_byte_size: i64 = 0;
-        for (self.column_chunks, 0..) |maybe_chunk, i| {
-            const chunk = maybe_chunk.?;
-            column_chunks[i] = chunk;
+        for (chunks) |chunk| {
             if (chunk.meta_data) |md| {
                 total_byte_size = std.math.add(i64, total_byte_size, md.total_compressed_size) catch return error.IntegerOverflow;
             }
         }
 
         const row_group = format.RowGroup{
-            .columns = column_chunks,
+            .columns = chunks,
             .total_byte_size = total_byte_size,
             .num_rows = self.num_rows orelse 0,
             .sorting_columns = self.sorting_columns,
@@ -820,7 +681,7 @@ pub const Writer = struct {
         row_groups[0] = row_group;
 
         // Build GeoParquet metadata if there are geospatial columns
-        const geo_metadata = self.buildGeoParquetMetadata();
+        const geo_metadata = try self.buildGeoParquetMetadata();
         defer if (geo_metadata) |gm| {
             self.allocator.free(gm);
         };
@@ -840,7 +701,7 @@ pub const Writer = struct {
         // Build file metadata
         const metadata = format.FileMetaData{
             .version = 1,
-            .schema = schema,
+            .schema = self.schema,
             .num_rows = self.num_rows orelse 0,
             .row_groups = row_groups,
             .key_value_metadata = key_value_slice,
@@ -852,14 +713,18 @@ pub const Writer = struct {
         defer thrift_writer.deinit();
 
         metadata.serialize(&thrift_writer) catch return error.OutOfMemory;
+        const footer = thrift_writer.getWritten();
 
-        // Return a copy of the serialized bytes (caller owns)
-        return self.allocator.dupe(u8, thrift_writer.getWritten()) catch return error.OutOfMemory;
+        var len_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_buf, try safe.castTo(u32, footer.len), .little);
+        for ([_][]const u8{ footer, &len_buf, format.PARQUET_MAGIC }) |part| {
+            self.target_writer.write(part) catch return error.WriteError;
+        }
     }
 
     /// Build GeoParquet metadata JSON for geospatial columns.
     /// Returns null if there are no geospatial columns.
-    fn buildGeoParquetMetadata(self: *Self) ?[]u8 {
+    fn buildGeoParquetMetadata(self: *Self) error{OutOfMemory}!?[]u8 {
         if (!build_options.enable_geospatial) return null;
         // Count geospatial columns
         var geo_count: usize = 0;
@@ -875,22 +740,18 @@ pub const Writer = struct {
         if (geo_count == 0) return null;
 
         // Build GeoColumnInfo for each geospatial column
-        const geo_columns = self.allocator.alloc(geo.GeoColumnInfo, geo_count) catch return null;
+        const geo_columns = try self.allocator.alloc(geo.GeoColumnInfo, geo_count);
         defer self.allocator.free(geo_columns);
 
         var idx: usize = 0;
         var primary_column: ?[]const u8 = null;
 
-        for (self.columns, 0..) |col, col_idx| {
+        for (self.columns, self.leaves) |col, leaves| {
             if (col.logical_type) |lt| {
+                // A flat column's one leaf has the box; `close` has checked that it is written.
+                const bbox = if (leaves.len > 0) self.slots[leaves[0].info.column_index].?.bbox else column_writer.no_bbox;
                 switch (lt) {
                     .geometry => |g| {
-                        // Get bbox from the statistics builder if available
-                        const bbox = if (self.geo_stats_builders.get(col_idx)) |builder|
-                            builder.bbox_builder.build()
-                        else
-                            null;
-
                         geo_columns[idx] = .{
                             .name = col.name,
                             .crs = g.crs,
@@ -903,12 +764,6 @@ pub const Writer = struct {
                         idx += 1;
                     },
                     .geography => |g| {
-                        // Get bbox from the statistics builder if available
-                        const bbox = if (self.geo_stats_builders.get(col_idx)) |builder|
-                            builder.bbox_builder.build()
-                        else
-                            null;
-
                         geo_columns[idx] = .{
                             .name = col.name,
                             .crs = g.crs,
@@ -925,77 +780,54 @@ pub const Writer = struct {
             }
         }
 
-        return geo.generateMetadata(self.allocator, geo_columns, primary_column) catch null;
+        return geo.generateMetadata(self.allocator, geo_columns, primary_column) catch return error.OutOfMemory;
     }
 
-    /// Write footer bytes to output (shared logic for writer and target)
-    fn writeFooterBytes(footer_bytes: []const u8, writeAllFn: anytype) WriterError!void {
-        // Write footer
-        writeAllFn(footer_bytes) catch return error.WriteError;
-
-        // Write footer length (4 bytes, little-endian)
-        var len_buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len_buf, try safe.castTo(u32, footer_bytes.len), .little);
-        writeAllFn(&len_buf) catch return error.WriteError;
-
-        // Write magic bytes
-        writeAllFn(format.PARQUET_MAGIC) catch return error.WriteError;
-    }
-
-    /// Internal: write footer to a generic writer
-    fn writeFooterToWriter(self: *Self, writer: *std.Io.Writer, schema: []format.SchemaElement) WriterError!void {
-        const footer_bytes = try self.buildSerializedFooter(schema);
-        defer self.allocator.free(footer_bytes);
-
-        writer.writeAll(footer_bytes) catch return error.WriteError;
-
-        var len_buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len_buf, try safe.castTo(u32, footer_bytes.len), .little);
-        writer.writeAll(&len_buf) catch return error.WriteError;
-
-        writer.writeAll(format.PARQUET_MAGIC) catch return error.WriteError;
-    }
-
-    fn validateColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError!Leaf {
+    fn validateColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError![]const Leaf {
         if (self.state == .closed) return error.InvalidState;
         if (column_index >= self.columns.len) return error.InvalidColumnIndex;
 
         const col_def = self.columns[column_index];
         if (try Shape.of(col_def) != .flat) return error.TypeMismatch;
-        const leaf = self.leaves[column_index][0];
-        if (self.columns_written[leaf.info.column_index]) return error.ColumnAlreadyWritten;
         if (col_def.type_ != expected_type) return error.TypeMismatch;
-
-        self.state = .writing_columns;
-        return leaf;
+        return self.leaves[column_index];
     }
 
-    fn recordColumnWrite(self: *Self, physical_column_index: usize, result: *column_writer.ColumnChunkResult, num_values: usize) WriterError!void {
-        try self.storeChunk(physical_column_index, result);
-        try self.setRowCount(num_values);
+    /// The checks of every column write after those of the shape and the types: the leaves
+    /// are not written, the row count is that of the columns before them, and
+    /// `write_page_index` is unchanged. Returns the row count.
+    fn checkWrite(self: *const Self, leaves: []const Leaf, row_count: usize) WriterError!i64 {
+        for (leaves) |leaf| if (self.slots[leaf.info.column_index] != null) return error.ColumnAlreadyWritten;
+        const rows = safe.castTo(i64, row_count) catch return error.TooManyRows;
+        if (self.num_rows) |existing| if (existing != rows) return error.RowCountMismatch;
+        try self.checkPageIndexUnchanged();
+        return rows;
     }
 
-    /// Marks the physical column written and keeps the chunk's metadata for the footer.
-    fn storeChunk(self: *Self, physical_column_index: usize, result: *column_writer.ColumnChunkResult) WriterError!void {
-        self.columns_written[physical_column_index] = true;
-        self.current_offset = std.math.add(i64, self.current_offset, try safe.castTo(i64, result.total_bytes)) catch return error.IntegerOverflow;
-        self.column_chunks[physical_column_index] = .{
-            .file_path = null,
-            .file_offset = result.file_offset,
-            .meta_data = result.metadata,
-        };
+    /// Makes the written chunks of `leaves` part of the file.
+    fn commit(self: *Self, leaves: []const Leaf, chunks: []const WrittenChunk, rows: i64) void {
+        for (leaves, chunks) |leaf, chunk| self.slots[leaf.info.column_index] = chunk;
+        self.num_rows = rows;
+        self.page_index_on = self.write_page_index;
     }
 
-    /// Sets the file's row count, or checks it against the count of an earlier column.
-    fn setRowCount(self: *Self, num_values: usize) WriterError!void {
-        if (self.num_rows) |existing| {
-            if (existing != (safe.castTo(i64, num_values) catch return error.RowCountMismatch)) {
-                return error.RowCountMismatch;
-            }
-        } else {
-            if (num_values > std.math.maxInt(i64)) return error.TooManyRows;
-            self.num_rows = try safe.castTo(i64, num_values);
+    fn chunkBounds(self: *const Self, leaf: Leaf) column_writer.ChunkBounds {
+        return .{ .order = leaf.order, .max_bound_len = self.statistics_max_bytes };
+    }
+
+    /// The bounding box of the values of a GEOMETRY or GEOGRAPHY column.
+    fn boundingBox(col_def: ColumnDef, values: []const Optional([]const u8)) column_writer.Bbox {
+        if (!build_options.enable_geospatial) return column_writer.no_bbox;
+        switch (col_def.logical_type orelse return null) {
+            .geometry, .geography => {},
+            else => return null,
         }
+        var builder: geo.BoundingBoxBuilder = .init();
+        for (values) |value| switch (value) {
+            .value => |wkb| builder.update(wkb),
+            .null_value => {},
+        };
+        return builder.build();
     }
 
     /// Count schema elements needed for a SchemaNode
@@ -1428,22 +1260,16 @@ pub const Writer = struct {
         return schema;
     }
 
-    /// A new page index builder for physical column `physical_idx` of the top-level column
-    /// `column_name`, or null when `write_page_index` is off or `page_index_columns` leaves
-    /// the column out.
-    fn pageIndexFor(self: *Self, physical_idx: usize, column_name: []const u8, order: format.ColumnOrder) WriterError!?*page_index_writer.PageIndexBuilder {
-        try self.checkPageIndexUnchanged();
-        if (self.page_index_on == null) self.page_index_on = self.write_page_index;
+    /// A page index builder for the chunk of `leaf`, or null when `write_page_index` is off or
+    /// `page_index_columns` leaves its top-level column out.
+    fn pageIndexFor(self: *const Self, leaf: Leaf) ?page_index_writer.PageIndexBuilder {
         if (!self.write_page_index) return null;
         if (self.page_index_columns) |names| {
             for (names) |name| {
-                if (std.mem.eql(u8, name, column_name)) break;
+                if (std.mem.eql(u8, name, leaf.path[0])) break;
             } else return null;
         }
-        // A failed write of the column leaves a builder behind.
-        if (self.page_index_builders[physical_idx]) |*b| b.deinit();
-        self.page_index_builders[physical_idx] = page_index_writer.PageIndexBuilder.init(self.allocator, order);
-        return &self.page_index_builders[physical_idx].?;
+        return .init(self.allocator, leaf.order);
     }
 
     /// `error.InvalidState` when `write_page_index` changed after the first column was written.
@@ -1451,74 +1277,48 @@ pub const Writer = struct {
         if (self.page_index_on) |on| if (on != self.write_page_index) return error.InvalidState;
     }
 
-    /// Writes one leaf column chunk of a list, struct or map column and keeps its metadata.
-    /// Pages end only before a row; with `write_page_index`, each page is recorded.
-    fn writeNestedLeaf(
+    /// Writes one leaf column chunk of a list, struct or map column.
+    fn writeEntries(
         self: *Self,
         comptime T: type,
-        column: Leaf,
+        leaf: Leaf,
         entries: *const LeafEntries(T),
         max_def: u8,
         max_rep: u8,
         codec: format.CompressionCodec,
-    ) WriterError!void {
-        const physical_idx = column.info.column_index;
-        var result = values_writer.writeLeafChunk(
-            comptime values_writer.kindOf(T),
-            self.allocator,
-            self.getWriter(),
-            column.path,
-            entries.values.items,
-            .{ .def = entries.def.items, .rep = entries.rep.items, .max_def = max_def, .max_rep = max_rep },
-            self.current_offset,
-            codec,
-            .{ .order = column.order, .max_bound_len = self.statistics_max_bytes },
-            .{
-                .max_page_size = self.max_page_size,
-                .page_index = try self.pageIndexFor(physical_idx, column.path[0], column.order),
-            },
-        ) catch |e| return mapColumnError(e);
-        try self.flushWriter();
-        try self.storeChunk(physical_idx, &result);
+    ) WriterError!WrittenChunk {
+        const levels: values_writer.Levels = .{ .def = entries.def.items, .rep = entries.rep.items, .max_def = max_def, .max_rep = max_rep };
+        return self.writeLeaf(comptime values_writer.kindOf(T), leaf, entries.values.items, levels, codec);
     }
 
-    /// Writes the ColumnIndex of every column chunk, then the OffsetIndex of every column
-    /// chunk, at the current offset, and records their locations in the chunks' metadata.
-    /// DynamicWriter uses the same order.
-    fn writePageIndexes(self: *Self) WriterError!void {
-        const allocator = self.allocator;
-        const writer = self.getWriter();
-        for ([_]bool{ true, false }) |column_index| {
-            for (self.page_index_builders, self.column_chunks) |*maybe, *maybe_chunk| {
-                const builder = if (maybe.*) |*b| b else continue;
-                const chunk = if (maybe_chunk.*) |*c| c else continue;
-
-                var tw = thrift.CompactWriter.init(allocator);
-                defer tw.deinit();
-                if (column_index) {
-                    var ci = (builder.buildColumnIndex(allocator) catch return error.OutOfMemory) orelse continue;
-                    defer ci.deinit(allocator);
-                    ci.serialize(&tw) catch return error.OutOfMemory;
-                } else {
-                    var oi = builder.buildOffsetIndex(allocator) catch return error.OutOfMemory;
-                    defer oi.deinit(allocator);
-                    oi.serialize(&tw) catch return error.OutOfMemory;
-                }
-                const blob = tw.getWritten();
-                writer.writeAll(blob) catch return error.WriteError;
-
-                const length = try safe.castTo(i32, blob.len);
-                if (column_index) {
-                    chunk.column_index_offset = self.current_offset;
-                    chunk.column_index_length = length;
-                } else {
-                    chunk.offset_index_offset = self.current_offset;
-                    chunk.offset_index_length = length;
-                }
-                self.current_offset = std.math.add(i64, self.current_offset, length) catch return error.IntegerOverflow;
-            }
-        }
-        try self.flushWriter();
+    /// Writes the column chunk of a nested leaf. Pages end only before a row; with
+    /// `write_page_index`, each page is recorded.
+    fn writeLeaf(
+        self: *Self,
+        comptime kind: values_writer.Kind,
+        leaf: Leaf,
+        values: []const values_writer.Elem(kind),
+        levels: values_writer.Levels,
+        codec: format.CompressionCodec,
+    ) WriterError!WrittenChunk {
+        var page_index = self.pageIndexFor(leaf);
+        errdefer if (page_index) |*p| p.deinit();
+        const result = values_writer.writeLeafChunk(
+            kind,
+            self.allocator,
+            self.target_writer.writer(),
+            leaf.path,
+            values,
+            levels,
+            self.target_writer.position,
+            codec,
+            self.chunkBounds(leaf),
+            .{
+                .max_page_size = self.max_page_size,
+                .page_index = if (page_index) |*p| p else null,
+            },
+        ) catch |e| return mapColumnError(e);
+        return .init(result, page_index);
     }
 
     fn mapColumnError(e: column_writer.ColumnWriteError) WriterError {

@@ -127,16 +127,13 @@ test "GeoParquet generateMetadata" {
 // =============================================================================
 
 test "BoundingBoxBuilder single point" {
-    const allocator = std.testing.allocator;
-
     // WKB Point(10.0, 20.0)
     const wkb_data = [_]u8{
         0x01, // Little endian
         0x01, 0x00, 0x00, 0x00, // Type = 1 (Point XY)
     } ++ @as([8]u8, @bitCast(@as(f64, 10.0))) ++ @as([8]u8, @bitCast(@as(f64, 20.0)));
 
-    var builder = geo.BoundingBoxBuilder.init(allocator);
-    defer builder.deinit();
+    var builder = geo.BoundingBoxBuilder.init();
 
     builder.update(&wkb_data);
 
@@ -151,10 +148,7 @@ test "BoundingBoxBuilder single point" {
 }
 
 test "BoundingBoxBuilder invalid WKB" {
-    const allocator = std.testing.allocator;
-
-    var builder = geo.BoundingBoxBuilder.init(allocator);
-    defer builder.deinit();
+    var builder = geo.BoundingBoxBuilder.init();
 
     // Invalid: too short
     const invalid = [_]u8{ 0x01, 0x01 };
@@ -165,10 +159,7 @@ test "BoundingBoxBuilder invalid WKB" {
 }
 
 test "BoundingBoxBuilder empty returns null" {
-    const allocator = std.testing.allocator;
-
-    var builder = geo.BoundingBoxBuilder.init(allocator);
-    defer builder.deinit();
+    var builder = geo.BoundingBoxBuilder.init();
 
     // No updates
     try std.testing.expect(builder.build() == null);
@@ -187,8 +178,7 @@ test "WkbGeometryBounder parse Point XY" {
         0x01, 0x00, 0x00, 0x00, // Type = 1 (Point XY)
     } ++ @as([8]u8, @bitCast(@as(f64, 1.0))) ++ @as([8]u8, @bitCast(@as(f64, 2.0)));
 
-    var bounder = geo.WkbGeometryBounder.init(allocator);
-    defer bounder.deinit();
+    var bounder = geo.WkbGeometryBounder.init();
 
     try bounder.mergeGeometry(&wkb_data);
 
@@ -232,8 +222,7 @@ test "WkbGeometryBounder parse LineString XY" {
         pos += 8;
     }
 
-    var bounder = geo.WkbGeometryBounder.init(allocator);
-    defer bounder.deinit();
+    var bounder = geo.WkbGeometryBounder.init();
 
     try bounder.mergeGeometry(&wkb_data);
 

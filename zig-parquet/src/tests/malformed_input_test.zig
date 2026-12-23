@@ -822,8 +822,7 @@ test "WKB collections nested past the limit are an error" {
         for (0..depth) |i| value[i * collection.len ..][0..collection.len].* = collection;
         value[depth * collection.len ..][0..point.len].* = point;
 
-        var bounder = wkb.WkbGeometryBounder.init(testing.allocator);
-        defer bounder.deinit();
+        var bounder = wkb.WkbGeometryBounder.init();
         if (depth <= 32) {
             try bounder.mergeGeometry(value);
         } else {

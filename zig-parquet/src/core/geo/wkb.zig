@@ -139,31 +139,23 @@ pub const WkbGeometryBounder = struct {
     min: [4]f64,
     max: [4]f64,
 
-    /// Set of geometry type codes encountered
-    geometry_types: std.AutoHashMap(i32, void),
-
-    allocator: std.mem.Allocator,
+    /// The geometry types encountered: bit `dimensions * 7 + type - 1` for the type code
+    /// `dimensions * 1000 + type`, of 7 types in 4 dimensions.
+    geometry_types: u32,
 
     const Self = @This();
     const inf = std.math.inf(f64);
 
-    pub fn init(allocator: std.mem.Allocator) Self {
+    pub fn init() Self {
         return .{
             .min = .{ inf, inf, inf, inf },
             .max = .{ -inf, -inf, -inf, -inf },
-            .geometry_types = std.AutoHashMap(i32, void).init(allocator),
-            .allocator = allocator,
+            .geometry_types = 0,
         };
     }
 
-    pub fn deinit(self: *Self) void {
-        self.geometry_types.deinit();
-    }
-
     pub fn reset(self: *Self) void {
-        self.min = .{ inf, inf, inf, inf };
-        self.max = .{ -inf, -inf, -inf, -inf };
-        self.geometry_types.clearRetainingCapacity();
+        self.* = .init();
     }
 
     /// Parse WKB and accumulate bounds and geometry types
@@ -202,7 +194,9 @@ pub const WkbGeometryBounder = struct {
 
         // Record geometry type at top level only (per Arrow convention)
         if (depth == 0) {
-            try self.geometry_types.put(safe.castTo(i32, wkb_type) catch return error.InvalidGeometryType, {});
+            // At most 3 * 7 + 6, with the two ranges checked above.
+            const bit: u5 = safe.castTo(u5, dim_code * 7 + base_type - 1) catch unreachable;
+            self.geometry_types |= @as(u32, 1) << bit;
         }
 
         // Parse geometry based on type
@@ -283,20 +277,17 @@ pub const WkbGeometryBounder = struct {
 
     /// Get sorted list of geometry type codes
     pub fn getGeometryTypes(self: *const Self, allocator: std.mem.Allocator) ![]i32 {
-        const count = self.geometry_types.count();
+        const count = @popCount(self.geometry_types);
         if (count == 0) return &.{};
 
         const types = try allocator.alloc(i32, count);
-        errdefer allocator.free(types);
-
-        var i: usize = 0;
-        var iter = self.geometry_types.keyIterator();
-        while (iter.next()) |key| {
-            types[i] = key.*;
-            i += 1;
+        var rest = self.geometry_types;
+        // The lowest bit first gives the codes in ascending order.
+        for (types) |*code| {
+            const bit: i32 = @ctz(rest);
+            code.* = @divTrunc(bit, 7) * 1000 + @rem(bit, 7) + 1;
+            rest &= rest - 1;
         }
-
-        std.mem.sort(i32, types, {}, std.sort.asc(i32));
         return types;
     }
 };
@@ -327,8 +318,7 @@ test "WkbGeometryBounder parse Point XY" {
         0x01, 0x00, 0x00, 0x00, // Type = 1 (Point XY)
     } ++ @as([8]u8, @bitCast(@as(f64, 1.0))) ++ @as([8]u8, @bitCast(@as(f64, 2.0)));
 
-    var bounder = WkbGeometryBounder.init(allocator);
-    defer bounder.deinit();
+    var bounder = WkbGeometryBounder.init();
 
     try bounder.mergeGeometry(&wkb);
 
@@ -372,8 +362,7 @@ test "WkbGeometryBounder parse LineString XY" {
         pos += 8;
     }
 
-    var bounder = WkbGeometryBounder.init(allocator);
-    defer bounder.deinit();
+    var bounder = WkbGeometryBounder.init();
 
     try bounder.mergeGeometry(&wkb_data);
 
@@ -398,8 +387,7 @@ test "WkbGeometryBounder parse Point XYZ" {
     @memcpy(wkb_data[13..][0..8], &@as([8]u8, @bitCast(@as(f64, 2.0))));
     @memcpy(wkb_data[21..][0..8], &@as([8]u8, @bitCast(@as(f64, 3.0))));
 
-    var bounder = WkbGeometryBounder.init(allocator);
-    defer bounder.deinit();
+    var bounder = WkbGeometryBounder.init();
 
     try bounder.mergeGeometry(&wkb_data);
 
@@ -413,11 +401,21 @@ test "WkbGeometryBounder parse Point XYZ" {
     try std.testing.expectEqual(@as(i32, 1001), types[0]); // Point Z = 1001
 }
 
-test "WkbGeometryBounder empty after reset" {
-    const allocator = std.testing.allocator;
+test "WkbGeometryBounder gives the geometry types in ascending order" {
+    var bounder = WkbGeometryBounder.init();
+    // Empty multi geometries and collections of the highest and lowest codes, one twice.
+    for ([_]u32{ 3007, 1004, 4, 3007, 2005 }) |code| {
+        var value = [_]u8{1} ++ @as([8]u8, @splat(0));
+        std.mem.writeInt(u32, value[1..5], code, .little);
+        try bounder.mergeGeometry(&value);
+    }
+    const types = try bounder.getGeometryTypes(std.testing.allocator);
+    defer std.testing.allocator.free(types);
+    try std.testing.expectEqualSlices(i32, &.{ 4, 1004, 2005, 3007 }, types);
+}
 
-    var bounder = WkbGeometryBounder.init(allocator);
-    defer bounder.deinit();
+test "WkbGeometryBounder empty after reset" {
+    var bounder = WkbGeometryBounder.init();
 
     // All dimensions should be empty initially
     try std.testing.expect(bounder.isEmpty(0));

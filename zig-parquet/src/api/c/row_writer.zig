@@ -181,7 +181,7 @@ pub export fn zp_row_writer_set_compression(
     codec: c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    if (handle.writer.began) {
+    if (handle.writer.hasBegun()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "cannot set compression after begin");
         return handle.err_ctx.code;
     }
@@ -200,7 +200,7 @@ pub export fn zp_row_writer_set_column_codec(
     codec: c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    if (handle.writer.began) {
+    if (handle.writer.hasBegun()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "cannot set column codec after begin");
         return handle.err_ctx.code;
     }

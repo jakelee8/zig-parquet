@@ -830,12 +830,9 @@ test "multi-page: struct with list field" {
 
         // Build the tags list value first (can't nest list inside struct builder)
         const tag_count = (i % 3) + 1;
-        try writer.beginList(1);
-        for (0..tag_count) |j| {
-            try writer.appendNestedValue(1, .{ .int32_val = @intCast(i * 100 + j) });
-        }
-        try writer.endList(1);
-        const tags_val = writer.current_row[1];
+        var tag_items: [3]parquet.Value = undefined;
+        for (tag_items[0..tag_count], 0..) |*item, j| item.* = .{ .int32_val = @intCast(i * 100 + j) };
+        const tags_val: parquet.Value = .{ .list_val = tag_items[0..tag_count] };
 
         // Now build the struct with label and the pre-built tags list
         try writer.beginStruct(1);

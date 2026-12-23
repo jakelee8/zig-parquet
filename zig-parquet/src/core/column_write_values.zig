@@ -450,16 +450,8 @@ fn Chunk(comptime kind: Kind) type {
                 if (e0 >= num_entries) break;
             }
 
-            const path = try allocator.alloc([]const u8, self.path_in_schema.len);
-            var copied: usize = 0;
-            errdefer {
-                for (path[0..copied]) |seg| allocator.free(seg);
-                allocator.free(path);
-            }
-            for (self.path_in_schema, path) |seg, *p| {
-                p.* = try allocator.dupe(u8, seg);
-                copied += 1;
-            }
+            const path = try column_writer.dupePath(allocator, self.path_in_schema);
+            errdefer column_writer.freePath(allocator, path);
             const encodings = if (dict != null)
                 try allocator.dupe(format.Encoding, &.{ .plain, .rle, .rle_dictionary })
             else

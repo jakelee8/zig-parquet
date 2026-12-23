@@ -17,6 +17,7 @@ const statistics = @import("statistics.zig");
 const page_index_writer = @import("page_index_writer.zig");
 const safe = @import("safe.zig");
 const build_options = @import("build_options");
+const WriteTargetWriter = @import("write_target.zig").WriteTargetWriter;
 
 const Optional = types.Optional;
 
@@ -123,26 +124,120 @@ pub const ColumnChunkResult = struct {
     total_bytes: usize,
 
     pub fn deinit(self: *ColumnChunkResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.metadata.encodings);
-        for (self.metadata.path_in_schema) |path| {
-            allocator.free(path);
+        freeMetadata(allocator, self.metadata);
+    }
+};
+
+/// Frees what a column writer allocated for a chunk's metadata.
+fn freeMetadata(allocator: std.mem.Allocator, metadata: format.ColumnMetaData) void {
+    allocator.free(metadata.encodings);
+    for (metadata.path_in_schema) |path| {
+        allocator.free(path);
+    }
+    allocator.free(metadata.path_in_schema);
+    if (metadata.statistics) |stats| {
+        freeStatistics(allocator, stats);
+    }
+    if (metadata.geospatial_statistics) |geo_stats| {
+        var gs = geo_stats;
+        gs.deinit(allocator);
+    }
+}
+
+/// The bounding box of a geospatial column's chunk. Nothing without the build option
+/// `enable_geospatial`.
+pub const Bbox = if (build_options.enable_geospatial) ?format.BoundingBox else void;
+
+pub const no_bbox: Bbox = if (build_options.enable_geospatial) null else {};
+
+/// A column chunk in the file and what a writer keeps of it for the footer.
+pub const WrittenChunk = struct {
+    chunk: format.ColumnChunk,
+    /// The page index entries of the chunk's data pages, when the file gets indexes.
+    page_index: ?page_index_writer.PageIndexBuilder,
+    bbox: Bbox = no_bbox,
+
+    /// Takes over the metadata of `result` and the page index.
+    pub fn init(result: ColumnChunkResult, page_index: ?page_index_writer.PageIndexBuilder) WrittenChunk {
+        return .{
+            .chunk = .{ .file_path = null, .file_offset = result.file_offset, .meta_data = result.metadata },
+            .page_index = page_index,
+        };
+    }
+
+    pub fn deinit(self: *WrittenChunk, allocator: std.mem.Allocator) void {
+        if (self.chunk.meta_data) |metadata| freeMetadata(allocator, metadata);
+        if (self.page_index) |*page_index| page_index.deinit();
+    }
+
+    /// Writes one part of the chunk's page index to `output` and records its location in
+    /// `footer_chunk`, the copy of the chunk that goes into the footer. Writes nothing for a
+    /// chunk without a page index, and no ColumnIndex where the format allows none.
+    pub fn writePageIndex(
+        self: *const WrittenChunk,
+        allocator: std.mem.Allocator,
+        output: *WriteTargetWriter,
+        part: PageIndexPart,
+        footer_chunk: *format.ColumnChunk,
+    ) error{ OutOfMemory, WriteError, IntegerOverflow }!void {
+        const builder = if (self.page_index) |*page_index| page_index else return;
+        var tw = thrift.CompactWriter.init(allocator);
+        defer tw.deinit();
+        switch (part) {
+            .column_index => {
+                var column_index = (builder.buildColumnIndex(allocator) catch return error.OutOfMemory) orelse return;
+                defer column_index.deinit(allocator);
+                column_index.serialize(&tw) catch return error.OutOfMemory;
+            },
+            .offset_index => {
+                var offset_index = builder.buildOffsetIndex(allocator) catch return error.OutOfMemory;
+                defer offset_index.deinit(allocator);
+                offset_index.serialize(&tw) catch return error.OutOfMemory;
+            },
         }
-        allocator.free(self.metadata.path_in_schema);
-        // Free statistics if present
-        if (self.metadata.statistics) |stats| {
-            freeStatistics(allocator, stats);
-        }
-        // Free geospatial statistics if present
-        if (self.metadata.geospatial_statistics) |*geo_stats| {
-            var gs = geo_stats.*;
-            gs.deinit(allocator);
+        const blob = tw.getWritten();
+        const length = try safe.castTo(i32, blob.len);
+        const offset = output.position;
+        output.write(blob) catch return error.WriteError;
+        switch (part) {
+            .column_index => {
+                footer_chunk.column_index_offset = offset;
+                footer_chunk.column_index_length = length;
+            },
+            .offset_index => {
+                footer_chunk.offset_index_offset = offset;
+                footer_chunk.offset_index_length = length;
+            },
         }
     }
 };
 
+/// The two parts of a page index, in the order in which a file holds them.
+pub const PageIndexPart = enum { column_index, offset_index };
+
 // =============================================================================
 // Helper Functions
 // =============================================================================
+
+/// A copy of `path_in_schema`, freed with `freePath`.
+pub fn dupePath(allocator: std.mem.Allocator, path_in_schema: []const []const u8) error{OutOfMemory}![][]const u8 {
+    const path = try allocator.alloc([]const u8, path_in_schema.len);
+    var copied: usize = 0;
+    errdefer {
+        for (path[0..copied]) |segment| allocator.free(segment);
+        allocator.free(path);
+    }
+    for (path_in_schema, path) |segment, *copy| {
+        copy.* = try allocator.dupe(u8, segment);
+        copied += 1;
+    }
+    return path;
+}
+
+pub fn freePath(allocator: std.mem.Allocator, path: []const []const u8) void {
+    for (path) |segment| allocator.free(segment);
+    allocator.free(path);
+}
 
 /// Free statistics memory
 pub fn freeStatistics(allocator: std.mem.Allocator, stats: format.Statistics) void {
@@ -425,15 +520,12 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
     }
 
     // Build metadata (integer dict function)
-    const path = allocator.alloc([]const u8, path_in_schema.len) catch return error.OutOfMemory;
-    for (path_in_schema, 0..) |segment, i| {
-        path[i] = allocator.dupe(u8, segment) catch return error.OutOfMemory;
-    }
+    const path = try dupePath(allocator, path_in_schema);
+    errdefer freePath(allocator, path);
 
-    const encodings = allocator.alloc(format.Encoding, 3) catch return error.OutOfMemory;
-    encodings[0] = .plain; // Dictionary page
-    encodings[1] = .rle; // Definition levels
-    encodings[2] = .rle_dictionary; // Data page
+    // The dictionary page, the definition levels and the data pages.
+    const encodings = allocator.dupe(format.Encoding, &.{ .plain, .rle, .rle_dictionary }) catch return error.OutOfMemory;
+    errdefer allocator.free(encodings);
 
     return .{
         .metadata = .{
@@ -655,15 +747,12 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
     }
 
     // Build metadata (byte array dict function)
-    const path = allocator.alloc([]const u8, path_in_schema.len) catch return error.OutOfMemory;
-    for (path_in_schema, 0..) |segment, i| {
-        path[i] = allocator.dupe(u8, segment) catch return error.OutOfMemory;
-    }
+    const path = try dupePath(allocator, path_in_schema);
+    errdefer freePath(allocator, path);
 
-    const encodings = allocator.alloc(format.Encoding, 3) catch return error.OutOfMemory;
-    encodings[0] = .plain; // Dictionary page
-    encodings[1] = .rle; // Definition levels
-    encodings[2] = .rle_dictionary; // Data page
+    // The dictionary page, the definition levels and the data pages.
+    const encodings = allocator.dupe(format.Encoding, &.{ .plain, .rle, .rle_dictionary }) catch return error.OutOfMemory;
+    errdefer allocator.free(encodings);
 
     return .{
         .metadata = .{
@@ -966,6 +1055,7 @@ fn writeFlatChunk(
         const compressed_data = if (codec != .uncompressed) blk: {
             break :blk compress.compress(allocator, page_result.data, codec) catch |err| switch (err) {
                 error.UnsupportedCompression => return error.UnsupportedCompression,
+                error.OutOfMemory => return error.OutOfMemory,
                 else => return error.CompressionError,
             };
         } else page_result.data;
@@ -1004,19 +1094,12 @@ fn writeFlatChunk(
         offset = chunk_end;
     }
 
-    const path = allocator.alloc([]const u8, path_in_schema.len) catch return error.OutOfMemory;
-    var copied: usize = 0;
-    errdefer {
-        for (path[0..copied]) |seg| allocator.free(seg);
-        allocator.free(path);
-    }
-    for (path_in_schema, path) |segment, *dst| {
-        dst.* = allocator.dupe(u8, segment) catch return error.OutOfMemory;
-        copied += 1;
-    }
+    const path = try dupePath(allocator, path_in_schema);
+    errdefer freePath(allocator, path);
 
     // Definition levels, then values.
     const encodings = allocator.dupe(format.Encoding, &.{ .rle, value_encoding }) catch return error.OutOfMemory;
+    errdefer allocator.free(encodings);
 
     return .{
         .metadata = .{

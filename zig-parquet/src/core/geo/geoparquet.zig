@@ -91,19 +91,21 @@ pub fn generateMetadata(
             for (types) |t| {
                 try type_strings.append(allocator, wkbTypeToString(t));
             }
+            try type_slices.ensureUnusedCapacity(allocator, 1);
             const type_slice = try allocator.dupe([]const u8, type_strings.items[start..]);
-            try type_slices.append(allocator, type_slice);
+            type_slices.appendAssumeCapacity(type_slice);
             col_meta.geometry_types = type_slice;
         }
 
         // Bbox
         if (col.bbox) |bbox| {
+            try bbox_arrays.ensureUnusedCapacity(allocator, 1);
             const bbox_arr = try allocator.alloc(f64, 4);
             bbox_arr[0] = bbox.xmin;
             bbox_arr[1] = bbox.ymin;
             bbox_arr[2] = bbox.xmax;
             bbox_arr[3] = bbox.ymax;
-            try bbox_arrays.append(allocator, bbox_arr);
+            bbox_arrays.appendAssumeCapacity(bbox_arr);
             col_meta.bbox = bbox_arr;
         }
 

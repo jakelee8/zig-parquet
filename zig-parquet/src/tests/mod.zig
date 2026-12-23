@@ -46,4 +46,5 @@ test {
     _ = @import("unsigned_test.zig");
     _ = @import("writer_shape_test.zig");
     _ = @import("filter_order_test.zig");
+    _ = @import("writer_atomic_test.zig");
 }

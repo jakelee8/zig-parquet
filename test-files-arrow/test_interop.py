@@ -528,3 +528,14 @@ class TestBounds:
         table = pq.read_table(interop_path("bounds.parquet"))
         for name, values in self.VALUES.items():
             assert [float(v) if name == "f16_col" else v for v in table.column(name).to_pylist()] == values
+
+
+class TestUnusedBytes:
+    """A file whose column chunks have unused bytes between them."""
+
+    def test_values(self):
+        table = pq.read_table(interop_path("unused_bytes.parquet"))
+        assert table.to_pylist() == [
+            {"fixed_col": fixed, "int_col": number}
+            for fixed, number in [(b"xxxx", 1), (b"yyyy", 2), (b"zzzz", 3)]
+        ]
