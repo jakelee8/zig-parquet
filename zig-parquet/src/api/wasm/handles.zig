@@ -110,12 +110,74 @@ fn structWrapperRelease(arr: *ArrowArray) callconv(.c) void {
 }
 
 // ============================================================================
+// Callback readers and writers with their context
+// ============================================================================
+
+/// A callback reader that owns the context its callbacks take.
+const OwnedReader = struct {
+    callback: CallbackReader,
+    destroy_ctx: *const fn (*anyopaque) void,
+
+    /// `ctx` is a struct with `readAt` and `size`.
+    fn create(ctx: anytype) error{OutOfMemory}!*OwnedReader {
+        const Ctx = @TypeOf(ctx);
+        const owned_ctx = try createCopy(ctx);
+        errdefer backing_allocator.destroy(owned_ctx);
+        return createCopy(OwnedReader{
+            .callback = .{ .ctx = owned_ctx, .read_at_fn = Ctx.readAt, .size_fn = Ctx.size },
+            .destroy_ctx = destroyFn(Ctx),
+        });
+    }
+
+    fn destroy(self: *OwnedReader) void {
+        self.destroy_ctx(self.callback.ctx);
+        backing_allocator.destroy(self);
+    }
+};
+
+/// A callback writer that owns the context its callbacks take.
+const OwnedWriter = struct {
+    callback: CallbackWriter,
+    destroy_ctx: *const fn (*anyopaque) void,
+
+    /// `ctx` is a struct with `write` and `close`.
+    fn create(ctx: anytype) error{OutOfMemory}!*OwnedWriter {
+        const Ctx = @TypeOf(ctx);
+        const owned_ctx = try createCopy(ctx);
+        errdefer backing_allocator.destroy(owned_ctx);
+        return createCopy(OwnedWriter{
+            .callback = .{ .ctx = owned_ctx, .write_fn = Ctx.write, .close_fn = Ctx.close },
+            .destroy_ctx = destroyFn(Ctx),
+        });
+    }
+
+    fn destroy(self: *OwnedWriter) void {
+        self.destroy_ctx(self.callback.ctx);
+        backing_allocator.destroy(self);
+    }
+};
+
+fn createCopy(value: anytype) error{OutOfMemory}!*@TypeOf(value) {
+    const ptr = try backing_allocator.create(@TypeOf(value));
+    ptr.* = value;
+    return ptr;
+}
+
+fn destroyFn(comptime T: type) *const fn (*anyopaque) void {
+    return struct {
+        fn destroy(ptr: *anyopaque) void {
+            backing_allocator.destroy(@as(*T, @ptrCast(@alignCast(ptr))));
+        }
+    }.destroy;
+}
+
+// ============================================================================
 // Reader Handle
 // ============================================================================
 
 const ReaderBackend = union(enum) {
     buffer: *BufferReader,
-    callback: *CallbackReader,
+    callback: *OwnedReader,
 };
 
 pub const ReaderHandle = struct {
@@ -157,7 +219,8 @@ pub const ReaderHandle = struct {
         errdefer allocator.destroy(br);
         br.* = BufferReader.init(data[0..len]);
 
-        const info = parquet_reader.parseFooter(allocator, br.reader()) catch |e| return e;
+        const info = try parquet_reader.parseFooter(allocator, br.reader());
+        errdefer info.arena.deinit();
 
         const handle = try allocator.create(ReaderHandle);
         handle.* = .{
@@ -170,21 +233,22 @@ pub const ReaderHandle = struct {
         return handle;
     }
 
-    /// Takes ownership of `cb_reader`, also on error.
-    pub fn openCallbacks(cb_reader: *CallbackReader) !*ReaderHandle {
+    /// Reads through a copy of `ctx`, a struct with `readAt` and `size`.
+    pub fn openCallbacks(ctx: anytype) !*ReaderHandle {
         const allocator = backing_allocator;
-        errdefer allocator.destroy(cb_reader);
+        const owned = try OwnedReader.create(ctx);
+        errdefer owned.destroy();
 
-        const info = try parquet_reader.parseFooter(allocator, cb_reader.reader());
+        const info = try parquet_reader.parseFooter(allocator, owned.callback.reader());
         errdefer info.arena.deinit();
 
         const handle = try allocator.create(ReaderHandle);
         handle.* = .{
             .allocator = allocator,
-            .source = cb_reader.reader(),
+            .source = owned.callback.reader(),
             .metadata = info.metadata,
             .footer_arena = info.arena,
-            .backend = .{ .callback = cb_reader },
+            .backend = .{ .callback = owned },
         };
         return handle;
     }
@@ -195,7 +259,7 @@ pub const ReaderHandle = struct {
 
         switch (self.backend) {
             .buffer => |br| allocator.destroy(br),
-            .callback => |cb| allocator.destroy(cb),
+            .callback => |owned| owned.destroy(),
         }
 
         allocator.destroy(self);
@@ -208,7 +272,7 @@ pub const ReaderHandle = struct {
 
 const WriterBackend = union(enum) {
     buffer: *BufferTarget,
-    callback: *CallbackWriter,
+    callback: *OwnedWriter,
 };
 
 pub const WriterHandle = struct {
@@ -234,13 +298,16 @@ pub const WriterHandle = struct {
         return handle;
     }
 
-    pub fn openCallbackWriter(cb_writer: *CallbackWriter) !*WriterHandle {
+    /// Writes through a copy of `ctx`, a struct with `write` and `close`.
+    pub fn openCallbackWriter(ctx: anytype) !*WriterHandle {
         const allocator = backing_allocator;
+        const owned = try OwnedWriter.create(ctx);
+        errdefer owned.destroy();
 
         const handle = try allocator.create(WriterHandle);
         handle.* = .{
             .allocator = allocator,
-            .backend = .{ .callback = cb_writer },
+            .backend = .{ .callback = owned },
         };
         return handle;
     }
@@ -248,7 +315,7 @@ pub const WriterHandle = struct {
     pub fn getTarget(self: *WriterHandle) WriteTarget {
         return switch (self.backend) {
             .buffer => |bt| bt.target(),
-            .callback => |cb| cb.target(),
+            .callback => |owned| owned.callback.target(),
         };
     }
 
@@ -289,7 +356,7 @@ pub const WriterHandle = struct {
                 bt.deinit();
                 allocator.destroy(bt);
             },
-            .callback => |cb| allocator.destroy(cb),
+            .callback => |owned| owned.destroy(),
         }
 
         allocator.destroy(self);
@@ -326,15 +393,16 @@ pub const RowReaderHandle = struct {
         return finishInit(allocator, dr);
     }
 
-    /// Takes ownership of `cb_reader`, also on error.
-    pub fn openCallbacks(cb_reader: *CallbackReader) !*RowReaderHandle {
+    /// Reads through a copy of `ctx`, a struct with `readAt` and `size`.
+    pub fn openCallbacks(ctx: anytype) !*RowReaderHandle {
         const allocator = backing_allocator;
+        const owned = try OwnedReader.create(ctx);
 
-        var dr = core_dynamic.DynamicReader.initFromSeekable(allocator, cb_reader.reader(), .{}) catch |e| {
-            allocator.destroy(cb_reader);
+        var dr = core_dynamic.DynamicReader.initFromSeekable(allocator, owned.callback.reader(), .{}) catch |e| {
+            owned.destroy();
             return e;
         };
-        dr._backend_cleanup = .{ .ptr = @ptrCast(cb_reader), .deinit_fn = &callbackCleanup };
+        dr._backend_cleanup = .{ .ptr = @ptrCast(owned), .deinit_fn = &callbackCleanup };
         return finishInit(allocator, dr);
     }
 
@@ -433,9 +501,9 @@ pub const RowReaderHandle = struct {
         allocator.destroy(br);
     }
 
-    fn callbackCleanup(ptr: *anyopaque, allocator: Allocator) void {
-        const cb: *CallbackReader = @ptrCast(@alignCast(ptr));
-        allocator.destroy(cb);
+    fn callbackCleanup(ptr: *anyopaque, _: Allocator) void {
+        const owned: *OwnedReader = @ptrCast(@alignCast(ptr));
+        owned.destroy();
     }
 };
 
@@ -506,13 +574,16 @@ pub const RowWriterHandle = struct {
         return handle;
     }
 
-    pub fn openCallbackWriter(cb_writer: *CallbackWriter) !*RowWriterHandle {
+    /// Writes through a copy of `ctx`, a struct with `write` and `close`.
+    pub fn openCallbackWriter(ctx: anytype) !*RowWriterHandle {
         const allocator = backing_allocator;
+        const owned = try OwnedWriter.create(ctx);
+        errdefer owned.destroy();
         const handle = try allocator.create(RowWriterHandle);
         handle.* = .{
             .allocator = allocator,
-            .backend = .{ .callback = cb_writer },
-            .writer = DynamicWriter.init(allocator, cb_writer.target()),
+            .backend = .{ .callback = owned },
+            .writer = DynamicWriter.init(allocator, owned.callback.target()),
         };
         return handle;
     }
@@ -642,7 +713,7 @@ pub const RowWriterHandle = struct {
                 bt.deinit();
                 allocator.destroy(bt);
             },
-            .callback => |cb| allocator.destroy(cb),
+            .callback => |owned| owned.destroy(),
         }
 
         allocator.destroy(self);

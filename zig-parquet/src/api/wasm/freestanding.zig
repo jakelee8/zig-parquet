@@ -21,8 +21,6 @@ const format = @import("../../core/format.zig");
 const seekable_reader_mod = @import("../../core/seekable_reader.zig");
 const write_target_mod = @import("../../core/write_target.zig");
 
-const CallbackReader = @import("../../io/callback_reader.zig").CallbackReader;
-const CallbackWriter = @import("../../io/callback_writer.zig").CallbackWriter;
 
 const ArrowSchema = handles.ArrowSchema;
 const ArrowArray = handles.ArrowArray;
@@ -61,7 +59,7 @@ extern "env" fn host_close(ctx: u32) i32;
 const HostReaderCtx = struct {
     host_ctx: u32,
 
-    fn readAt(ptr: *anyopaque, offset: u64, buf: []u8) SeekableReader.Error!usize {
+    pub fn readAt(ptr: *anyopaque, offset: u64, buf: []u8) SeekableReader.Error!usize {
         const self: *HostReaderCtx = @ptrCast(@alignCast(ptr));
         const off_lo: u32 = @truncate(offset);
         const off_hi: u32 = @truncate(offset >> 32);
@@ -71,7 +69,7 @@ const HostReaderCtx = struct {
         return safe.castTo(usize, result) catch error.InputOutput;
     }
 
-    fn size(ptr: *anyopaque) u64 {
+    pub fn size(ptr: *anyopaque) u64 {
         const self: *HostReaderCtx = @ptrCast(@alignCast(ptr));
         return host_size(self.host_ctx);
     }
@@ -80,14 +78,14 @@ const HostReaderCtx = struct {
 const HostWriterCtx = struct {
     host_ctx: u32,
 
-    fn write(ptr: *anyopaque, data: []const u8) WriteError!void {
+    pub fn write(ptr: *anyopaque, data: []const u8) WriteError!void {
         const self: *HostWriterCtx = @ptrCast(@alignCast(ptr));
         const len: u32 = safe.castTo(u32, data.len) catch return error.WriteError;
         const rc = host_write(self.host_ctx, data.ptr, len);
         if (rc != 0) return error.WriteError;
     }
 
-    fn close(ptr: *anyopaque) WriteError!void {
+    pub fn close(ptr: *anyopaque) WriteError!void {
         const self: *HostWriterCtx = @ptrCast(@alignCast(ptr));
         const rc = host_close(self.host_ctx);
         if (rc != 0) return error.WriteError;
@@ -225,22 +223,7 @@ export fn zp_reader_open_host(ctx: u32) i32 {
     const slot = allocHandleSlot();
     if (slot < 0) return slot;
 
-    const allocator = backing_allocator;
-    const host_ctx = allocator.create(HostReaderCtx) catch return -err.ZP_ERROR_OUT_OF_MEMORY;
-    host_ctx.* = .{ .host_ctx = ctx };
-
-    const cb = allocator.create(CallbackReader) catch {
-        allocator.destroy(host_ctx);
-        return -err.ZP_ERROR_OUT_OF_MEMORY;
-    };
-    cb.* = .{
-        .ctx = @ptrCast(host_ctx),
-        .read_at_fn = HostReaderCtx.readAt,
-        .size_fn = HostReaderCtx.size,
-    };
-
-    const handle = ReaderHandle.openCallbacks(cb) catch |e| {
-        allocator.destroy(host_ctx); // openCallbacks freed `cb`
+    const handle = ReaderHandle.openCallbacks(HostReaderCtx{ .host_ctx = ctx }) catch |e| {
         return -err.mapError(e);
     };
 
@@ -558,23 +541,7 @@ export fn zp_writer_open_host(ctx: u32) i32 {
     const slot = allocHandleSlot();
     if (slot < 0) return slot;
 
-    const allocator = backing_allocator;
-    const host_ctx = allocator.create(HostWriterCtx) catch return -err.ZP_ERROR_OUT_OF_MEMORY;
-    host_ctx.* = .{ .host_ctx = ctx };
-
-    const cb = allocator.create(CallbackWriter) catch {
-        allocator.destroy(host_ctx);
-        return -err.ZP_ERROR_OUT_OF_MEMORY;
-    };
-    cb.* = .{
-        .ctx = @ptrCast(host_ctx),
-        .write_fn = HostWriterCtx.write,
-        .close_fn = HostWriterCtx.close,
-    };
-
-    const handle = WriterHandle.openCallbackWriter(cb) catch |e| {
-        allocator.destroy(cb);
-        allocator.destroy(host_ctx);
+    const handle = WriterHandle.openCallbackWriter(HostWriterCtx{ .host_ctx = ctx }) catch |e| {
         return -err.mapError(e);
     };
 
@@ -831,22 +798,7 @@ export fn zp_row_reader_open_host(ctx: u32) i32 {
     const slot = allocHandleSlot();
     if (slot < 0) return slot;
 
-    const allocator = backing_allocator;
-    const host_ctx = allocator.create(HostReaderCtx) catch return -err.ZP_ERROR_OUT_OF_MEMORY;
-    host_ctx.* = .{ .host_ctx = ctx };
-
-    const cb = allocator.create(CallbackReader) catch {
-        allocator.destroy(host_ctx);
-        return -err.ZP_ERROR_OUT_OF_MEMORY;
-    };
-    cb.* = .{
-        .ctx = @ptrCast(host_ctx),
-        .read_at_fn = HostReaderCtx.readAt,
-        .size_fn = HostReaderCtx.size,
-    };
-
-    const handle = RowReaderHandle.openCallbacks(cb) catch |e| {
-        allocator.destroy(host_ctx); // openCallbacks freed `cb`
+    const handle = RowReaderHandle.openCallbacks(HostReaderCtx{ .host_ctx = ctx }) catch |e| {
         return -err.mapError(e);
     };
 
@@ -1413,23 +1365,7 @@ export fn zp_row_writer_open_host(ctx: u32) i32 {
     const slot = allocHandleSlot();
     if (slot < 0) return slot;
 
-    const allocator = backing_allocator;
-    const host_ctx = allocator.create(HostWriterCtx) catch return -err.ZP_ERROR_OUT_OF_MEMORY;
-    host_ctx.* = .{ .host_ctx = ctx };
-
-    const cb = allocator.create(CallbackWriter) catch {
-        allocator.destroy(host_ctx);
-        return -err.ZP_ERROR_OUT_OF_MEMORY;
-    };
-    cb.* = .{
-        .ctx = @ptrCast(host_ctx),
-        .write_fn = HostWriterCtx.write,
-        .close_fn = HostWriterCtx.close,
-    };
-
-    const handle = RowWriterHandle.openCallbackWriter(cb) catch |e| {
-        allocator.destroy(cb);
-        allocator.destroy(host_ctx);
+    const handle = RowWriterHandle.openCallbackWriter(HostWriterCtx{ .host_ctx = ctx }) catch |e| {
         return -err.mapError(e);
     };
 

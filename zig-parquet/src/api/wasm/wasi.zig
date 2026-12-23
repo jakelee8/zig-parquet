@@ -24,8 +24,6 @@ const format = @import("../../core/format.zig");
 const seekable_reader_mod = @import("../../core/seekable_reader.zig");
 const write_target_mod = @import("../../core/write_target.zig");
 
-const CallbackReaderMod = @import("../../io/callback_reader.zig").CallbackReader;
-const CallbackWriterMod = @import("../../io/callback_writer.zig").CallbackWriter;
 
 const ArrowSchema = handles.ArrowSchema;
 const ArrowArray = handles.ArrowArray;
@@ -41,7 +39,6 @@ const SeekableReader = seekable_reader_mod.SeekableReader;
 const WriteError = write_target_mod.WriteError;
 
 const ZP_OK = err.ZP_OK;
-const backing_allocator = std.heap.page_allocator;
 
 // ============================================================================
 // Reader exports
@@ -69,7 +66,7 @@ const WasiReaderAdapter = struct {
     read_at_fn: *const fn (?*anyopaque, u64, [*]u8, usize, *usize) i32,
     size_fn: *const fn (?*anyopaque) u64,
 
-    fn readAt(ptr: *anyopaque, offset: u64, buf: []u8) SeekableReader.Error!usize {
+    pub fn readAt(ptr: *anyopaque, offset: u64, buf: []u8) SeekableReader.Error!usize {
         const self: *WasiReaderAdapter = @ptrCast(@alignCast(ptr));
         var bytes_read: usize = 0;
         const rc = self.read_at_fn(self.user_ctx, offset, buf.ptr, buf.len, &bytes_read);
@@ -77,7 +74,7 @@ const WasiReaderAdapter = struct {
         return bytes_read;
     }
 
-    fn size(ptr: *anyopaque) u64 {
+    pub fn size(ptr: *anyopaque) u64 {
         const self: *WasiReaderAdapter = @ptrCast(@alignCast(ptr));
         return self.size_fn(self.user_ctx);
     }
@@ -94,27 +91,11 @@ export fn zp_reader_open_callbacks(
     const r_fn = read_at_fn orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     const s_fn = size_fn orelse return err.ZP_ERROR_INVALID_ARGUMENT;
 
-    const allocator = backing_allocator;
-    const adapter = allocator.create(WasiReaderAdapter) catch return err.ZP_ERROR_OUT_OF_MEMORY;
-    errdefer allocator.destroy(adapter);
-    adapter.* = .{
+    const handle = ReaderHandle.openCallbacks(WasiReaderAdapter{
         .user_ctx = ctx,
         .read_at_fn = r_fn,
         .size_fn = s_fn,
-    };
-
-    const cb_reader = allocator.create(CallbackReaderMod) catch {
-        allocator.destroy(adapter);
-        return err.ZP_ERROR_OUT_OF_MEMORY;
-    };
-    cb_reader.* = .{
-        .ctx = @ptrCast(adapter),
-        .read_at_fn = WasiReaderAdapter.readAt,
-        .size_fn = WasiReaderAdapter.size,
-    };
-
-    const handle = ReaderHandle.openCallbacks(cb_reader) catch |e| {
-        allocator.destroy(adapter); // openCallbacks freed `cb_reader`
+    }) catch |e| {
         return err.mapError(e);
     };
     out.* = @ptrCast(handle);
@@ -536,13 +517,13 @@ const WasiWriterAdapter = struct {
     write_fn: *const fn (?*anyopaque, [*]const u8, usize) i32,
     close_fn: ?*const fn (?*anyopaque) i32,
 
-    fn write(ptr: *anyopaque, data: []const u8) WriteError!void {
+    pub fn write(ptr: *anyopaque, data: []const u8) WriteError!void {
         const self: *WasiWriterAdapter = @ptrCast(@alignCast(ptr));
         const rc = self.write_fn(self.user_ctx, data.ptr, data.len);
         if (rc != 0) return error.WriteError;
     }
 
-    fn close(ptr: *anyopaque) WriteError!void {
+    pub fn close(ptr: *anyopaque) WriteError!void {
         const self: *WasiWriterAdapter = @ptrCast(@alignCast(ptr));
         if (self.close_fn) |cf| {
             const rc = cf(self.user_ctx);
@@ -561,28 +542,11 @@ export fn zp_writer_open_callbacks(
     out.* = null;
     const w_fn = write_fn orelse return err.ZP_ERROR_INVALID_ARGUMENT;
 
-    const allocator = backing_allocator;
-    const adapter = allocator.create(WasiWriterAdapter) catch return err.ZP_ERROR_OUT_OF_MEMORY;
-    errdefer allocator.destroy(adapter);
-    adapter.* = .{
+    const handle = WriterHandle.openCallbackWriter(WasiWriterAdapter{
         .user_ctx = ctx,
         .write_fn = w_fn,
         .close_fn = close_fn,
-    };
-
-    const cb_writer = allocator.create(CallbackWriterMod) catch {
-        allocator.destroy(adapter);
-        return err.ZP_ERROR_OUT_OF_MEMORY;
-    };
-    cb_writer.* = .{
-        .ctx = @ptrCast(adapter),
-        .write_fn = WasiWriterAdapter.write,
-        .close_fn = WasiWriterAdapter.close,
-    };
-
-    const handle = WriterHandle.openCallbackWriter(cb_writer) catch |e| {
-        allocator.destroy(cb_writer);
-        allocator.destroy(adapter);
+    }) catch |e| {
         return err.mapError(e);
     };
     out.* = @ptrCast(handle);
@@ -831,22 +795,7 @@ export fn zp_row_reader_open_callbacks(
     const r_fn = read_at_fn orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     const s_fn = size_fn orelse return err.ZP_ERROR_INVALID_ARGUMENT;
 
-    const allocator = backing_allocator;
-    const adapter = allocator.create(WasiReaderAdapter) catch return err.ZP_ERROR_OUT_OF_MEMORY;
-    adapter.* = .{ .user_ctx = ctx, .read_at_fn = r_fn, .size_fn = s_fn };
-
-    const cb_reader = allocator.create(CallbackReaderMod) catch {
-        allocator.destroy(adapter);
-        return err.ZP_ERROR_OUT_OF_MEMORY;
-    };
-    cb_reader.* = .{
-        .ctx = @ptrCast(adapter),
-        .read_at_fn = WasiReaderAdapter.readAt,
-        .size_fn = WasiReaderAdapter.size,
-    };
-
-    const handle = RowReaderHandle.openCallbacks(cb_reader) catch |e| {
-        allocator.destroy(adapter); // openCallbacks freed `cb_reader`
+    const handle = RowReaderHandle.openCallbacks(WasiReaderAdapter{ .user_ctx = ctx, .read_at_fn = r_fn, .size_fn = s_fn }) catch |e| {
         return err.mapError(e);
     };
     out.* = @ptrCast(handle);
@@ -1477,23 +1426,7 @@ export fn zp_row_writer_open_callbacks(
     out.* = null;
     const w_fn = write_fn orelse return err.ZP_ERROR_INVALID_ARGUMENT;
 
-    const allocator = backing_allocator;
-    const adapter = allocator.create(WasiWriterAdapter) catch return err.ZP_ERROR_OUT_OF_MEMORY;
-    adapter.* = .{ .user_ctx = ctx, .write_fn = w_fn, .close_fn = close_fn };
-
-    const cb_writer = allocator.create(CallbackWriterMod) catch {
-        allocator.destroy(adapter);
-        return err.ZP_ERROR_OUT_OF_MEMORY;
-    };
-    cb_writer.* = .{
-        .ctx = @ptrCast(adapter),
-        .write_fn = WasiWriterAdapter.write,
-        .close_fn = WasiWriterAdapter.close,
-    };
-
-    const handle = RowWriterHandle.openCallbackWriter(cb_writer) catch |e| {
-        allocator.destroy(cb_writer);
-        allocator.destroy(adapter);
+    const handle = RowWriterHandle.openCallbackWriter(WasiWriterAdapter{ .user_ctx = ctx, .write_fn = w_fn, .close_fn = close_fn }) catch |e| {
         return err.mapError(e);
     };
     out.* = @ptrCast(handle);
