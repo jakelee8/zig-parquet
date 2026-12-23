@@ -38,6 +38,7 @@ const value_mod = @import("value.zig");
 const core_writer = @import("writer.zig");
 const parquet_reader = @import("parquet_reader.zig");
 const page_index_writer = @import("page_index_writer.zig");
+const leaf_table = @import("leaf_table.zig");
 
 const WriteTarget = write_target.WriteTarget;
 const WriteTargetWriter = write_target.WriteTargetWriter;
@@ -275,6 +276,10 @@ pub const DynamicWriter = struct {
     value_builders: []ValueBuilder = &.{},
     bytes_arena: std.heap.ArenaAllocator,
     schema_arena: std.heap.ArenaAllocator,
+    /// The footer's schema, built by `begin` in `schema_arena`.
+    schema: []format.SchemaElement = &.{},
+    /// The leaf columns of each column, from `schema`.
+    leaves: []const []const leaf_table.Leaf = &.{},
 
     row_groups: std.ArrayListUnmanaged(RowGroupMeta) = .empty,
     /// Per row group and leaf column, the page index entries of the chunk's data pages.
@@ -322,8 +327,10 @@ pub const DynamicWriter = struct {
         }
     }
 
+    /// Adds a column. A fixed-length column needs a `type_length` from 1 on.
     pub fn addColumn(self: *DynamicWriter, name: []const u8, info: TypeInfo, opts: ColumnProperties) DynamicWriterError!void {
         if (self.began) return error.InvalidState;
+        if (info.physical == .fixed_bytes and (info.type_length orelse 0) < 1) return error.InvalidArgument;
         if (opts.encoding) |enc| {
             try validateEncodingForType(enc, info.physical);
         }
@@ -358,7 +365,7 @@ pub const DynamicWriter = struct {
         for (self.pending_columns.items) |col| {
             if (std.mem.eql(u8, col.name, name)) return error.DuplicateColumnName;
         }
-        if (!nested_mod.depthSupported(node)) return error.InvalidArgument;
+        if (!nested_mod.schemaSupported(node)) return error.InvalidArgument;
         const duped = self.allocator.dupeSentinel(u8, name, 0) catch return error.OutOfMemory;
         errdefer self.allocator.free(duped);
         self.pending_columns.append(self.allocator, .{
@@ -503,6 +510,13 @@ pub const DynamicWriter = struct {
         self.page_index_on = self.write_page_index;
 
         const allocator = self.allocator;
+
+        self.schema = try self.buildSchema();
+        self.leaves = leaf_table.build(self.schema_arena.allocator(), self.schema) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // `addColumn` and `addColumnNested` refuse such columns.
+            error.InvalidSchema => return error.InvalidArgument,
+        };
 
         self.target_writer = WriteTargetWriter.init(self.target);
         self.target_writer.target.write(format.PARQUET_MAGIC) catch return error.WriteError;
@@ -875,21 +889,6 @@ pub const DynamicWriter = struct {
 
     // -- Flush (writes one row group) --
 
-    /// Sum the leaf column count across every top-level column. Flat columns
-    /// contribute 1; nested columns delegate to their schema node.
-    fn countLeafColumns(self: *const DynamicWriter) DynamicWriterError!usize {
-        var total: usize = 0;
-        for (0..self.num_columns) |col| {
-            if (self.column_types[col] == .nested) {
-                const node = self.column_schema_nodes[col] orelse return error.InvalidState;
-                total += node.countLeafColumns();
-            } else {
-                total += 1;
-            }
-        }
-        return total;
-    }
-
     /// Whether values of a row not yet added are set or being built.
     fn hasPendingRow(self: *const DynamicWriter) bool {
         for (self.row_set) |set| if (set) return true;
@@ -932,8 +931,7 @@ pub const DynamicWriter = struct {
         };
         if (self.write_page_index != self.page_index_on) return error.InvalidState;
         if (self.write_page_index) {
-            const leaf_count = try self.countLeafColumns();
-            const builders = allocator.alloc(?page_index_writer.PageIndexBuilder, leaf_count) catch return error.OutOfMemory;
+            const builders = allocator.alloc(?page_index_writer.PageIndexBuilder, leaf_table.count(self.leaves)) catch return error.OutOfMemory;
             @memset(builders, null);
             pi_builders = builders;
         }
@@ -943,14 +941,13 @@ pub const DynamicWriter = struct {
         for (0..self.num_columns) |col| {
             const items = self.column_buffers[col].items;
             const codec = self.column_codecs[col];
-            const col_name = self.column_names_owned[col];
 
             if (self.column_types[col] == .nested) {
                 const node = self.column_schema_nodes[col] orelse return error.InvalidState;
-                try self.flushNestedColumn(&col_chunks_list, items, n, node, col, col_name, codec, &total_byte_size, pi_builders);
+                try self.flushNestedColumn(&col_chunks_list, items, n, node, col, codec, &total_byte_size, pi_builders);
             } else {
-                const path: []const []const u8 = &.{col_name};
-                const opts = self.resolveOpts(col, &.{col_name});
+                const path = self.leaves[col][0].path;
+                const opts = self.resolveOpts(col, path);
                 const is_optional = !self.column_required[col];
 
                 // The column writer records each data page in this builder.
@@ -1019,14 +1016,13 @@ pub const DynamicWriter = struct {
         n: usize,
         node: *const SchemaNode,
         col: usize,
-        col_name: [:0]u8,
         default_codec: format.CompressionCodec,
         total_byte_size: *i64,
         pi_builders: ?[]?page_index_writer.PageIndexBuilder,
     ) DynamicWriterError!void {
         const allocator = self.allocator;
         const writer = self.target_writer.writer();
-        const leaf_count = node.countLeafColumns();
+        const leaves = self.leaves[col];
 
         var all_columns: std.ArrayListUnmanaged(nested_mod.FlatColumn) = .empty;
         defer {
@@ -1034,7 +1030,7 @@ pub const DynamicWriter = struct {
             all_columns.deinit(allocator);
         }
 
-        for (0..leaf_count) |_| {
+        for (0..leaves.len) |_| {
             all_columns.append(allocator, nested_mod.FlatColumn.init()) catch return error.OutOfMemory;
         }
 
@@ -1059,30 +1055,8 @@ pub const DynamicWriter = struct {
             }
         }
 
-        var leaf_paths: std.ArrayListUnmanaged([]const []const u8) = .empty;
-        defer {
-            for (leaf_paths.items) |path| {
-                for (path) |seg| allocator.free(seg);
-                allocator.free(path);
-            }
-            leaf_paths.deinit(allocator);
-        }
-
-        var current_path: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer current_path.deinit(allocator);
-        current_path.append(allocator, col_name) catch return error.OutOfMemory;
-        buildLeafPaths(allocator, &leaf_paths, &current_path, node) catch return error.OutOfMemory;
-
-        const leaf_levels = node.computeLeafLevels(allocator) catch return error.OutOfMemory;
-        defer allocator.free(leaf_levels);
-        // The column types come from the schema; values alone do not give them when all are null.
-        const leaf_types = node.leafPhysicalTypes(allocator) catch return error.OutOfMemory;
-        defer allocator.free(leaf_types);
-
-        for (all_columns.items, 0..) |*flat_col, leaf_idx| {
-            const path = if (leaf_idx < leaf_paths.items.len) leaf_paths.items[leaf_idx] else &[_][]const u8{col_name};
-            const levels = if (leaf_idx < leaf_levels.len) leaf_levels[leaf_idx] else SchemaNode.Levels{ .max_def = 0, .max_rep = 0 };
-
+        for (all_columns.items, leaves) |*flat_col, leaf| {
+            const path = leaf.path;
             const opts = self.resolveOpts(col, path);
             const leaf_codec = if (self.path_properties.count() > 0) blk: {
                 const joined = joinPath(allocator, path) catch break :blk default_codec;
@@ -1093,18 +1067,18 @@ pub const DynamicWriter = struct {
                 break :blk default_codec;
             } else default_codec;
 
-            const leaf_type: ?format.PhysicalType = if (leaf_idx < leaf_types.len) leaf_types[leaf_idx] else null;
+            const leaf_type = leaf.info.element.type_.?; // a leaf element has a type
             var page_index: ?*page_index_writer.PageIndexBuilder = null;
-            if (pi_builders) |pb| if (leaf_type) |t| {
+            if (pi_builders) |pb| {
                 const chunk_idx = col_chunks_list.items.len;
-                pb[chunk_idx] = page_index_writer.PageIndexBuilder.init(allocator, t, true);
+                pb[chunk_idx] = page_index_writer.PageIndexBuilder.init(allocator, leaf_type, true);
                 page_index = &pb[chunk_idx].?;
-            };
+            }
 
             const result = column_writer.writeColumnChunkFromValues(
                 allocator, writer, path,
                 flat_col.values.items, flat_col.def_levels.items, flat_col.rep_levels.items,
-                levels.max_def, levels.max_rep,
+                leaf.info.max_def_level, leaf.info.max_rep_level,
                 self.current_offset, leaf_codec,
                 .{
                     .use_dictionary = opts.use_dictionary,
@@ -1129,48 +1103,6 @@ pub const DynamicWriter = struct {
             }) catch return error.OutOfMemory;
             total_byte_size.* += result.metadata.total_compressed_size;
             self.current_offset += safe.castTo(i64, result.total_bytes) catch return error.IntegerOverflow;
-        }
-    }
-
-    fn buildLeafPaths(
-        allocator: Allocator,
-        paths: *std.ArrayListUnmanaged([]const []const u8),
-        current_path: *std.ArrayListUnmanaged([]const u8),
-        node: *const SchemaNode,
-    ) !void {
-        switch (node.*) {
-            .optional => |child| try buildLeafPaths(allocator, paths, current_path, child),
-            .list => |element| {
-                try current_path.append(allocator, "list");
-                defer _ = current_path.pop();
-                try current_path.append(allocator, "element");
-                defer _ = current_path.pop();
-                try buildLeafPaths(allocator, paths, current_path, element);
-            },
-            .map => |m| {
-                try current_path.append(allocator, "key_value");
-                try current_path.append(allocator, "key");
-                try buildLeafPaths(allocator, paths, current_path, m.key);
-                _ = current_path.pop();
-                try current_path.append(allocator, "value");
-                try buildLeafPaths(allocator, paths, current_path, m.value);
-                _ = current_path.pop();
-                _ = current_path.pop();
-            },
-            .struct_ => |s| {
-                for (s.fields) |f| {
-                    try current_path.append(allocator, f.name);
-                    try buildLeafPaths(allocator, paths, current_path, f.node);
-                    _ = current_path.pop();
-                }
-            },
-            .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
-                const path = try allocator.alloc([]const u8, current_path.items.len);
-                for (current_path.items, 0..) |seg, i| {
-                    path[i] = try allocator.dupe(u8, seg);
-                }
-                try paths.append(allocator, path);
-            },
         }
     }
 
@@ -1387,29 +1319,25 @@ pub const DynamicWriter = struct {
         if (self.column_buffers.len > 0 and self.column_buffers[0].items.len > 0) {
             try self.flush();
         }
-        const schema = try self.buildSchema();
-        defer self.allocator.free(schema);
-        self.removeMisorderedBounds(schema);
+        self.removeMisorderedBounds();
         if (self.write_page_index) {
             try self.writePageIndexes();
         }
-        try self.writeFooter(schema);
+        try self.writeFooter(self.schema);
         self.target_writer.target.close() catch return error.WriteError;
     }
 
-    /// The columns of a row group are the leaves of `schema`, in order.
-    fn removeMisorderedBounds(self: *DynamicWriter, schema: []const format.SchemaElement) void {
+    /// The columns of a row group are the leaves, in order.
+    fn removeMisorderedBounds(self: *DynamicWriter) void {
         for (self.row_groups.items, 0..) |rg, rg_idx| {
             const builders: []?page_index_writer.PageIndexBuilder =
                 if (rg_idx < self.page_index_builders.items.len) self.page_index_builders.items[rg_idx] else &.{};
-            var leaf_idx: usize = 0;
-            for (schema) |element| {
-                if (element.type_ == null) continue;
-                defer leaf_idx += 1;
+            for (self.leaves) |column| for (column) |leaf| {
+                const leaf_idx = leaf.info.column_index;
                 const meta = if (rg.columns[leaf_idx].meta_data) |*m| m else continue;
                 const builder = if (leaf_idx < builders.len) (if (builders[leaf_idx]) |*b| b else null) else null;
-                page_index_writer.removeMisorderedBounds(self.allocator, element, &meta.statistics, builder);
-            }
+                page_index_writer.removeMisorderedBounds(self.allocator, leaf.info.element, &meta.statistics, builder);
+            };
         }
     }
 
@@ -1491,22 +1419,17 @@ pub const DynamicWriter = struct {
         self.target_writer.flush() catch return error.WriteError;
     }
 
-    /// The caller frees the slice; the names stay owned by the writer.
+    /// The footer's schema, in `schema_arena`; the names stay owned by the pending columns.
     fn buildSchema(self: *DynamicWriter) DynamicWriterError![]format.SchemaElement {
-        const allocator = self.allocator;
-        const n = self.num_columns;
+        const columns = self.pending_columns.items;
+        const n = columns.len;
 
         var total_elements: usize = 1; // root
-        for (0..n) |i| {
-            if (self.column_schema_nodes[i]) |node| {
-                total_elements += core_writer.Writer.countSchemaElements(node);
-            } else {
-                total_elements += 1;
-            }
+        for (columns) |column| {
+            total_elements += if (column.schema_node) |node| core_writer.Writer.countSchemaElements(node) else 1;
         }
 
-        const schema = allocator.alloc(format.SchemaElement, total_elements) catch return error.OutOfMemory;
-        errdefer allocator.free(schema);
+        const schema = self.schema_arena.allocator().alloc(format.SchemaElement, total_elements) catch return error.OutOfMemory;
 
         schema[0] = .{
             .type_ = null,
@@ -1522,12 +1445,12 @@ pub const DynamicWriter = struct {
         };
 
         var idx: usize = 1;
-        for (0..n) |i| {
-            if (self.column_schema_nodes[i]) |node| {
-                idx = core_writer.Writer.generateSchemaFromNodeStatic(schema, idx, self.column_names_owned[i], node, .required) catch return error.OutOfMemory;
+        for (columns) |column| {
+            if (column.schema_node) |node| {
+                idx = core_writer.Writer.generateSchemaFromNodeStatic(schema, idx, column.name, node, .required) catch return error.OutOfMemory;
             } else {
-                const pt = self.column_types[i].toPhysicalType() orelse return error.InvalidState;
-                const lt = self.column_logical_types[i];
+                const pt = column.col_type.toPhysicalType() orelse return error.InvalidState;
+                const lt = column.logical_type;
 
                 var precision: ?i32 = null;
                 var scale: ?i32 = null;
@@ -1537,15 +1460,15 @@ pub const DynamicWriter = struct {
                         precision = l.decimal.precision;
                         scale = l.decimal.scale;
                     }
-                } else if (pt == .fixed_len_byte_array and self.column_type_lengths[i] != null and self.column_type_lengths[i].? == 12) {
+                } else if (pt == .fixed_len_byte_array and column.type_length == 12) {
                     converted_type = format.ConvertedType.INTERVAL;
                 }
 
                 schema[idx] = .{
                     .type_ = pt,
-                    .type_length = self.column_type_lengths[i],
-                    .repetition_type = if (self.column_required[i]) .required else .optional,
-                    .name = self.column_names_owned[i],
+                    .type_length = column.type_length,
+                    .repetition_type = if (column.required) .required else .optional,
+                    .name = column.name,
                     .num_children = null,
                     .converted_type = converted_type,
                     .scale = scale,

@@ -71,20 +71,22 @@ const FlattenContext = struct {
     column_index: usize,
 };
 
-/// Whether the schema is within the depth that `flattenValue` and assembly accept.
-pub fn depthSupported(node: *const SchemaNode) bool {
-    return depthSupportedFrom(node, 0);
+/// Whether the writers accept the schema: at most 64 levels of lists, maps, structs and
+/// optional nodes, and a length from 1 to `maxInt(i32)` for each fixed-length leaf.
+pub fn schemaSupported(node: *const SchemaNode) bool {
+    return schemaSupportedFrom(node, 0);
 }
 
-fn depthSupportedFrom(node: *const SchemaNode, depth: u32) bool {
+fn schemaSupportedFrom(node: *const SchemaNode, depth: u32) bool {
     if (depth > max_nesting_depth) return false;
     return switch (node.*) {
-        .optional, .list => |child| depthSupportedFrom(child, depth + 1),
-        .map => |m| depthSupportedFrom(m.key, depth + 1) and depthSupportedFrom(m.value, depth + 1),
+        .optional, .list => |child| schemaSupportedFrom(child, depth + 1),
+        .map => |m| schemaSupportedFrom(m.key, depth + 1) and schemaSupportedFrom(m.value, depth + 1),
         .struct_ => |s| for (s.fields) |f| {
-            if (!depthSupportedFrom(f.node, depth + 1)) break false;
+            if (!schemaSupportedFrom(f.node, depth + 1)) break false;
         } else true,
-        else => true,
+        .fixed_len_byte_array => |f| f.len >= 1 and f.len <= std.math.maxInt(i32),
+        .boolean, .int32, .int64, .float, .double, .byte_array => true,
     };
 }
 
@@ -133,9 +135,12 @@ fn flattenRecursive(
                 // Write null marker to all leaf columns under this optional
                 try writeNullToLeaves(child, ctx);
             } else {
-                ctx.current_def += 1;
+                // An optional node directly inside an optional node adds no level, as in the
+                // footer's schema.
+                const levels: u32 = @intFromBool(child.* != .optional);
+                ctx.current_def += levels;
                 try flattenRecursive(child, value, ctx, depth + 1);
-                ctx.current_def -= 1;
+                ctx.current_def -= levels;
             }
         },
         .list => |element| {

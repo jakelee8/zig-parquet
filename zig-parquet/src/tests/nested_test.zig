@@ -8,6 +8,9 @@ const io = std.testing.io;
 const schema_mod = @import("../core/schema.zig");
 const value_mod = @import("../core/value.zig");
 const nested_mod = @import("../core/nested.zig");
+const format = @import("../core/format.zig");
+const leaf_table = @import("../core/leaf_table.zig");
+const Writer = @import("../core/writer.zig").Writer;
 
 const SchemaNode = schema_mod.SchemaNode;
 const Value = value_mod.Value;
@@ -859,18 +862,22 @@ test "map level computation" {
     const bare_map = SchemaNode{ .map = .{ .key = &key_node, .value = &value_node } };
     const map_node = SchemaNode{ .optional = &bare_map };
 
-    const leaf_levels = try map_node.computeLeafLevels(allocator);
-    defer allocator.free(leaf_levels);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    var elements: [5]format.SchemaElement = undefined;
+    elements[0] = .{ .name = "schema", .num_children = 1 };
+    const end = try Writer.generateSchemaFromNodeStatic(&elements, 1, "m", &map_node, .required);
+    const leaves = (try leaf_table.build(arena.allocator(), elements[0..end]))[0];
 
-    try std.testing.expectEqual(@as(usize, 2), leaf_levels.len);
+    try std.testing.expectEqual(@as(usize, 2), leaves.len);
 
     // Key: optional(+1) + key_value(+1) = max_def=2, max_rep=1
-    try std.testing.expectEqual(@as(u8, 2), leaf_levels[0].max_def);
-    try std.testing.expectEqual(@as(u8, 1), leaf_levels[0].max_rep);
+    try std.testing.expectEqual(2, leaves[0].info.max_def_level);
+    try std.testing.expectEqual(1, leaves[0].info.max_rep_level);
 
     // Value: optional(+1) + key_value(+1) + value_optional(+1) = max_def=3, max_rep=1
-    try std.testing.expectEqual(@as(u8, 3), leaf_levels[1].max_def);
-    try std.testing.expectEqual(@as(u8, 1), leaf_levels[1].max_rep);
+    try std.testing.expectEqual(3, leaves[1].info.max_def_level);
+    try std.testing.expectEqual(1, leaves[1].info.max_rep_level);
 
     // Test flattening a non-null map
     const entries = [_]Value.MapEntryValue{

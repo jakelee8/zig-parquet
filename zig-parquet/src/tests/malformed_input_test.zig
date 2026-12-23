@@ -897,10 +897,14 @@ test "the typed writer names a schema that is too deep" {
     for (values[1..], 0..) |*value, i| value.* = .{ .list_val = values[i..][0..1] };
     for ([_]usize{ 64, 65 }) |levels| {
         const columns = [_]parquet.ColumnDef{parquet.ColumnDef.fromNode("l", &nodes[levels])};
-        var writer = try parquet.writeToBuffer(testing.allocator, &columns);
+        const opened = parquet.writeToBuffer(testing.allocator, &columns);
+        if (levels == 65) {
+            try testing.expectError(error.InvalidSchema, opened);
+            continue;
+        }
+        var writer = try opened;
         defer writer.deinit();
-        const result = writer.writeNestedColumn(0, values[levels..][0..1]);
-        if (levels == 64) try result else try testing.expectError(error.InvalidSchema, result);
+        try writer.writeNestedColumn(0, values[levels..][0..1]);
     }
 }
 

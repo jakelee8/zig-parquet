@@ -41,8 +41,10 @@ const column_def_mod = @import("column_def.zig");
 const write_target = @import("write_target.zig");
 const page_index_writer = @import("page_index_writer.zig");
 const values_writer = @import("column_write_values.zig");
+const leaf_table = @import("leaf_table.zig");
 
 const Optional = types.Optional;
+const Leaf = leaf_table.Leaf;
 const MapEntry = map_encoder.MapEntry;
 pub const SchemaNode = schema_mod.SchemaNode;
 pub const Value = value_mod.Value;
@@ -57,6 +59,29 @@ pub const WriteTargetWriter = write_target.WriteTargetWriter;
 pub const WriteError = write_target.WriteError;
 pub const BackendCleanup = @import("parquet_reader.zig").BackendCleanup;
 
+
+/// The shape of a column. A `ColumnDef` that sets several of its flags has the shape of the
+/// first one set, in the order of the fields here; no other code reads the flags.
+const Shape = union(enum) {
+    node: *const SchemaNode,
+    list,
+    struct_: []const StructField,
+    /// The value type; the key type is the column's `type_`.
+    map: format.PhysicalType,
+    flat,
+
+    fn of(def: ColumnDef) error{InvalidSchema}!Shape {
+        if (def.schema_node) |node| return .{ .node = node };
+        if (def.is_list) return .list;
+        if (def.is_struct) {
+            const fields = def.struct_fields orelse return error.InvalidSchema;
+            if (fields.len == 0) return error.InvalidSchema;
+            return .{ .struct_ = fields };
+        }
+        if (def.is_map) return .{ .map = def.map_value_type orelse return error.InvalidSchema };
+        return .flat;
+    }
+};
 
 /// Writer state
 const State = enum {
@@ -99,7 +124,12 @@ pub const Writer = struct {
     current_offset: i64,
     num_rows: ?i64,
 
-    num_physical_columns: usize,
+    /// Owns `schema` and `leaves`.
+    schema_arena: std.heap.ArenaAllocator,
+    /// The footer's schema, built from `columns` at init.
+    schema: []format.SchemaElement,
+    /// The leaf columns of each column, from `schema`.
+    leaves: []const []const Leaf,
     columns_written: []bool,
     column_chunks: []?format.ColumnChunk,
 
@@ -145,40 +175,13 @@ pub const Writer = struct {
     /// `enable_geospatial`, the writer has none: it tracks no bounding box and writes no GeoParquet footer, and links no geospatial code.
     const GeoStatsBuilders = if (build_options.enable_geospatial) std.AutoHashMapUnmanaged(usize, *statistics.GeospatialStatisticsBuilder) else void;
 
-    /// Count total physical columns across all ColumnDefs
-    fn countPhysicalColumns(columns: []const ColumnDef) usize {
-        var count: usize = 0;
-        for (columns) |col| {
-            if (col.schema_node) |node| {
-                // Use SchemaNode's leaf counting for complex nested types
-                count += node.countLeafColumns();
-            } else if (col.is_struct) {
-                count += if (col.struct_fields) |fields| fields.len else 0;
-            } else if (col.is_map) {
-                count += 2; // Map has 2 physical columns: key and value
-            } else if (col.is_list) {
-                count += 1; // List is one physical column
-            } else {
-                count += 1;
-            }
-        }
-        return count;
-    }
-
     /// Initialize geospatial statistics builders for geometry/geography columns
     fn initGeoStatsBuilders(
         allocator: std.mem.Allocator,
         columns: []const ColumnDef,
         builders: *std.AutoHashMapUnmanaged(usize, *statistics.GeospatialStatisticsBuilder),
     ) !void {
-        errdefer {
-            var it = builders.iterator();
-            while (it.next()) |entry| {
-                entry.value_ptr.*.deinit();
-                allocator.destroy(entry.value_ptr.*);
-            }
-            builders.deinit(allocator);
-        }
+        errdefer deinitGeoStatsBuilders(allocator, builders);
         for (columns, 0..) |col, idx| {
             if (col.logical_type) |lt| {
                 switch (lt) {
@@ -194,38 +197,13 @@ pub const Writer = struct {
         }
     }
 
-    fn getPhysicalColumnIndex(self: *Self, col_def_index: usize, field_index: usize) WriterError!usize {
-        if (col_def_index >= self.columns.len) return error.InvalidColumnIndex;
-
-        var physical_idx: usize = 0;
-        for (self.columns[0..col_def_index]) |col| {
-            if (col.schema_node) |node| {
-                physical_idx += node.countLeafColumns();
-            } else if (col.is_struct) {
-                physical_idx += if (col.struct_fields) |fields| fields.len else 0;
-            } else if (col.is_map) {
-                physical_idx += 2;
-            } else {
-                physical_idx += 1;
-            }
+    fn deinitGeoStatsBuilders(allocator: std.mem.Allocator, builders: *std.AutoHashMapUnmanaged(usize, *statistics.GeospatialStatisticsBuilder)) void {
+        var it = builders.iterator();
+        while (it.next()) |entry| {
+            entry.value_ptr.*.deinit();
+            allocator.destroy(entry.value_ptr.*);
         }
-
-        const col_def = self.columns[col_def_index];
-        if (col_def.schema_node) |node| {
-            const leaf_count = node.countLeafColumns();
-            if (field_index >= leaf_count) return error.InvalidColumnIndex;
-            return physical_idx + field_index;
-        } else if (col_def.is_struct) {
-            const fields = col_def.struct_fields orelse return error.InvalidColumnIndex;
-            if (field_index >= fields.len) return error.InvalidColumnIndex;
-            return physical_idx + field_index;
-        } else if (col_def.is_map) {
-            if (field_index >= 2) return error.InvalidColumnIndex;
-            return physical_idx + field_index;
-        } else {
-            if (field_index != 0) return error.InvalidColumnIndex;
-            return physical_idx;
-        }
+        builders.deinit(allocator);
     }
 
     /// Initialize a writer with a WriteTarget. The caller manages target lifetime
@@ -235,9 +213,11 @@ pub const Writer = struct {
         target: WriteTarget,
         columns: []const ColumnDef,
     ) WriterError!Self {
-        target.write(format.PARQUET_MAGIC) catch return error.WriteError;
-
-        const num_physical = countPhysicalColumns(columns);
+        var schema_arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer schema_arena.deinit();
+        const schema = try buildSchema(schema_arena.allocator(), columns);
+        const leaves = try leaf_table.build(schema_arena.allocator(), schema);
+        const num_physical = leaf_table.count(leaves);
 
         const columns_written = allocator.alloc(bool, num_physical) catch return error.OutOfMemory;
         errdefer allocator.free(columns_written);
@@ -253,6 +233,9 @@ pub const Writer = struct {
 
         var geo_stats_builders: GeoStatsBuilders = if (build_options.enable_geospatial) .empty else {};
         if (build_options.enable_geospatial) initGeoStatsBuilders(allocator, columns, &geo_stats_builders) catch return error.OutOfMemory;
+        errdefer if (build_options.enable_geospatial) deinitGeoStatsBuilders(allocator, &geo_stats_builders);
+
+        target.write(format.PARQUET_MAGIC) catch return error.WriteError;
 
         return Self{
             .allocator = allocator,
@@ -261,7 +244,9 @@ pub const Writer = struct {
             .state = .initialized,
             .current_offset = 4,
             .num_rows = null,
-            .num_physical_columns = num_physical,
+            .schema_arena = schema_arena,
+            .schema = schema,
+            .leaves = leaves,
             .columns_written = columns_written,
             .column_chunks = column_chunks,
             .geo_stats_builders = geo_stats_builders,
@@ -307,15 +292,8 @@ pub const Writer = struct {
         for (self.page_index_builders) |*maybe| if (maybe.*) |*b| b.deinit();
         self.allocator.free(self.page_index_builders);
 
-        // Clean up geospatial statistics builders
-        if (build_options.enable_geospatial) {
-            var iter = self.geo_stats_builders.iterator();
-            while (iter.next()) |entry| {
-                entry.value_ptr.*.deinit();
-                self.allocator.destroy(entry.value_ptr.*);
-            }
-            self.geo_stats_builders.deinit(self.allocator);
-        }
+        if (build_options.enable_geospatial) deinitGeoStatsBuilders(self.allocator, &self.geo_stats_builders);
+        self.schema_arena.deinit();
 
         if (self._backend_cleanup) |cleanup| {
             cleanup.deinit_fn(cleanup.ptr, self.allocator);
@@ -365,9 +343,8 @@ pub const Writer = struct {
     /// Supports: i32, i64, f32, f64, bool, []const u8
     pub fn writeColumnOptional(self: *Self, comptime T: type, column_index: usize, values: []const Optional(T)) WriterError!void {
         const physical_type = comptime physicalTypeFor(T);
-        // Pass false - Optional API works for both required and optional columns
-        try self.validateColumnWrite(column_index, physical_type, false);
-        const physical_idx = try self.getPhysicalColumnIndex(column_index, 0);
+        const leaf = try self.validateColumnWrite(column_index, physical_type);
+        const physical_idx = leaf.info.column_index;
 
         const col_def = self.columns[column_index];
         const writer = self.getWriter();
@@ -377,7 +354,7 @@ pub const Writer = struct {
             column_writer.writeColumnChunkByteArrayOptionalWithEncoding(
                 self.allocator,
                 writer,
-                &.{col_def.name},
+                leaf.path,
                 values,
                 col_def.optional,
                 self.current_offset,
@@ -392,7 +369,7 @@ pub const Writer = struct {
                 T,
                 self.allocator,
                 writer,
-                &.{col_def.name},
+                leaf.path,
                 values,
                 col_def.optional,
                 self.current_offset,
@@ -437,18 +414,17 @@ pub const Writer = struct {
     /// This is the preferred method - accepts the same Optional type that Reader returns.
     /// Works for both required and optional columns (uses schema to control def levels).
     pub fn writeColumnFixedByteArrayOptional(self: *Self, column_index: usize, values: []const Optional([]const u8)) WriterError!void {
-        // Pass false - Optional API works for both required and optional columns
-        try self.validateColumnWrite(column_index, .fixed_len_byte_array, false);
-        const physical_idx = try self.getPhysicalColumnIndex(column_index, 0);
+        const leaf = try self.validateColumnWrite(column_index, .fixed_len_byte_array);
+        const physical_idx = leaf.info.column_index;
 
         const col_def = self.columns[column_index];
-        const fixed_len = try safe.castTo(u32, col_def.type_length orelse return error.InvalidFixedLength);
+        const fixed_len = try safe.castTo(u32, leaf.info.element.type_length orelse return error.InvalidFixedLength);
         const writer = self.getWriter();
 
         var result = column_writer.writeColumnChunkFixedByteArrayOptionalWithEncoding(
             self.allocator,
             writer,
-            &.{col_def.name},
+            leaf.path,
             values,
             fixed_len,
             col_def.optional,
@@ -495,8 +471,7 @@ pub const Writer = struct {
         lists: []const Optional([]const Optional(T)),
     ) WriterError!void {
         const pt = comptime physicalTypeFor(T);
-        try self.validateListColumnWrite(column_index, pt);
-        const physical_idx = try self.getPhysicalColumnIndex(column_index, 0);
+        const column = try self.validateListColumnWrite(column_index, pt);
         const col_def = self.columns[column_index];
 
         // Definition levels: 0 for a null list (optional list only), `empty_def` for an empty
@@ -527,23 +502,23 @@ pub const Writer = struct {
             },
         };
 
-        try self.writeNestedLeaf(T, physical_idx, &.{ col_def.name, "list", "element" }, &leaf, max_def, 1, col_def.codec);
+        try self.writeNestedLeaf(T, column, &leaf, max_def, 1, col_def.codec);
         try self.setRowCount(lists.len);
         self.state = .writing_columns;
     }
 
-    fn validateListColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError!void {
+    fn validateListColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError!Leaf {
         if (self.state == .closed) return error.InvalidState;
         if (column_index >= self.columns.len) return error.InvalidColumnIndex;
 
-        const physical_idx = self.getPhysicalColumnIndex(column_index, 0) catch return error.InvalidColumnIndex;
-        if (self.columns_written[physical_idx]) return error.ColumnAlreadyWritten;
-
         const col_def = self.columns[column_index];
-        if (!col_def.is_list) return error.TypeMismatch;
+        if (try Shape.of(col_def) != .list) return error.TypeMismatch;
+        const leaf = self.leaves[column_index][0];
+        if (self.columns_written[leaf.info.column_index]) return error.ColumnAlreadyWritten;
         if (col_def.type_ != expected_type) return error.TypeMismatch;
 
         self.state = .writing_columns;
+        return leaf;
     }
 
     // =========================================================================
@@ -564,13 +539,11 @@ pub const Writer = struct {
         parent_nulls: []const bool,
     ) WriterError!void {
         const physical_type = comptime physicalTypeFor(T);
-        try self.validateStructFieldWrite(struct_col_index, field_index, physical_type);
-        const physical_idx = try self.getPhysicalColumnIndex(struct_col_index, field_index);
+        const column = try self.validateStructFieldWrite(struct_col_index, field_index, physical_type);
         if (parent_nulls.len != values.len) return error.RowCountMismatch;
 
         const col_def = self.columns[struct_col_index];
-        const fields = col_def.struct_fields orelse return error.InvalidColumnIndex;
-        const field = fields[field_index];
+        const field = col_def.struct_fields.?[field_index]; // a struct column has its fields
 
         // Definition levels: 0 for a null struct (optional struct only), `null_def` for a null
         // field (optional field only), `max_def` for a value.
@@ -591,28 +564,27 @@ pub const Writer = struct {
             }
         }
 
-        try self.writeNestedLeaf(T, physical_idx, &.{ col_def.name, field.name }, &leaf, max_def, 0, col_def.codec);
+        try self.writeNestedLeaf(T, column, &leaf, max_def, 0, col_def.codec);
         try self.setRowCount(values.len);
         self.state = .writing_columns;
     }
 
-    fn validateStructFieldWrite(self: *Self, struct_col_index: usize, field_index: usize, expected_type: format.PhysicalType) WriterError!void {
+    fn validateStructFieldWrite(self: *Self, struct_col_index: usize, field_index: usize, expected_type: format.PhysicalType) WriterError!Leaf {
         if (self.state == .closed) return error.InvalidState;
         if (struct_col_index >= self.columns.len) return error.InvalidColumnIndex;
 
-        const col_def = self.columns[struct_col_index];
-        if (!col_def.is_struct) return error.TypeMismatch;
-
-        const fields = col_def.struct_fields orelse return error.InvalidColumnIndex;
+        const fields = switch (try Shape.of(self.columns[struct_col_index])) {
+            .struct_ => |fields| fields,
+            else => return error.TypeMismatch,
+        };
         if (field_index >= fields.len) return error.InvalidColumnIndex;
+        if (fields[field_index].type_ != expected_type) return error.TypeMismatch;
 
-        const field = fields[field_index];
-        if (field.type_ != expected_type) return error.TypeMismatch;
-
-        const physical_idx = self.getPhysicalColumnIndex(struct_col_index, field_index) catch return error.InvalidColumnIndex;
-        if (self.columns_written[physical_idx]) return error.ColumnAlreadyWritten;
+        const leaf = self.leaves[struct_col_index][field_index];
+        if (self.columns_written[leaf.info.column_index]) return error.ColumnAlreadyWritten;
 
         self.state = .writing_columns;
+        return leaf;
     }
 
     // =========================================================================
@@ -632,9 +604,7 @@ pub const Writer = struct {
     ) WriterError!void {
         const key_pt = comptime zigTypeToPhysicalType(K);
         const value_pt = comptime zigTypeToPhysicalType(V);
-        try self.validateMapColumnWrite(column_index, key_pt, value_pt);
-        const key_physical_idx = try self.getPhysicalColumnIndex(column_index, 0);
-        const value_physical_idx = try self.getPhysicalColumnIndex(column_index, 1);
+        const columns = try self.validateMapColumnWrite(column_index, key_pt, value_pt);
         const col_def = self.columns[column_index];
 
         // Definition levels of both leaves: 0 for a null map (optional map only), `empty_def`
@@ -673,8 +643,8 @@ pub const Writer = struct {
             },
         };
 
-        try self.writeNestedLeaf(K, key_physical_idx, &.{ col_def.name, "key_value", "key" }, &keys, key_max_def, 1, col_def.codec);
-        try self.writeNestedLeaf(V, value_physical_idx, &.{ col_def.name, "key_value", "value" }, &vals, value_max_def, 1, col_def.codec);
+        try self.writeNestedLeaf(K, columns[0], &keys, key_max_def, 1, col_def.codec);
+        try self.writeNestedLeaf(V, columns[1], &vals, value_max_def, 1, col_def.codec);
         try self.setRowCount(maps.len);
         self.state = .writing_columns;
     }
@@ -730,7 +700,11 @@ pub const Writer = struct {
         if (column_index >= self.columns.len) return error.InvalidColumnIndex;
 
         const col_def = self.columns[column_index];
-        const node = col_def.schema_node orelse return error.TypeMismatch;
+        const node = switch (try Shape.of(col_def)) {
+            .node => |node| node,
+            else => return error.TypeMismatch,
+        };
+        const leaves = self.leaves[column_index];
 
         // Flatten each row and combine
         var all_columns: std.ArrayList(nested_mod.FlatColumn) = .empty;
@@ -741,10 +715,8 @@ pub const Writer = struct {
             all_columns.deinit(self.allocator);
         }
 
-        const leaf_count = node.countLeafColumns();
-
         // Initialize columns for accumulating all rows
-        for (0..leaf_count) |_| {
+        for (0..leaves.len) |_| {
             all_columns.append(self.allocator, nested_mod.FlatColumn.init()) catch return error.OutOfMemory;
         }
 
@@ -769,34 +741,11 @@ pub const Writer = struct {
             }
         }
 
-        // Build paths for each leaf column
-        var leaf_paths: std.ArrayList([]const []const u8) = .empty;
-        defer {
-            for (leaf_paths.items) |path| {
-                for (path) |segment| {
-                    self.allocator.free(segment);
-                }
-                self.allocator.free(path);
-            }
-            leaf_paths.deinit(self.allocator);
-        }
-        self.buildLeafPaths(&leaf_paths, col_def.name, node) catch return error.OutOfMemory;
-
-        // Compute levels for each leaf column (each leaf has its own max levels based on path)
-        const leaf_levels = node.computeLeafLevels(self.allocator) catch return error.OutOfMemory;
-        defer self.allocator.free(leaf_levels);
-        // The column types come from the schema; values alone do not give them when all are null.
-        const leaf_types = node.leafPhysicalTypes(self.allocator) catch return error.OutOfMemory;
-        defer self.allocator.free(leaf_types);
-
         // Write each physical column
-        const base_physical_idx = self.getPhysicalColumnIndex(column_index, 0) catch return error.InvalidColumnIndex;
-
-        for (all_columns.items, 0..) |*col, leaf_idx| {
-            const physical_idx = base_physical_idx + leaf_idx;
-
-            // Get path for this leaf
-            const path = if (leaf_idx < leaf_paths.items.len) leaf_paths.items[leaf_idx] else &[_][]const u8{col_def.name};
+        for (all_columns.items, leaves) |*col, leaf| {
+            const physical_idx = leaf.info.column_index;
+            const path = leaf.path;
+            const leaf_type = leaf.info.element.type_.?; // a leaf element has a type
 
             if (col.values.items.len == 0) {
                 // Empty column - create minimal metadata with zero values
@@ -818,7 +767,7 @@ pub const Writer = struct {
                     .file_path = null,
                     .file_offset = self.current_offset,
                     .meta_data = .{
-                        .type_ = if (leaf_idx < leaf_types.len) leaf_types[leaf_idx] else .int32,
+                        .type_ = leaf_type,
                         .encodings = encodings,
                         .path_in_schema = path_copy,
                         .codec = col_def.codec,
@@ -835,12 +784,8 @@ pub const Writer = struct {
                 continue;
             }
 
-            // Get levels for this specific leaf column
-            const levels = if (leaf_idx < leaf_levels.len) leaf_levels[leaf_idx] else schema_mod.SchemaNode.Levels{ .max_def = 0, .max_rep = 0 };
-
             // Write the column chunk using the generic Value-based writer
             const writer = self.getWriter();
-            const leaf_type: ?format.PhysicalType = if (leaf_idx < leaf_types.len) leaf_types[leaf_idx] else null;
             var result = column_writer.writeColumnChunkFromValues(
                 self.allocator,
                 writer,
@@ -848,14 +793,14 @@ pub const Writer = struct {
                 col.values.items,
                 col.def_levels.items,
                 col.rep_levels.items,
-                levels.max_def,
-                levels.max_rep,
+                leaf.info.max_def_level,
+                leaf.info.max_rep_level,
                 self.current_offset,
                 col_def.codec,
                 .{
                     .physical_type = leaf_type,
                     .max_page_size = self.max_page_size,
-                    .page_index = if (leaf_type) |t| try self.pageIndexFor(physical_idx, col_def.name, t) else null,
+                    .page_index = try self.pageIndexFor(physical_idx, col_def.name, leaf_type),
                 },
             ) catch |e| return mapColumnError(e);
 
@@ -877,84 +822,24 @@ pub const Writer = struct {
         self.state = .writing_columns;
     }
 
-    /// Build paths_in_schema for each leaf column in a SchemaNode tree
-    fn buildLeafPaths(
-        self: *Self,
-        paths: *std.ArrayList([]const []const u8),
-        root_name: []const u8,
-        node: *const SchemaNode,
-    ) !void {
-        var current_path: std.ArrayList([]const u8) = .empty;
-        defer current_path.deinit(self.allocator);
-
-        try current_path.append(self.allocator, root_name);
-        try self.buildLeafPathsRecursive(paths, &current_path, node);
-    }
-
-    fn buildLeafPathsRecursive(
-        self: *Self,
-        paths: *std.ArrayList([]const []const u8),
-        current_path: *std.ArrayList([]const u8),
-        node: *const SchemaNode,
-    ) !void {
-        switch (node.*) {
-            .optional => |child| {
-                try self.buildLeafPathsRecursive(paths, current_path, child);
-            },
-            .list => |element| {
-                try current_path.append(self.allocator, "list");
-                defer _ = current_path.pop();
-                try current_path.append(self.allocator, "element");
-                defer _ = current_path.pop();
-                try self.buildLeafPathsRecursive(paths, current_path, element);
-            },
-            .map => |m| {
-                try current_path.append(self.allocator, "key_value");
-
-                // Key path
-                try current_path.append(self.allocator, "key");
-                try self.buildLeafPathsRecursive(paths, current_path, m.key);
-                _ = current_path.pop();
-
-                // Value path
-                try current_path.append(self.allocator, "value");
-                try self.buildLeafPathsRecursive(paths, current_path, m.value);
-                _ = current_path.pop();
-
-                _ = current_path.pop();
-            },
-            .struct_ => |s| {
-                for (s.fields) |f| {
-                    try current_path.append(self.allocator, f.name);
-                    try self.buildLeafPathsRecursive(paths, current_path, f.node);
-                    _ = current_path.pop();
-                }
-            },
-            // Primitives are leaves - save the current path
-            .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
-                // Duplicate the path
-                const path = try self.allocator.alloc([]const u8, current_path.items.len);
-                for (current_path.items, 0..) |segment, i| {
-                    path[i] = try self.allocator.dupe(u8, segment);
-                }
-                try paths.append(self.allocator, path);
-            },
-        }
-    }
-
-    fn validateMapColumnWrite(self: *Self, column_index: usize, expected_key_type: format.PhysicalType, expected_value_type: format.PhysicalType) WriterError!void {
+    /// The key and value leaves of the map column.
+    fn validateMapColumnWrite(self: *Self, column_index: usize, expected_key_type: format.PhysicalType, expected_value_type: format.PhysicalType) WriterError![]const Leaf {
         if (self.state == .closed) return error.InvalidState;
         if (column_index >= self.columns.len) return error.InvalidColumnIndex;
 
         const col_def = self.columns[column_index];
-        if (!col_def.is_map) return error.TypeMismatch;
+        const value_type = switch (try Shape.of(col_def)) {
+            .map => |value_type| value_type,
+            else => return error.TypeMismatch,
+        };
         if (col_def.type_ != expected_key_type) return error.TypeMismatch;
-        if (col_def.map_value_type != expected_value_type) return error.TypeMismatch;
+        if (value_type != expected_value_type) return error.TypeMismatch;
 
-        const key_physical_idx = self.getPhysicalColumnIndex(column_index, 0) catch return error.InvalidColumnIndex;
-        if (self.columns_written[key_physical_idx]) return error.ColumnAlreadyWritten;
+        const leaves = self.leaves[column_index];
+        if (self.columns_written[leaves[0].info.column_index]) return error.ColumnAlreadyWritten;
 
         self.state = .writing_columns;
+        return leaves;
     }
 
     /// Finalize and close the Parquet writer.
@@ -963,11 +848,11 @@ pub const Writer = struct {
         if (self.state == .closed) return error.InvalidState;
 
         try self.checkPageIndexUnchanged();
-        const schema = self.buildSchema() catch return error.OutOfMemory;
-        defer self.allocator.free(schema);
-        self.removeMisorderedBounds(schema);
+        // Callers set `schema_name` after init.
+        self.schema[0].name = self.schema_name;
+        self.removeMisorderedBounds();
         if (self.write_page_index) try self.writePageIndexes();
-        try self.writeFooterToWriter(self.getWriter(), schema);
+        try self.writeFooterToWriter(self.getWriter(), self.schema);
         try self.flushWriter();
         self.target_writer.target.close() catch return error.WriteError;
 
@@ -983,17 +868,14 @@ pub const Writer = struct {
         return func(self._to_owned_slice_ctx.?) catch return error.OutOfMemory;
     }
 
-    /// The physical columns are the leaves of `schema`, in order.
-    fn removeMisorderedBounds(self: *Self, schema: []const format.SchemaElement) void {
-        var leaf_idx: usize = 0;
-        for (schema) |element| {
-            if (element.type_ == null) continue;
-            defer leaf_idx += 1;
+    fn removeMisorderedBounds(self: *Self) void {
+        for (self.leaves) |column| for (column) |leaf| {
+            const leaf_idx = leaf.info.column_index;
             const chunk = if (self.column_chunks[leaf_idx]) |*c| c else continue;
             const meta = if (chunk.meta_data) |*m| m else continue;
             const builder = if (self.page_index_builders[leaf_idx]) |*b| b else null;
-            page_index_writer.removeMisorderedBounds(self.allocator, element, &meta.statistics, builder);
-        }
+            page_index_writer.removeMisorderedBounds(self.allocator, leaf.info.element, &meta.statistics, builder);
+        };
     }
 
     /// Build and serialize the footer metadata. Caller must free the returned bytes.
@@ -1005,7 +887,7 @@ pub const Writer = struct {
         }
 
         // Build row group with all physical columns
-        const column_chunks = self.allocator.alloc(format.ColumnChunk, self.num_physical_columns) catch return error.OutOfMemory;
+        const column_chunks = self.allocator.alloc(format.ColumnChunk, self.column_chunks.len) catch return error.OutOfMemory;
         defer self.allocator.free(column_chunks);
 
         var total_byte_size: i64 = 0;
@@ -1169,24 +1051,18 @@ pub const Writer = struct {
         writer.writeAll(format.PARQUET_MAGIC) catch return error.WriteError;
     }
 
-    fn validateColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType, is_nullable_call: bool) WriterError!void {
+    fn validateColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError!Leaf {
         if (self.state == .closed) return error.InvalidState;
         if (column_index >= self.columns.len) return error.InvalidColumnIndex;
 
         const col_def = self.columns[column_index];
-        // Don't allow writing to struct columns with regular methods
-        if (col_def.is_struct) return error.TypeMismatch;
-
-        const physical_idx = self.getPhysicalColumnIndex(column_index, 0) catch return error.InvalidColumnIndex;
-        if (self.columns_written[physical_idx]) return error.ColumnAlreadyWritten;
-
+        if (try Shape.of(col_def) != .flat) return error.TypeMismatch;
+        const leaf = self.leaves[column_index][0];
+        if (self.columns_written[leaf.info.column_index]) return error.ColumnAlreadyWritten;
         if (col_def.type_ != expected_type) return error.TypeMismatch;
 
-        // For nullable calls, column must be optional
-        // For non-nullable calls, column can be either (we just write all values as defined)
-        if (is_nullable_call and !col_def.optional) return error.TypeMismatch;
-
         self.state = .writing_columns;
+        return leaf;
     }
 
     fn recordColumnWrite(self: *Self, physical_column_index: usize, result: *column_writer.ColumnChunkResult, num_values: usize) WriterError!void {
@@ -1436,38 +1312,34 @@ pub const Writer = struct {
         };
     }
 
-    fn buildSchema(self: *Self) ![]format.SchemaElement {
+    /// The footer's schema, in `arena`. Returns `error.InvalidSchema` for a column without a
+    /// shape, a nested schema that the writers do not support and a fixed length that is not
+    /// positive.
+    fn buildSchema(arena: std.mem.Allocator, columns: []const ColumnDef) WriterError![]format.SchemaElement {
         // Calculate total schema elements needed
-        // For flat columns: 1 element
-        // For list columns: 3 elements (container, list, element)
-        // For struct columns: 1 (group) + N (fields)
-        // For map columns: 4 elements (container, key_value, key, value)
-        // For schema_node: count recursively
         var total_elements: usize = 1; // root
-        for (self.columns) |col| {
-            if (col.schema_node) |node| {
-                total_elements += countSchemaElements(node);
-            } else if (col.is_list) {
-                total_elements += 3;
-            } else if (col.is_struct) {
-                const fields = col.struct_fields orelse continue;
-                total_elements += 1 + fields.len; // group + fields
-            } else if (col.is_map) {
-                total_elements += 4; // container + key_value + key + value
-            } else {
-                total_elements += 1;
-            }
+        for (columns) |col| {
+            total_elements += switch (try Shape.of(col)) {
+                .node => |node| blk: {
+                    if (!nested_mod.schemaSupported(node)) return error.InvalidSchema;
+                    break :blk countSchemaElements(node);
+                },
+                .list => 3, // container, list, element
+                .struct_ => |fields| 1 + fields.len, // group, fields
+                .map => 4, // container, key_value, key, value
+                .flat => 1,
+            };
         }
 
-        const schema = try self.allocator.alloc(format.SchemaElement, total_elements);
+        const schema = try arena.alloc(format.SchemaElement, total_elements);
 
         // Root element
         schema[0] = .{
             .type_ = null,
             .type_length = null,
             .repetition_type = null,
-            .name = self.schema_name,
-            .num_children = try safe.castTo(i32, self.columns.len),
+            .name = "schema",
+            .num_children = try safe.castTo(i32, columns.len),
             .converted_type = null,
             .scale = null,
             .precision = null,
@@ -1476,11 +1348,10 @@ pub const Writer = struct {
 
         // Column elements
         var idx: usize = 1;
-        for (self.columns) |col| {
-            if (col.schema_node) |node| {
-                // Generate schema elements from SchemaNode
-                idx = try generateSchemaFromNodeStatic(schema, idx, col.name, node, .required);
-            } else if (col.is_list) {
+        for (columns) |col| switch (try Shape.of(col)) {
+            // Generate schema elements from SchemaNode
+            .node => |node| idx = try generateSchemaFromNodeStatic(schema, idx, col.name, node, .required),
+            .list => {
                 // List column: 3-level structure
                 // Level 1: Container group (OPTIONAL)
                 schema[idx] = .{
@@ -1526,9 +1397,9 @@ pub const Writer = struct {
                     .logical_type = col.logical_type,
                 };
                 idx += 1;
-            } else if (col.is_struct) {
+            },
+            .struct_ => |fields| {
                 // Struct column: group + child fields
-                const fields = col.struct_fields orelse continue;
 
                 // Parent group element
                 schema[idx] = .{
@@ -1561,7 +1432,8 @@ pub const Writer = struct {
                     };
                     idx += 1;
                 }
-            } else if (col.is_map) {
+            },
+            .map => |value_type| {
                 // Map column: 4-level structure
                 // Level 1: Container group (OPTIONAL, MAP converted_type)
                 schema[idx] = .{
@@ -1611,7 +1483,7 @@ pub const Writer = struct {
 
                 // Level 4: value (OPTIONAL or REQUIRED)
                 schema[idx] = .{
-                    .type_ = col.map_value_type,
+                    .type_ = value_type,
                     .type_length = null,
                     .repetition_type = if (col.map_value_optional) .optional else .required,
                     .name = "value",
@@ -1623,7 +1495,8 @@ pub const Writer = struct {
                     .logical_type = col.map_value_logical_type,
                 };
                 idx += 1;
-            } else {
+            },
+            .flat => {
                 // Flat column: single element
                 // Determine converted_type: use explicit value if set, otherwise derive from logical_type
                 const converted_type: ?i32 = if (col.converted_type) |ct|
@@ -1656,8 +1529,8 @@ pub const Writer = struct {
                     .logical_type = col.logical_type,
                 };
                 idx += 1;
-            }
-        }
+            },
+        };
 
         return schema;
     }
@@ -1690,27 +1563,27 @@ pub const Writer = struct {
     fn writeNestedLeaf(
         self: *Self,
         comptime T: type,
-        physical_idx: usize,
-        path: []const []const u8,
-        leaf: *const LeafEntries(T),
+        column: Leaf,
+        entries: *const LeafEntries(T),
         max_def: u8,
         max_rep: u8,
         codec: format.CompressionCodec,
     ) WriterError!void {
         const pt = comptime physicalTypeFor(T);
+        const physical_idx = column.info.column_index;
         var result = values_writer.writeLeafChunk(
             comptime values_writer.kindOf(T),
             self.allocator,
             self.getWriter(),
-            path,
-            leaf.values.items,
-            .{ .def = leaf.def.items, .rep = leaf.rep.items, .max_def = max_def, .max_rep = max_rep },
+            column.path,
+            entries.values.items,
+            .{ .def = entries.def.items, .rep = entries.rep.items, .max_def = max_def, .max_rep = max_rep },
             self.current_offset,
             codec,
             .{
                 .max_page_size = self.max_page_size,
                 .physical_type = pt,
-                .page_index = try self.pageIndexFor(physical_idx, path[0], pt),
+                .page_index = try self.pageIndexFor(physical_idx, column.path[0], pt),
             },
         ) catch |e| return mapColumnError(e);
         try self.flushWriter();

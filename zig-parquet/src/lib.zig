@@ -699,6 +699,7 @@ test {
     _ = @import("core/page_filter.zig");
     _ = @import("core/page_selection.zig");
     _ = @import("core/page_index_writer.zig");
+    _ = @import("core/leaf_table.zig");
     _ = internals.writer;
     _ = schema;
     _ = value;
