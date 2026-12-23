@@ -5350,9 +5350,13 @@ test "8-bit and 16-bit integers are exported in the width of their format" {
     const element = try writer.allocSchemaNode(.{ .int32 = .{ .logical = .{ .int = .{ .bit_width = 8, .is_signed = true } } } });
     try writer.addColumn("i8", .int8, .{});
     try writer.addColumn("u16", .uint16, .{});
-    try writer.addColumnNested("list", try writer.allocSchemaNode(.{ .list = element }), .{});
+    const list = try writer.allocSchemaNode(.{ .list = element });
+    try writer.addColumnNested("list", try writer.allocSchemaNode(.{ .optional = list }), .{});
     try writer.begin();
-    for (values, wide) |v, w| {
+    // Row 2 is null in every column, so the values after it are one entry further on.
+    const row_of = [_]usize{ 0, 1, 3, 4, 5 };
+    for (values, wide, 0..) |v, w, k| {
+        if (k == 2) try writer.addRow();
         try writer.setInt32(0, v);
         try writer.setInt32(1, w);
         try writer.beginList(2);
@@ -5361,8 +5365,6 @@ test "8-bit and 16-bit integers are exported in the width of their format" {
         try writer.endList(2);
         try writer.addRow();
     }
-    // A null entry between rows keeps the later entries in their places.
-    try writer.addRow();
     try writer.close();
     const buf = try writer.toOwnedSlice();
     defer allocator.free(buf);
@@ -5377,11 +5379,12 @@ test "8-bit and 16-bit integers are exported in the width of their format" {
     const whole_i8: [*]const i8 = @ptrCast(whole.arrays[0].buffers[1].?);
     const whole_u16: [*]const u16 = @ptrCast(@alignCast(whole.arrays[1].buffers[1].?));
     const whole_list: [*]const i8 = @ptrCast(whole.arrays[2].children.?[0].buffers[1].?);
-    for (values, wide, 0..) |v, w, i| {
-        try std.testing.expectEqual(v, whole_i8[i]);
-        try std.testing.expectEqual(w, whole_u16[i]);
-        try std.testing.expectEqual(v, whole_list[2 * i]);
-        try std.testing.expectEqual(v, whole_list[2 * i + 1]);
+    for (values, wide, row_of, 0..) |v, w, r, k| {
+        try std.testing.expectEqual(v, whole_i8[r]);
+        try std.testing.expectEqual(w, whole_u16[r]);
+        // The null list has no elements.
+        try std.testing.expectEqual(v, whole_list[2 * k]);
+        try std.testing.expectEqual(v, whole_list[2 * k + 1]);
     }
 
     var batches = try ArrowBatchReader.init(allocator, dr.getSource(), dr.metadata, .{ .batch_rows = 2 });
@@ -5392,7 +5395,9 @@ test "8-bit and 16-bit integers are exported in the width of their format" {
         defer batch.deinit();
         const n: usize = @intCast(batch.arrays[1].length);
         const got: [*]const u16 = @ptrCast(@alignCast(batch.arrays[1].buffers[1].?));
-        for (row..@min(row + n, wide.len)) |r| try std.testing.expectEqual(wide[r], got[r - row]);
+        for (wide, row_of) |w, r| {
+            if (r >= row and r < row + n) try std.testing.expectEqual(w, got[r - row]);
+        }
         row += n;
     }
     try std.testing.expectEqual(6, row);
@@ -5414,12 +5419,12 @@ test "8-bit and 16-bit integers are exported in the width of their format" {
         for (rows) |r| r.deinit();
         allocator.free(rows);
     }
-    for (values, wide, rows[0..values.len]) |v, w, r| {
-        try std.testing.expectEqual(v, r.values[0].int32_val);
-        try std.testing.expectEqual(w, r.values[1].int32_val);
-        try std.testing.expectEqual(v, r.values[2].list_val[1].int32_val);
+    for (values, wide, row_of) |v, w, r| {
+        try std.testing.expectEqual(v, rows[r].values[0].int32_val);
+        try std.testing.expectEqual(w, rows[r].values[1].int32_val);
+        try std.testing.expectEqual(v, rows[r].values[2].list_val[1].int32_val);
     }
-    try std.testing.expect(rows[5].values[0].isNull());
+    for (rows[2].values) |v| try std.testing.expect(v.isNull());
 }
 
 // ============================================================================
@@ -6753,7 +6758,8 @@ fn canonLeaf(w: *std.Io.Writer, elem: format.SchemaElement, arr: *const ArrowArr
     const data: [*]const u8 = @ptrCast(arr.buffers[1].?);
     switch (leafCategory(elem)) {
         .boolean => try w.writeAll(if ((data[i / 8] >> @intCast(i % 8)) & 1 == 1) "t" else "f"),
-        // Read in the exported format, as a consumer does.
+        // Read in the width of the exported format, as a consumer does. nested_reference.py
+        // writes unsigned values of 32 and 64 bits as signed ones.
         .int => {
             var buf: [16]u8 = undefined;
             var fba: std.heap.FixedBufferAllocator = .init(&buf);
