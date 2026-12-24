@@ -767,6 +767,25 @@ test "zstd round-trip multi-block data" {
     try std.testing.expectEqualStrings(original, decompressed);
 }
 
+test "a zstd block starts with the repeat offset of the block before it" {
+    const allocator = std.testing.allocator;
+    var data: [2 * BLOCK_SIZE_MAX]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(1);
+    prng.random().bytes(&data);
+    const first, const second = .{ data[0..BLOCK_SIZE_MAX], data[BLOCK_SIZE_MAX..] };
+    // The first block ends with a match at distance 1000.
+    @memcpy(first[first.len - 1000 ..], first[first.len - 2000 ..][0..1000]);
+    // The first match of the second block is at distance 1, and a later one lets it shrink.
+    @memset(second[10..30], 'x');
+    @memcpy(second[2000..3000], second[1000..2000]);
+
+    const compressed = try compress(allocator, &data);
+    defer allocator.free(compressed);
+    const decompressed = try decompress(allocator, compressed, data.len);
+    defer allocator.free(decompressed);
+    try std.testing.expect(std.mem.eql(u8, &data, decompressed));
+}
+
 test "zstd round-trip incompressible data" {
     const allocator = std.testing.allocator;
     // Pseudo-random bytes that defeat LZ matching — exercises raw block fallback
