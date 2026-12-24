@@ -77,8 +77,8 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
 
 /// Decompress gzip-compressed data
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
-    // Empty uncompressed size is valid - return empty slice
-    if (uncompressed_size == 0) {
+    // A page of no bytes may hold no gzip member at all.
+    if (uncompressed_size == 0 and compressed.len == 0) {
         return allocator.alloc(u8, 0) catch return error.OutOfMemory;
     }
     if (uncompressed_size / max_ratio > compressed.len) return error.InvalidSize;
