@@ -43,46 +43,38 @@ def render_doc_lines(lines: list[str]) -> str:
 
     rendered: list[str] = []
     paragraph: list[str] = []
-    in_list = False
-    current_list_item: list[str] | None = None
+    list_item: list[str] | None = None  # the open item of an open list
 
     def flush_paragraph() -> None:
-        nonlocal paragraph
         if paragraph:
             rendered.append(f"<p>{render_inline(' '.join(paragraph))}</p>")
-            paragraph = []
+            paragraph.clear()
 
     def flush_list_item() -> None:
-        nonlocal current_list_item
-        if current_list_item is not None:
-            rendered.append(f"<li>{render_inline(' '.join(current_list_item))}</li>")
-            current_list_item = None
+        rendered.append(f"<li>{render_inline(' '.join(list_item))}</li>")
 
     def close_list() -> None:
-        nonlocal in_list
-        if in_list:
+        nonlocal list_item
+        if list_item is not None:
             flush_list_item()
             rendered.append("</ul>")
-            in_list = False
+            list_item = None
 
     for line in lines:
         if not line:
             flush_paragraph()
             close_list()
-            continue
-        if line.startswith("- "):
+        elif line.startswith("- "):
             flush_paragraph()
-            if not in_list:
+            if list_item is None:
                 rendered.append("<ul>")
-                in_list = True
-            flush_list_item()
-            current_list_item = [line[2:]]
-            continue
-        if in_list and current_list_item is not None:
-            current_list_item.append(line)
-            continue
-        close_list()
-        paragraph.append(line)
+            else:
+                flush_list_item()
+            list_item = [line[2:]]
+        elif list_item is not None:
+            list_item.append(line)
+        else:
+            paragraph.append(line)
 
     flush_paragraph()
     close_list()
@@ -96,11 +88,7 @@ def declaration_name(decl: str) -> str:
     if match:
         return match.group(1)
 
-    match = re.search(r"typedef\s+struct\s+[A-Za-z_][A-Za-z0-9_]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$", normalized)
-    if match:
-        return match.group(1)
-
-    match = re.search(r"typedef\s+enum\s+[A-Za-z_][A-Za-z0-9_]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$", normalized)
+    match = re.search(r"typedef\s+(?:struct|enum)\s+[A-Za-z_][A-Za-z0-9_]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*;$", normalized)
     if match:
         return match.group(1)
 
@@ -199,8 +187,7 @@ def render_html(items: list[dict[str, str | list[str]]]) -> str:
         name = str(item["name"])
         doc = item["doc"]
         decl = str(item["decl"])
-        anchor = name
-        entry = f"<li><a href=\"#{anchor}\"><code>{html.escape(name)}</code></a></li>"
+        entry = f"<li><a href=\"#{name}\"><code>{html.escape(name)}</code></a></li>"
         if kind == "function":
             toc_functions.append(entry)
         else:
@@ -208,7 +195,7 @@ def render_html(items: list[dict[str, str | list[str]]]) -> str:
 
         sections.append(
             "<section class=\"symbol\">"
-            f"<h2 id=\"{anchor}\"><code>{html.escape(name)}</code></h2>"
+            f"<h2 id=\"{name}\"><code>{html.escape(name)}</code></h2>"
             f"<div class=\"kind\">{html.escape(str(kind))}</div>"
             f"{render_doc_lines(doc)}"
             f"<pre><code>{html.escape(decl)}</code></pre>"
