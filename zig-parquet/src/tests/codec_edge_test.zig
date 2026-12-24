@@ -85,6 +85,27 @@ test "decompress refuses data that holds more bytes than declared" {
     }
 }
 
+test "gzip counts the data of every member against the declared size" {
+    if (!build_options.supports_gzip) return;
+    const data = "a page of two members";
+    const first = try compress.compress(allocator, data, .gzip);
+    defer allocator.free(first);
+    const empty = try compress.compress(allocator, "", .gzip);
+    defer allocator.free(empty);
+
+    const two = try std.mem.concat(allocator, u8, &.{ first, first });
+    defer allocator.free(two);
+    try std.testing.expectError(error.DecompressionError, compress.decompress(allocator, two, .gzip, data.len));
+
+    for ([_][]const []const u8{ &.{ first, empty }, &.{ empty, first } }) |members| {
+        const joined = try std.mem.concat(allocator, u8, members);
+        defer allocator.free(joined);
+        const out = try compress.decompress(allocator, joined, .gzip, data.len);
+        defer allocator.free(out);
+        try std.testing.expectEqualStrings(data, out);
+    }
+}
+
 fn roundTripOnce(a: std.mem.Allocator, codec: format.CompressionCodec, data: []const u8) !void {
     const packed_data = try compress.compress(a, data, codec);
     defer a.free(packed_data);

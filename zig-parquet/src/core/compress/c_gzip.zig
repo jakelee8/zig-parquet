@@ -115,7 +115,10 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     // We need to loop until all input is consumed.
     // Note: inflateReset preserves next_out/avail_out, so output position is maintained.
 
-    while (stream.avail_in > 0 and stream.avail_out > 0) {
+    // Once the output is full, a further member is still read: it must hold no data.
+    while (stream.avail_in > 0 and
+        (stream.avail_out > 0 or result != c.Z_STREAM_END or (stream.avail_in >= 2 and std.mem.eql(u8, stream.next_in[0..2], "\x1f\x8b"))))
+    {
         result = c.inflate(&stream, c.Z_NO_FLUSH);
         if (result == c.Z_STREAM_END) {
             // End of current gzip stream - check for more data (concatenated member)
