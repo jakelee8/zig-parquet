@@ -3038,77 +3038,108 @@ fn writeMapFromArrow(
     arr: ArrowArray,
     sch: ArrowSchema,
 ) WriterError!void {
-    const kv_arr = arr.children.?[0].children.?;
-    const kv_sch = sch.children.?[0].children.?;
     const column = &writer.columns[col_idx];
-
-    const sink: KeySink = .{
-        .writer = writer,
-        .allocator = allocator,
-        .col_idx = col_idx,
-        .maps = arr,
-        .keys = kv_arr[0].*,
-        .values = kv_arr[1].*,
-        .value_format = std.mem.sliceTo(kv_sch[1].format, 0),
-    };
-    try readLeaf(kv_arr[0].*, std.mem.sliceTo(kv_sch[0].format, 0), column.type_, .of(column.type_, column.logical_type, null), sink);
+    const value_type = column.map_value_type.?; // `columnFits`
+    // Arrow maps of keys of other types are not written from flat columns.
+    switch (column.type_) {
+        inline .int32, .int64, .byte_array => |key_type| switch (value_type) {
+            inline .boolean, .int32, .int64, .float, .double, .byte_array => |v| try writeMapOf(LeafValue(key_type), LeafValue(v), writer, allocator, col_idx, arr, sch),
+            else => return error.TypeMismatch,
+        },
+        else => return error.TypeMismatch,
+    }
 }
 
-/// Takes the reader of a map column's keys, and reads its values with it.
-const KeySink = struct {
+/// The Zig type of the values of a map leaf of a physical type.
+fn LeafValue(comptime physical: format.PhysicalType) type {
+    return switch (physical) {
+        .boolean => bool,
+        .int32 => i32,
+        .int64 => i64,
+        .float => f32,
+        .double => f64,
+        .byte_array => []const u8,
+        else => unreachable,
+    };
+}
+
+/// `writeMapFromArrow` for the Zig types of the column's keys and values. Each side is read by
+/// itself, so that no code is compiled for a pair of readers.
+fn writeMapOf(
+    comptime K: type,
+    comptime V: type,
     writer: *Writer,
     allocator: Allocator,
     col_idx: usize,
-    maps: ArrowArray,
-    keys: ArrowArray,
-    values: ArrowArray,
-    value_format: []const u8,
+    arr: ArrowArray,
+    sch: ArrowSchema,
+) WriterError!void {
+    const column = &writer.columns[col_idx];
+    const kv_arr = arr.children.?[0].children.?;
+    const kv_sch = sch.children.?[0].children.?;
+    const entry_count = safe.castTo(usize, kv_arr[0].length) catch return error.IntegerOverflow;
 
-    fn write(self: KeySink, keys: anytype) WriterError!void {
-        const column = &self.writer.columns[self.col_idx];
-        const value_type = column.map_value_type.?; // `columnFits`
-        const sink: MapSink(@TypeOf(keys)) = .{ .column = self, .keys = keys };
-        try readLeaf(self.values, self.value_format, value_type, .of(value_type, column.map_value_logical_type, null), sink);
+    const keys = allocator.alloc(Optional(K), entry_count) catch return error.OutOfMemory;
+    defer allocator.free(keys);
+    const key_sink: EntrySink(K) = .{ .maps = arr, .entries = kv_arr[0].*, .out = keys };
+    try readLeaf(kv_arr[0].*, std.mem.sliceTo(kv_sch[0].format, 0), column.type_, .of(column.type_, column.logical_type, null), key_sink);
+
+    const values = allocator.alloc(Optional(V), entry_count) catch return error.OutOfMemory;
+    defer allocator.free(values);
+    const value_type = column.map_value_type.?; // `columnFits`
+    const value_sink: EntrySink(V) = .{ .maps = arr, .entries = kv_arr[1].*, .out = values };
+    try readLeaf(kv_arr[1].*, std.mem.sliceTo(kv_sch[1].format, 0), value_type, .of(value_type, column.map_value_logical_type, null), value_sink);
+
+    const n = safe.castTo(usize, arr.length) catch return error.IntegerOverflow;
+    const maps = allocator.alloc(Optional([]const MapEntry(K, V)), n) catch return error.OutOfMemory;
+    defer allocator.free(maps);
+    const entries = allocator.alloc(MapEntry(K, V), entry_count) catch return error.OutOfMemory;
+    defer allocator.free(entries);
+
+    const map_validity: Validity = .of(arr);
+    for (maps, 0..) |*map, i| {
+        if (!map_validity.has(i)) {
+            map.* = .null_value;
+            continue;
+        }
+        const range = try listRange(i32, arr, i);
+        const items = entries[range.start..][0..range.len];
+        for (items, keys[range.start..][0..range.len], values[range.start..][0..range.len]) |*entry, key, value| {
+            entry.* = .{
+                .key = switch (key) {
+                    .value => |k| k,
+                    .null_value => return error.NullInRequiredColumn,
+                },
+                .value = value,
+            };
+        }
+        map.* = .{ .value = items };
     }
-};
+    try writer.writeMapColumn(K, V, col_idx, maps);
+}
 
-/// Writes a map column whose keys and values `readLeaf` reads.
-fn MapSink(comptime Keys: type) type {
+/// Reads with `readLeaf` one side of the entries of the maps that are not null into `out`,
+/// which has a place for each entry. The other places stay undefined.
+fn EntrySink(comptime T: type) type {
     return struct {
-        column: KeySink,
-        keys: Keys,
+        maps: ArrowArray,
+        entries: ArrowArray,
+        out: []Optional(T),
 
-        fn write(self: @This(), values: anytype) WriterError!void {
-            const K = Keys.Value;
-            const V = @TypeOf(values).Value;
-            const allocator = self.column.allocator;
-            const n = safe.castTo(usize, self.column.maps.length) catch return error.IntegerOverflow;
-            const maps = allocator.alloc(Optional([]const MapEntry(K, V)), n) catch return error.OutOfMemory;
-            defer allocator.free(maps);
-            const entry_count = safe.castTo(usize, self.column.keys.length) catch return error.IntegerOverflow;
-            const entries = allocator.alloc(MapEntry(K, V), entry_count) catch return error.OutOfMemory;
-            defer allocator.free(entries);
-
-            const map_validity: Validity = .of(self.column.maps);
-            const key_validity: Validity = .of(self.column.keys);
-            const value_validity: Validity = .of(self.column.values);
-            for (maps, 0..) |*map, i| {
-                if (!map_validity.has(i)) {
-                    map.* = .null_value;
-                    continue;
+        fn write(self: @This(), reader: anytype) WriterError!void {
+            // `columnFits` gives each side a format that reads as its type.
+            if (@TypeOf(reader).Value != T) return error.TypeMismatch else {
+                const n = safe.castTo(usize, self.maps.length) catch return error.IntegerOverflow;
+                const map_validity: Validity = .of(self.maps);
+                const validity: Validity = .of(self.entries);
+                for (0..n) |i| {
+                    if (!map_validity.has(i)) continue;
+                    const range = try listRange(i32, self.maps, i);
+                    for (self.out[range.start..][0..range.len], range.start..) |*value, j| {
+                        value.* = if (validity.has(j)) .{ .value = try reader.get(j) } else .null_value;
+                    }
                 }
-                const range = try listRange(i32, self.column.maps, i);
-                const items = entries[range.start..][0..range.len];
-                for (items, range.start..) |*entry, j| {
-                    if (!key_validity.has(j)) return error.NullInRequiredColumn;
-                    entry.* = .{
-                        .key = try self.keys.get(j),
-                        .value = if (value_validity.has(j)) .{ .value = try values.get(j) } else .null_value,
-                    };
-                }
-                map.* = .{ .value = items };
             }
-            try self.column.writer.writeMapColumn(K, V, self.column.col_idx, maps);
         }
     };
 }
@@ -3156,7 +3187,6 @@ const IntTarget = enum {
         const col = writer.columns[col_idx];
         return of(col.type_, col.logical_type, col.converted_type);
     }
-
 };
 
 // ============================================================================
