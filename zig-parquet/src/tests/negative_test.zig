@@ -84,76 +84,43 @@ test "V1 decoder: unknown encoding returns UnsupportedEncoding" {
 // DynamicWriter: encoding / type validation at addColumn
 // =========================================================================
 
-test "DynamicWriter: delta_binary_packed on string column returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
+fn expectColumnRefused(info: TypeInfo, encoding: format.Encoding) !void {
+    var writer = try parquet.createBufferDynamic(std.testing.allocator);
     defer writer.deinit();
 
-    const result = writer.addColumn("bad", TypeInfo.string, .{ .encoding = .delta_binary_packed });
-    try std.testing.expectError(error.UnsupportedEncoding, result);
+    try std.testing.expectError(error.UnsupportedEncoding, writer.addColumn("bad", info, .{ .encoding = encoding }));
+}
+
+test "DynamicWriter: delta_binary_packed on string column returns UnsupportedEncoding" {
+    try expectColumnRefused(TypeInfo.string, .delta_binary_packed);
 }
 
 test "DynamicWriter: delta_binary_packed on bool column returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.addColumn("bad", TypeInfo.bool_, .{ .encoding = .delta_binary_packed });
-    try std.testing.expectError(error.UnsupportedEncoding, result);
+    try expectColumnRefused(TypeInfo.bool_, .delta_binary_packed);
 }
 
 test "DynamicWriter: delta_binary_packed on float column returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.addColumn("bad", TypeInfo.float_, .{ .encoding = .delta_binary_packed });
-    try std.testing.expectError(error.UnsupportedEncoding, result);
+    try expectColumnRefused(TypeInfo.float_, .delta_binary_packed);
 }
 
 test "DynamicWriter: byte_stream_split on string column returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.addColumn("bad", TypeInfo.string, .{ .encoding = .byte_stream_split });
-    try std.testing.expectError(error.UnsupportedEncoding, result);
+    try expectColumnRefused(TypeInfo.string, .byte_stream_split);
 }
 
 test "DynamicWriter: byte_stream_split on bool column returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.addColumn("bad", TypeInfo.bool_, .{ .encoding = .byte_stream_split });
-    try std.testing.expectError(error.UnsupportedEncoding, result);
+    try expectColumnRefused(TypeInfo.bool_, .byte_stream_split);
 }
 
 test "DynamicWriter: RLE on int32 column returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.addColumn("bad", TypeInfo.int32, .{ .encoding = .rle });
-    try std.testing.expectError(error.UnsupportedEncoding, result);
+    try expectColumnRefused(TypeInfo.int32, .rle);
 }
 
 test "DynamicWriter: RLE on string column returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.addColumn("bad", TypeInfo.string, .{ .encoding = .rle });
-    try std.testing.expectError(error.UnsupportedEncoding, result);
+    try expectColumnRefused(TypeInfo.string, .rle);
 }
 
 test "DynamicWriter: bit_packed encoding returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.addColumn("bad", TypeInfo.int32, .{ .encoding = .bit_packed });
-    try std.testing.expectError(error.UnsupportedEncoding, result);
+    try expectColumnRefused(TypeInfo.int32, .bit_packed);
 }
 
 // =========================================================================
@@ -191,52 +158,35 @@ test "DynamicWriter: setFloatEncoding with rle returns UnsupportedEncoding" {
 // DynamicWriter: valid encoding / type combinations (sanity checks)
 // =========================================================================
 
-test "DynamicWriter: delta_binary_packed on int32 succeeds" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
+fn expectColumnAccepted(info: TypeInfo, encoding: format.Encoding) !void {
+    var writer = try parquet.createBufferDynamic(std.testing.allocator);
     defer writer.deinit();
 
-    try writer.addColumn("ok", TypeInfo.int32, .{ .encoding = .delta_binary_packed });
+    try writer.addColumn("ok", info, .{ .encoding = encoding });
+}
+
+test "DynamicWriter: delta_binary_packed on int32 succeeds" {
+    try expectColumnAccepted(TypeInfo.int32, .delta_binary_packed);
 }
 
 test "DynamicWriter: delta_binary_packed on int64 succeeds" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    try writer.addColumn("ok", TypeInfo.int64, .{ .encoding = .delta_binary_packed });
+    try expectColumnAccepted(TypeInfo.int64, .delta_binary_packed);
 }
 
 test "DynamicWriter: byte_stream_split on float succeeds" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    try writer.addColumn("ok", TypeInfo.float_, .{ .encoding = .byte_stream_split });
+    try expectColumnAccepted(TypeInfo.float_, .byte_stream_split);
 }
 
 test "DynamicWriter: byte_stream_split on double succeeds" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    try writer.addColumn("ok", TypeInfo.double_, .{ .encoding = .byte_stream_split });
+    try expectColumnAccepted(TypeInfo.double_, .byte_stream_split);
 }
 
 test "DynamicWriter: byte_stream_split on int32 succeeds" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    try writer.addColumn("ok", TypeInfo.int32, .{ .encoding = .byte_stream_split });
+    try expectColumnAccepted(TypeInfo.int32, .byte_stream_split);
 }
 
 test "DynamicWriter: RLE on bool succeeds" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    try writer.addColumn("ok", TypeInfo.bool_, .{ .encoding = .rle });
+    try expectColumnAccepted(TypeInfo.bool_, .rle);
 }
 
 test "DynamicWriter: setIntEncoding with delta_binary_packed succeeds" {

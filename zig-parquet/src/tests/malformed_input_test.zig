@@ -18,6 +18,8 @@ const dictionary = @import("../core/encoding/dictionary.zig");
 const delta_encoder = @import("../core/encoding/delta_binary_packed_encoder.zig");
 const delta_decoder = @import("../core/encoding/delta_binary_packed.zig");
 const wkb = @import("../core/geo/wkb.zig");
+const read_helpers = @import("read_helpers.zig");
+const freeRows = read_helpers.freeRows;
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -88,11 +90,6 @@ fn twoColumnFile(rows: usize) ![]u8 {
     }
     try writer.close();
     return writer.toOwnedSlice();
-}
-
-fn freeRows(allocator: Allocator, rows: []parquet.Row) void {
-    for (rows) |row| row.deinit();
-    allocator.free(rows);
 }
 
 // =============================================================================
@@ -1161,10 +1158,7 @@ test "dictionary strings that collide in an unkeyed hash are told apart in linea
     var reader = try parquet.openBufferDynamic(testing.allocator, file, .{});
     defer reader.deinit();
     const rows = try reader.readRowsProjected(0, &.{0});
-    defer {
-        for (rows) |row| row.deinit();
-        testing.allocator.free(rows);
-    }
+    defer freeRows(testing.allocator, rows);
     try testing.expectEqual(count, rows.len);
     try testing.expectEqualSlices(u8, &value, rows[count - 1].values[0].bytes_val);
 }

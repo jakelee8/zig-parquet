@@ -10,6 +10,8 @@ const page_filter = parquet.page_filter;
 const Value = parquet.Value;
 const Row = parquet.Row;
 const RowRange = @import("../core/row_ranges.zig").RowRange;
+const read_helpers = @import("read_helpers.zig");
+const freeRows = read_helpers.freeRows;
 
 const roots = [_][]const u8{ "../test-files-arrow", "../test-files-wild" };
 
@@ -111,11 +113,6 @@ fn fixedRanges(ctx: *anyopaque, ci: ?*const format.ColumnIndex, oi: *const forma
     _ = rg_num_rows;
     const ranges: *const []const RowRange = @ptrCast(@alignCast(ctx));
     return page_filter.RowRanges.fromUnsorted(allocator, ranges.*);
-}
-
-fn freeRows(allocator: std.mem.Allocator, rows: []Row) void {
-    for (rows) |row| row.deinit();
-    allocator.free(rows);
 }
 
 fn expectRowsEqual(want: []const Row, got: []const Row) !void {

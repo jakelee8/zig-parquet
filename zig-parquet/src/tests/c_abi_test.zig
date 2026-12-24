@@ -9,6 +9,8 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const parquet = @import("../lib.zig");
+const read_helpers = @import("read_helpers.zig");
+const freeRows = read_helpers.freeRows;
 
 const c_err = parquet.c_api.err;
 const c_reader = parquet.c_api.reader;
@@ -1734,10 +1736,7 @@ test "Test E: RowWriterHandle list<int32> roundtrip via Zig" {
     var dyn = try parquet.openBufferDynamic(allocator, written, .{});
     defer dyn.deinit();
     const rows = try dyn.readAllRows(0);
-    defer {
-        for (rows) |r| r.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
     try std.testing.expectEqual(@as(usize, 2), rows.len);
 }
 
@@ -1797,10 +1796,7 @@ test "Test F: RowWriterHandle struct roundtrip via Zig" {
     var dyn = try parquet.openBufferDynamic(allocator, written, .{});
     defer dyn.deinit();
     const dyn_rows = try dyn.readAllRows(0);
-    defer {
-        for (dyn_rows) |r| r.deinit();
-        allocator.free(dyn_rows);
-    }
+    defer freeRows(allocator, dyn_rows);
     try std.testing.expectEqual(@as(usize, 2), dyn_rows.len);
 }
 

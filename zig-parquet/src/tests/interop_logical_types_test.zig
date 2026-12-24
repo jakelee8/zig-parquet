@@ -7,18 +7,16 @@ const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const format = parquet.format;
+const read_helpers = @import("read_helpers.zig");
+const TestFile = read_helpers.TestFile;
+const freeRows = read_helpers.freeRows;
 
 test "read PyArrow STRING logical type" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/string.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file (run from zig-parquet dir): {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/string.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
@@ -46,10 +44,7 @@ test "read PyArrow STRING logical type" {
 
     // Read and verify data
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     try std.testing.expectEqualStrings("hello", rows[0].getColumn(0).?.asBytes().?);
@@ -62,14 +57,9 @@ test "read PyArrow STRING logical type" {
 test "read PyArrow DATE logical type" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/date.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/date.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
@@ -86,10 +76,7 @@ test "read PyArrow DATE logical type" {
 
     // Read and verify data (days since epoch)
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -108,14 +95,9 @@ test "read PyArrow DATE logical type" {
 test "read PyArrow TIMESTAMP logical type" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/timestamp.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/timestamp.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
@@ -180,10 +162,7 @@ test "read PyArrow TIMESTAMP logical type" {
 
     // Read millis column and verify data
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     // First value should be non-null (col 0 = ts_millis_utc)
@@ -195,14 +174,9 @@ test "read PyArrow TIMESTAMP logical type" {
 test "read PyArrow TIME logical type" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/time.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/time.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
@@ -252,10 +226,7 @@ test "read PyArrow TIME logical type" {
 
     // Read all rows and verify millis column (col 0, INT32)
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -272,16 +243,10 @@ test "read PyArrow TIME logical type" {
 }
 
 test "read PyArrow DECIMAL logical type" {
-    const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/decimal.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/decimal.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
@@ -333,14 +298,9 @@ test "read PyArrow DECIMAL logical type" {
 test "read PyArrow INT types logical type" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/int_types.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/int_types.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
@@ -393,10 +353,7 @@ test "read PyArrow INT types logical type" {
 
     // Read int8 data and verify (col 0)
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     try std.testing.expectEqual(@as(i32, 1), rows[0].getColumn(0).?.asInt32().?);
@@ -407,14 +364,9 @@ test "read PyArrow INT types logical type" {
 test "read PyArrow FLOAT16 logical type" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/float16.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/float16.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
@@ -433,10 +385,7 @@ test "read PyArrow FLOAT16 logical type" {
 
     // Read data and verify it's 2-byte values
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     // First non-null value should be 2 bytes
@@ -448,14 +397,9 @@ test "read PyArrow FLOAT16 logical type" {
 test "read PyArrow JSON logical type" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/json.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/json.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
@@ -468,10 +412,7 @@ test "read PyArrow JSON logical type" {
 
     // Read data
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     try std.testing.expectEqualStrings("{\"name\": \"Alice\", \"age\": 30}", rows[0].getColumn(0).?.asBytes().?);

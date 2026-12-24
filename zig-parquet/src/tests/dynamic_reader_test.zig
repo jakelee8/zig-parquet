@@ -12,6 +12,9 @@ const TypeInfo = parquet.TypeInfo;
 const Value = parquet.Value;
 const Row = parquet.Row;
 const build_options = @import("build_options");
+const read_helpers = @import("read_helpers.zig");
+const TestFile = read_helpers.TestFile;
+const freeRows = read_helpers.freeRows;
 
 // =============================================================================
 // Test: Basic primitives roundtrip
@@ -63,11 +66,9 @@ test "DynamicReader: basic primitives roundtrip" {
     }
 
     // Read back with DynamicReader
-    const file = try std.Io.Dir.cwd().openFile(io, tmp_path, .{});
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(tmp_path);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata
     try std.testing.expectEqual(@as(usize, 1), reader.getNumRowGroups());
@@ -76,10 +77,7 @@ test "DynamicReader: basic primitives roundtrip" {
 
     // Read all rows
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 
@@ -137,17 +135,12 @@ test "DynamicReader: string columns roundtrip" {
         try writer.close();
     }
 
-    const file = try std.Io.Dir.cwd().openFile(io, tmp_path, .{});
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(tmp_path);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 
@@ -206,17 +199,12 @@ test "DynamicReader: optional fields roundtrip" {
         try writer.close();
     }
 
-    const file = try std.Io.Dir.cwd().openFile(io, tmp_path, .{});
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(tmp_path);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 4), rows.len);
 
@@ -277,21 +265,16 @@ test "DynamicReader: multiple row groups" {
         try writer.close();
     }
 
-    const file = try std.Io.Dir.cwd().openFile(io, tmp_path, .{});
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(tmp_path);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(usize, 2), reader.getNumRowGroups());
     try std.testing.expectEqual(@as(i64, 4), reader.getTotalNumRows());
 
     // Read first row group
     const rows1 = try reader.readAllRows(0);
-    defer {
-        for (rows1) |row| row.deinit();
-        allocator.free(rows1);
-    }
+    defer freeRows(allocator, rows1);
 
     try std.testing.expectEqual(@as(usize, 2), rows1.len);
     try std.testing.expectEqual(@as(?i32, 1), rows1[0].getColumn(0).?.asInt32());
@@ -299,10 +282,7 @@ test "DynamicReader: multiple row groups" {
 
     // Read second row group
     const rows2 = try reader.readAllRows(1);
-    defer {
-        for (rows2) |row| row.deinit();
-        allocator.free(rows2);
-    }
+    defer freeRows(allocator, rows2);
 
     try std.testing.expectEqual(@as(usize, 2), rows2.len);
     try std.testing.expectEqual(@as(?i32, 3), rows2[0].getColumn(0).?.asInt32());
@@ -346,17 +326,12 @@ test "DynamicReader: compressed data roundtrip" {
         try writer.close();
     }
 
-    const file = try std.Io.Dir.cwd().openFile(io, tmp_path, .{});
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(tmp_path);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expectEqual(@as(?i32, 1), rows[0].getColumn(0).?.asInt32());
@@ -405,17 +380,12 @@ test "DynamicReader: dictionary encoded data roundtrip" {
         try writer.close();
     }
 
-    const file = try std.Io.Dir.cwd().openFile(io, tmp_path, .{});
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(tmp_path);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     try std.testing.expectEqualStrings("A", rows[0].getColumn(1).?.asBytes().?);

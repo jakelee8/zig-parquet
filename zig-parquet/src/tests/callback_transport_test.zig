@@ -9,6 +9,8 @@ const CallbackReader = parquet.io.CallbackReader;
 const CallbackWriter = parquet.io.CallbackWriter;
 const SeekableReader = parquet.SeekableReader;
 const WriteTarget = parquet.WriteTarget;
+const read_helpers = @import("read_helpers.zig");
+const freeRows = read_helpers.freeRows;
 
 /// In-memory source for testing CallbackReader.
 /// Wraps a byte slice and exposes it through function pointers.
@@ -187,10 +189,7 @@ test "callback round-trip: Writer -> Reader" {
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     for (rows, 0..) |row, i| {
         try std.testing.expectEqual(ids[i], row.getColumn(0).?.asInt32().?);
@@ -246,10 +245,7 @@ test "callback round-trip: DynamicWriter -> DynamicReader" {
     defer reader.deinit();
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     for (test_data, 0..) |expected, i| {
@@ -303,9 +299,6 @@ test "callback round-trip: DynamicReader with optional columns" {
     try std.testing.expectEqual(@as(usize, 2), reader.getNumColumns());
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 }

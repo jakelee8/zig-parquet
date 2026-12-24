@@ -10,6 +10,15 @@ const SeekableReader = parquet.SeekableReader;
 const BufferReader = parquet.io.BufferReader;
 const FileReader = parquet.io.FileReader;
 const build_options = @import("build_options");
+const read_helpers = @import("read_helpers.zig");
+const TestFile = read_helpers.TestFile;
+const freeRows = read_helpers.freeRows;
+
+const basic_types = "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet";
+
+fn readWholeFile(path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, @enumFromInt(10_000_000));
+}
 
 // =============================================================================
 // BufferReader Tests
@@ -276,8 +285,7 @@ test "Reader.initFromBuffer reads real Parquet file" {
 
     // Read the Parquet file into memory
     // Schema: bool_col, int32_col, int64_col, float_col, double_col, string_col, binary_col, fixed_binary_col
-    const file_data = try std.Io.Dir.cwd().readFileAlloc(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", allocator, @enumFromInt(10_000_000),
-    );
+    const file_data = try readWholeFile(basic_types);
     defer allocator.free(file_data);
 
     var reader = try parquet.openBufferDynamic(allocator, file_data, .{});
@@ -289,10 +297,7 @@ test "Reader.initFromBuffer reads real Parquet file" {
 
     // Read rows and check int32 column (column 1)
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expect(rows.len > 0);
 }
@@ -301,10 +306,8 @@ test "Reader.initFromBuffer matches file-based reading" {
     const allocator = std.testing.allocator;
 
     // Schema: bool_col, int32_col, int64_col, float_col, double_col, string_col, binary_col, fixed_binary_col
-    const file_path = "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet";
-
     // Read file into memory
-    const file_data = try std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, @enumFromInt(10_000_000));
+    const file_data = try readWholeFile(basic_types);
     defer allocator.free(file_data);
 
     // Initialize from buffer
@@ -312,10 +315,9 @@ test "Reader.initFromBuffer matches file-based reading" {
     defer buf_reader_inst.deinit();
 
     // Initialize from file
-    const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
-    defer file.close(io);
-    var file_reader_inst = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer file_reader_inst.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const file_reader_inst = &test_file.reader;
 
     // Metadata should match
     try std.testing.expectEqual(buf_reader_inst.metadata.num_rows, file_reader_inst.metadata.num_rows);
@@ -323,16 +325,10 @@ test "Reader.initFromBuffer matches file-based reading" {
 
     // Column data should match (using int32 column at index 1)
     const buf_rows = try buf_reader_inst.readAllRows(0);
-    defer {
-        for (buf_rows) |row| row.deinit();
-        allocator.free(buf_rows);
-    }
+    defer freeRows(allocator, buf_rows);
 
     const file_rows = try file_reader_inst.readAllRows(0);
-    defer {
-        for (file_rows) |row| row.deinit();
-        allocator.free(file_rows);
-    }
+    defer freeRows(allocator, file_rows);
 
     try std.testing.expectEqual(buf_rows.len, file_rows.len);
     for (buf_rows, file_rows) |br, fr| {
@@ -350,8 +346,7 @@ test "DynamicReader.initFromBuffer reads real Parquet file" {
     const allocator = std.testing.allocator;
 
     // Read the Parquet file into memory
-    const file_data = try std.Io.Dir.cwd().readFileAlloc(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", allocator, @enumFromInt(10_000_000),
-    );
+    const file_data = try readWholeFile(basic_types);
     defer allocator.free(file_data);
 
     var reader = try parquet.openBufferDynamic(allocator, file_data, .{});
@@ -364,10 +359,7 @@ test "DynamicReader.initFromBuffer reads real Parquet file" {
 
     // Read rows
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expect(rows.len > 0);
 }
@@ -377,8 +369,7 @@ test "DynamicReader.initFromBuffer reads real Parquet file with row iteration" {
 
     // Read the Parquet file into memory
     // Schema: bool_col, int32_col, int64_col, float_col, double_col, string_col, binary_col, fixed_binary_col
-    const file_data = try std.Io.Dir.cwd().readFileAlloc(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", allocator, @enumFromInt(10_000_000),
-    );
+    const file_data = try readWholeFile(basic_types);
     defer allocator.free(file_data);
 
     var reader = try parquet.openBufferDynamic(allocator, file_data, .{});
@@ -386,10 +377,7 @@ test "DynamicReader.initFromBuffer reads real Parquet file with row iteration" {
 
     // Read rows
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expect(rows.len > 0);
 }
@@ -400,8 +388,7 @@ test "Reader.initFromBuffer with compressed file" {
 
     // Read a zstd-compressed Parquet file into memory
     // Schema: repeated (string), sequence (i64)
-    const file_data = try std.Io.Dir.cwd().readFileAlloc(io, "../test-files-arrow/compression/compression_zstd.parquet", allocator, @enumFromInt(10_000_000),
-    );
+    const file_data = try readWholeFile("../test-files-arrow/compression/compression_zstd.parquet");
     defer allocator.free(file_data);
 
     var reader = try parquet.openBufferDynamic(allocator, file_data, .{});
@@ -412,10 +399,7 @@ test "Reader.initFromBuffer with compressed file" {
 
     // Read rows and check sequence column (i64)
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expect(rows.len > 0);
 }
@@ -479,10 +463,7 @@ test "Writer round-trip buffer" {
 
     // Read and verify columns
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     for (rows, 0..) |row, i| {
         try std.testing.expectEqual(ids[i], row.getColumn(0).?.asInt32().?);
@@ -554,10 +535,7 @@ test "DynamicWriter round-trip buffer" {
     defer reader.deinit();
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 

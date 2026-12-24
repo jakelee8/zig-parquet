@@ -16,6 +16,9 @@ const leaf_decoder = @import("../core/leaf_decoder.zig");
 const parquet_reader = @import("../core/parquet_reader.zig");
 const test_util = @import("../core/test_util.zig");
 const ArrowArray = parquet.ArrowArray;
+const read_helpers = @import("read_helpers.zig");
+const TestFile = read_helpers.TestFile;
+const freeRows = read_helpers.freeRows;
 
 const roots = [_][]const u8{ "../test-files-arrow", "../test-files-wild" };
 
@@ -418,23 +421,19 @@ test "page reader reads each span with one read" {
 /// Row group 0, one top-level column, read through arrow_batch.readColumns.
 const ArrowRead = struct {
     result: arrow_batch.ReadResult,
-    reader: parquet.DynamicReader,
-    file: std.Io.File,
+    file: TestFile,
 
     fn deinit(self: *ArrowRead) void {
         self.result.deinit();
-        self.reader.deinit();
-        self.file.close(io);
+        self.file.deinit();
     }
 };
 
-fn readArrow(allocator: std.mem.Allocator, path: []const u8, col: usize) !ArrowRead {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    errdefer file.close(io);
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    errdefer reader.deinit();
-    const result = try arrow_batch.readColumns(allocator, reader.getSource(), reader.metadata, 0, .{ .columns = &.{col} });
-    return .{ .result = result, .reader = reader, .file = file };
+fn readArrow(path: []const u8, col: usize) !ArrowRead {
+    var file = try TestFile.open(path);
+    errdefer file.deinit();
+    const result = try arrow_batch.readColumns(std.testing.allocator, file.reader.getSource(), file.reader.metadata, 0, .{ .columns = &.{col} });
+    return .{ .result = result, .file = file };
 }
 
 /// Checks the first `expected.len` entries of a BOOLEAN array.
@@ -465,7 +464,7 @@ fn getBit(bits: [*]const u8, i: usize) bool {
 
 test "RLE booleans (V1 page) match PyArrow" {
     if (!build_options.supports_gzip) return;
-    var r = try readArrow(std.testing.allocator, "../test-files-wild/parquet-testing/data/rle_boolean_encoding.parquet", 0);
+    var r = try readArrow("../test-files-wild/parquet-testing/data/rle_boolean_encoding.parquet", 0);
     defer r.deinit();
     // 68 values; the first six are below.
     try std.testing.expectEqual(@as(i64, 68), r.result.arrays[0].length);
@@ -475,7 +474,7 @@ test "RLE booleans (V1 page) match PyArrow" {
 test "RLE booleans (V2 page) match PyArrow" {
     if (!build_options.supports_snappy) return;
     // `d` is the fourth top-level column of datapage_v2.snappy.parquet.
-    var r = try readArrow(std.testing.allocator, "../test-files-wild/parquet-testing/data/datapage_v2.snappy.parquet", 3);
+    var r = try readArrow("../test-files-wild/parquet-testing/data/datapage_v2.snappy.parquet", 3);
     defer r.deinit();
     try std.testing.expectEqual(@as(i64, 5), r.result.arrays[0].length);
     try expectBools(&r.result.arrays[0], &.{ true, true, true, false, true });
@@ -496,10 +495,9 @@ test "required leaf in optional group matches PyArrow: leaf chunk" {
     const allocator = std.testing.allocator;
     for (variant_cases) |c| {
         var path_buf: [256]u8 = undefined;
-        const file = try std.Io.Dir.cwd().openFile(io, try variantPath(&path_buf, c.file), .{});
-        defer file.close(io);
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
+        var test_file = try TestFile.open(try variantPath(&path_buf, c.file));
+        defer test_file.deinit();
+        const reader = &test_file.reader;
         const chunk = &reader.metadata.row_groups[0].columns[1];
         const page_data = try parquet_reader.readColumnChunkData(allocator, reader.getSource(), chunk);
         defer allocator.free(page_data);
@@ -514,7 +512,7 @@ test "required leaf in optional group matches PyArrow: Arrow struct" {
     for (variant_cases) |c| {
         var path_buf: [256]u8 = undefined;
         // `var` is top-level column 1; its first child is `metadata`.
-        var r = try readArrow(std.testing.allocator, try variantPath(&path_buf, c.file), 1);
+        var r = try readArrow(try variantPath(&path_buf, c.file), 1);
         defer r.deinit();
         const var_struct = &r.result.arrays[0];
         try std.testing.expect(var_struct.n_children >= 1);
@@ -526,15 +524,11 @@ test "required leaf in optional group matches PyArrow: rows" {
     const allocator = std.testing.allocator;
     for (variant_cases) |c| {
         var path_buf: [256]u8 = undefined;
-        const file = try std.Io.Dir.cwd().openFile(io, try variantPath(&path_buf, c.file), .{});
-        defer file.close(io);
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
+        var test_file = try TestFile.open(try variantPath(&path_buf, c.file));
+        defer test_file.deinit();
+        const reader = &test_file.reader;
         const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
+        defer freeRows(allocator, rows);
         const var_value = rows[0].getColumn(1).?;
         const metadata = var_value.getField("metadata").?;
         try std.testing.expectEqualSlices(u8, c.metadata, metadata.asBytes().?);

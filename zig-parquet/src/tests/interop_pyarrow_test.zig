@@ -9,6 +9,9 @@ const parquet = @import("../lib.zig");
 const format = parquet.format;
 const Optional = parquet.Optional;
 const Interval = parquet.types.Interval;
+const read_helpers = @import("read_helpers.zig");
+const TestFile = read_helpers.TestFile;
+const freeRows = read_helpers.freeRows;
 
 const output_dir = "../test-files-arrow/interop";
 
@@ -26,14 +29,9 @@ fn ensureOutputDir() !void {
 test "PyArrow interop: read UUID" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/uuid.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file (run from zig-parquet dir): {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/uuid.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
@@ -44,10 +42,7 @@ test "PyArrow interop: read UUID" {
     try std.testing.expectEqual(@as(?i32, 16), uuid_schema.type_length);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -71,23 +66,15 @@ test "PyArrow interop: read UUID" {
 test "PyArrow interop: read ENUM" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/enum.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/enum.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
     // Read first column (dictionary-encoded strings)
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     try std.testing.expectEqualStrings("RED", rows[0].getColumn(0).?.asBytes().?);
@@ -100,14 +87,9 @@ test "PyArrow interop: read ENUM" {
 test "PyArrow interop: read INT96 timestamp" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/int96_timestamp.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/int96_timestamp.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     const expected_nanos = [_]?i64{
         1705314600000000000, // 2024-01-15 10:30:00 UTC
@@ -118,10 +100,7 @@ test "PyArrow interop: read INT96 timestamp" {
     };
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -963,10 +942,7 @@ fn expectEncodedRows(bytes: []const u8, all_null: bool) !void {
     var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
     try std.testing.expectEqual(encoded_rows, rows.len);
     for (rows, 0..) |row, i| {
         for (encoded_pairs, 0..) |pair, column| {

@@ -5,6 +5,8 @@ const std = @import("std");
 const parquet = @import("../lib.zig");
 const c_writer = @import("../api/c/writer.zig");
 const err = @import("../api/c/error.zig");
+const read_helpers = @import("read_helpers.zig");
+const freeRows = read_helpers.freeRows;
 
 const ArrowArray = parquet.ArrowArray;
 const ArrowSchema = parquet.ArrowSchema;
@@ -69,10 +71,7 @@ fn rowsOf(arena: std.mem.Allocator, writer: *Writer) ![]const u8 {
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        testing.allocator.free(rows);
-    }
+    defer freeRows(testing.allocator, rows);
     var out: std.Io.Writer.Allocating = .init(arena);
     for (rows) |row| for (row.values) |value| try printValue(&out.writer, value);
     return out.toOwnedSlice();
@@ -250,10 +249,7 @@ test "a struct array needs every field, and hidden values under a null struct ar
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        testing.allocator.free(rows);
-    }
+    defer freeRows(testing.allocator, rows);
     const fields = rows[0].values[0].struct_val;
     try testing.expectEqual(1, fields[0].value.int32_val);
     try testing.expectEqual(5, fields[1].value.int32_val);
@@ -384,10 +380,7 @@ test "lists of fixed-length elements are written with their imported schema" {
         var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
         defer reader.deinit();
         const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            testing.allocator.free(rows);
-        }
+        defer freeRows(testing.allocator, rows);
         for (rows, [_][]const u8{ first, second }) |row, want| {
             try testing.expectEqualSlices(u8, want, row.values[0].list_val[0].asBytes().?);
         }
@@ -498,10 +491,7 @@ test "a map array has no null key" {
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        testing.allocator.free(rows);
-    }
+    defer freeRows(testing.allocator, rows);
     const got = rows[0].values[0].map_val;
     try testing.expectEqual(2, got.len);
     try testing.expect(!got[0].value.bool_val);
@@ -700,10 +690,7 @@ test "a decimal in a list takes the storage of its column" {
         var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
         defer reader.deinit();
         const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            testing.allocator.free(rows);
-        }
+        defer freeRows(testing.allocator, rows);
         const got = rows[0].values[0].list_val[0];
         if (case.to == 12) {
             try testing.expectEqual(-7, got.int64_val);
@@ -791,10 +778,7 @@ test "a batch is a struct array: its offset applies to its columns, and no row o
     var reader = try parquet.openBufferDynamic(testing.allocator, data[0..len], .{});
     defer reader.deinit();
     const read = try reader.readAllRows(0);
-    defer {
-        for (read) |row| row.deinit();
-        testing.allocator.free(read);
-    }
+    defer freeRows(testing.allocator, read);
     try testing.expectEqual(1, read.len);
     try testing.expectEqual(2, read[0].values[0].int32_val);
     try testing.expectEqual(5, read[0].values[1].list_val[0].int32_val);
@@ -867,10 +851,7 @@ test "a flat map column takes keys and values of logical types" {
         var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
         defer reader.deinit();
         const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            testing.allocator.free(rows);
-        }
+        defer freeRows(testing.allocator, rows);
         const entry = rows[0].values[0].map_val[0];
         try testing.expectEqual(11, entry.key.int32_val);
         const got: i64 = if (entry.value == .int32_val) entry.value.int32_val else entry.value.int64_val;
