@@ -151,3 +151,9 @@ pub fn expectColumns(reader: *parquet.DynamicReader, data: anytype) !void {
     defer freeRows(rows);
     inline for (data, 0..) |values, column| try expectColumn(rows, column, values);
 }
+
+/// Expects `actual` to be null or to hold `expected`: what an empty list or map in a required
+/// place may be read as.
+pub fn expectNullOr(expected: Value, actual: Value) !void {
+    if (!actual.isNull()) try expectValue(expected, actual);
+}
