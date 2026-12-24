@@ -5,7 +5,6 @@
 //! Reference: https://www.rfc-editor.org/rfc/rfc7932
 
 const std = @import("std");
-const test_util = @import("../test_util.zig");
 const BitWriter = @import("huffman.zig").BitWriter; // the tests write streams with it
 
 pub const compress = @import("brotli_encoder.zig").compress;
@@ -35,39 +34,8 @@ const BitReader = struct {
     }
 
     fn readBits(self: *BitReader, n: u5) Error!u32 {
-        if (n == 0) return 0;
         const result = try self.peekBits(n);
         self.pos += n;
-        return result;
-    }
-
-    fn readBitsWide(self: *BitReader, n: u7) Error!u32 {
-        if (n == 0) return 0;
-        // For wider reads (up to 24 bits), do it in chunks
-        if (n <= 25) {
-            return self.readBitsUpTo25(n);
-        }
-        // For n > 25, read in two parts
-        const low = try self.readBitsUpTo25(25);
-        const high_bits: u5 = @intCast(n - 25);
-        const high = try self.readBitsUpTo25(high_bits);
-        return low | (high << 25);
-    }
-
-    fn readBitsUpTo25(self: *BitReader, n: anytype) Error!u32 {
-        const nb: u5 = @intCast(n);
-        if (nb == 0) return 0;
-        if (self.pos + nb > self.data.len * 8) return error.DecompressionError;
-        var result: u32 = 0;
-        var i: u5 = 0;
-        while (i < nb) : (i += 1) {
-            const byte_idx = (self.pos + i) / 8;
-            const bit_idx: u3 = @intCast((self.pos + i) % 8);
-            if ((self.data[byte_idx] >> bit_idx) & 1 != 0) {
-                result |= @as(u32, 1) << i;
-            }
-        }
-        self.pos += nb;
         return result;
     }
 
@@ -92,15 +60,6 @@ const BitReader = struct {
 
     fn alignToByte(self: *BitReader) void {
         self.pos = (self.pos + 7) & ~@as(usize, 7);
-    }
-
-    fn readByte(self: *BitReader) Error!u8 {
-        self.alignToByte();
-        const byte_pos = self.pos / 8;
-        if (byte_pos >= self.data.len) return error.DecompressionError;
-        const b = self.data[byte_pos];
-        self.pos += 8;
-        return b;
     }
 
     fn readBytes(self: *BitReader, n: usize) Error![]const u8 {
@@ -166,14 +125,32 @@ const HuffmanTable = struct {
     }
 };
 
-fn buildHuffmanTable(allocator: std.mem.Allocator, code_lengths: []const u8, alphabet_size: u16) Error!HuffmanTable {
+/// A primary-size table that repeats `pattern`, whose length divides that size.
+fn repeatedTable(allocator: std.mem.Allocator, pattern: []const HuffmanEntry) Error!HuffmanTable {
+    const entries = allocator.alloc(HuffmanEntry, PRIMARY_TABLE_SIZE) catch return error.OutOfMemory;
+    for (entries, 0..) |*e, i| e.* = pattern[i % pattern.len];
+    return .{ .entries = entries, .allocator = allocator };
+}
+
+fn buildHuffmanTable(allocator: std.mem.Allocator, code_lengths: []const u8) Error!HuffmanTable {
     // Count code lengths
     var bl_count: [16]u16 = @splat(0);
-    for (code_lengths) |cl| {
+    var max_bits: u8 = 0;
+    var num_nonzero: u16 = 0;
+    var single_sym: u16 = 0;
+    for (code_lengths, 0..) |cl, sym| {
         if (cl > 15) return error.DecompressionError;
         bl_count[cl] += 1;
+        if (cl > max_bits) max_bits = cl;
+        if (cl > 0) {
+            num_nonzero += 1;
+            single_sym = @intCast(sym);
+        }
     }
     bl_count[0] = 0;
+
+    // With fewer than two symbols, the only one (0 without any) takes no bits.
+    if (num_nonzero <= 1) return repeatedTable(allocator, &.{.{ .bits = 0, .value = single_sym }});
 
     // Compute next_code
     var next_code: [16]u32 = @splat(0);
@@ -183,39 +160,6 @@ fn buildHuffmanTable(allocator: std.mem.Allocator, code_lengths: []const u8, alp
         next_code[bits] = code;
     }
 
-    // Determine max code length
-    var max_bits: u8 = 0;
-    for (code_lengths) |cl| {
-        if (cl > max_bits) max_bits = cl;
-    }
-    if (max_bits == 0) {
-        // All zero code lengths — single symbol tables
-        const entries = allocator.alloc(HuffmanEntry, PRIMARY_TABLE_SIZE) catch return error.OutOfMemory;
-        for (entries) |*e| {
-            e.* = .{ .bits = 0, .value = 0 };
-        }
-        return .{ .entries = entries, .allocator = allocator };
-    }
-
-    // Count non-zero code lengths
-    var num_nonzero: u16 = 0;
-    var single_sym: u16 = 0;
-    for (code_lengths, 0..) |cl, sym| {
-        if (cl > 0) {
-            num_nonzero += 1;
-            single_sym = @intCast(sym);
-        }
-    }
-
-    if (num_nonzero == 1) {
-        // Single symbol — fill entire table with it, consuming 0 bits
-        const entries = allocator.alloc(HuffmanEntry, PRIMARY_TABLE_SIZE) catch return error.OutOfMemory;
-        for (entries) |*e| {
-            e.* = .{ .bits = 0, .value = single_sym };
-        }
-        return .{ .entries = entries, .allocator = allocator };
-    }
-
     // Compute per-primary-key secondary table bit widths
     var secondary_table_bits: [PRIMARY_TABLE_SIZE]u8 = @splat(0);
     var table_size: usize = PRIMARY_TABLE_SIZE;
@@ -223,9 +167,8 @@ fn buildHuffmanTable(allocator: std.mem.Allocator, code_lengths: []const u8, alp
         var temp_codes: [16]u32 = next_code;
         for (code_lengths) |cl| {
             if (cl > PRIMARY_TABLE_BITS) {
-                const c2 = temp_codes[cl];
+                const reversed = reverseBits(temp_codes[cl], cl);
                 temp_codes[cl] += 1;
-                const reversed = reverseBits(c2, cl);
                 const primary = reversed & (PRIMARY_TABLE_SIZE - 1);
                 const sec_bits: u8 = @intCast(cl - PRIMARY_TABLE_BITS);
                 if (sec_bits > secondary_table_bits[primary]) {
@@ -240,9 +183,7 @@ fn buildHuffmanTable(allocator: std.mem.Allocator, code_lengths: []const u8, alp
 
     const entries = allocator.alloc(HuffmanEntry, table_size) catch return error.OutOfMemory;
     errdefer allocator.free(entries);
-    for (entries) |*e| {
-        e.* = .{ .bits = 0, .value = 0 };
-    }
+    @memset(entries, .{ .bits = 0, .value = 0 });
 
     // Build secondary table offset map
     var secondary_offsets: [PRIMARY_TABLE_SIZE]u16 = @splat(0);
@@ -263,9 +204,8 @@ fn buildHuffmanTable(allocator: std.mem.Allocator, code_lengths: []const u8, alp
     // Fill primary table entries
     for (code_lengths, 0..) |cl, sym| {
         if (cl == 0) continue;
-        const c2 = next_code[cl];
+        const reversed = reverseBits(next_code[cl], cl);
         next_code[cl] += 1;
-        const reversed = reverseBits(c2, cl);
 
         if (cl <= PRIMARY_TABLE_BITS) {
             // Fill all aliased entries in the effective table
@@ -307,97 +247,53 @@ fn buildHuffmanTable(allocator: std.mem.Allocator, code_lengths: []const u8, alp
         }
     }
 
-    _ = alphabet_size;
-
     return .{ .entries = entries, .allocator = allocator };
 }
 
-fn reverseBits(val: u32, nbits: anytype) usize {
-    const n: u5 = @intCast(nbits);
-    var result: usize = 0;
-    var v = val;
-    for (0..n) |_| {
-        result = (result << 1) | @as(usize, v & 1);
-        v >>= 1;
-    }
-    return result;
+/// The lowest `nbits` bits of `val` in reverse order. `nbits` is 1 to 31.
+fn reverseBits(val: u32, nbits: u8) usize {
+    return @bitReverse(val) >> @intCast(32 - nbits);
 }
 
-fn buildSimpleHuffmanTable(allocator: std.mem.Allocator, symbols: []const u16, nsym: u8) Error!HuffmanTable {
-    const entries = allocator.alloc(HuffmanEntry, PRIMARY_TABLE_SIZE) catch return error.OutOfMemory;
-    errdefer allocator.free(entries);
-    for (entries) |*e| {
-        e.* = .{ .bits = 0, .value = 0 };
-    }
-
-    switch (nsym) {
-        1 => {
-            for (entries) |*e| {
-                e.* = .{ .bits = 0, .value = symbols[0] };
-            }
-        },
-        2 => {
-            // 1-bit code: smaller symbol gets bit 0, larger gets bit 1 (matching C)
-            const s0 = if (symbols[0] < symbols[1]) symbols[0] else symbols[1];
-            const s1 = if (symbols[0] < symbols[1]) symbols[1] else symbols[0];
-            var i: usize = 0;
-            while (i < PRIMARY_TABLE_SIZE) : (i += 1) {
-                if (i & 1 == 0) {
-                    entries[i] = .{ .bits = 1, .value = s0 };
-                } else {
-                    entries[i] = .{ .bits = 1, .value = s1 };
-                }
-            }
-        },
-        3 => {
-            // symbols[0] has 1-bit code, symbols[1] and symbols[2] have 2-bit codes
-            // Sort symbols[1] and symbols[2] so smaller gets first 2-bit code (matching C)
-            const s1 = if (symbols[1] < symbols[2]) symbols[1] else symbols[2];
-            const s2 = if (symbols[1] < symbols[2]) symbols[2] else symbols[1];
-            var i: usize = 0;
-            while (i < PRIMARY_TABLE_SIZE) : (i += 1) {
-                if (i & 1 == 0) {
-                    entries[i] = .{ .bits = 1, .value = symbols[0] };
-                } else if (i & 3 == 1) {
-                    entries[i] = .{ .bits = 2, .value = s1 };
-                } else {
-                    entries[i] = .{ .bits = 2, .value = s2 };
-                }
-            }
-        },
-        4 => {
-            // 4 symbols, all 2-bit codes (tree_select=0)
-            // Canonical codes: 00→sym[0], 01→sym[1], 10→sym[2], 11→sym[3]
-            // LSB-first reversed: 00→sym[0], 10→sym[1], 01→sym[2], 11→sym[3]
-            // So table indices: 0→sym[0], 1→sym[2], 2→sym[1], 3→sym[3]
-            var i: usize = 0;
-            while (i < PRIMARY_TABLE_SIZE) : (i += 1) {
-                const idx2 = i & 3;
-                const sym_idx: usize = switch (idx2) {
-                    0 => 0,
-                    1 => 2,
-                    2 => 1,
-                    3 => 3,
-                    else => unreachable,
-                };
-                entries[i] = .{ .bits = 2, .value = symbols[sym_idx] };
-            }
-        },
+/// The table of a simple prefix code of `nsym` symbols, 1 to 4 (RFC 7932 section 3.4), which
+/// it sorts. `tree_select` picks the shape of the code of four symbols.
+fn buildSimpleHuffmanTable(allocator: std.mem.Allocator, symbols: *[4]u16, nsym: u8, tree_select: bool) Error!HuffmanTable {
+    // Symbols with codes of one length are in ascending order, as in the C decoder.
+    const same_length: []u16 = switch (nsym) {
+        1 => symbols[0..1],
+        2 => symbols[0..2],
+        3 => symbols[1..3],
+        4 => if (tree_select) symbols[2..4] else symbols[0..4],
         else => return error.DecompressionError,
-    }
+    };
+    std.mem.sort(u16, same_length, {}, std.sort.asc(u16));
+    const s0, const s1, const s2, const s3 = symbols.*;
 
-    return .{ .entries = entries, .allocator = allocator };
+    // An entry's index holds the next bits of the stream, the first one lowest.
+    return switch (nsym) {
+        1 => repeatedTable(allocator, &.{.{ .bits = 0, .value = s0 }}),
+        2 => repeatedTable(allocator, &.{ .{ .bits = 1, .value = s0 }, .{ .bits = 1, .value = s1 } }),
+        3 => repeatedTable(allocator, &.{
+            .{ .bits = 1, .value = s0 }, .{ .bits = 2, .value = s1 },
+            .{ .bits = 1, .value = s0 }, .{ .bits = 2, .value = s2 },
+        }),
+        4 => if (tree_select) repeatedTable(allocator, &.{
+            .{ .bits = 1, .value = s0 }, .{ .bits = 2, .value = s1 },
+            .{ .bits = 1, .value = s0 }, .{ .bits = 3, .value = s2 },
+            .{ .bits = 1, .value = s0 }, .{ .bits = 2, .value = s1 },
+            .{ .bits = 1, .value = s0 }, .{ .bits = 3, .value = s3 },
+        }) else repeatedTable(allocator, &.{
+            // The codes 00, 01, 10 and 11, whose first bit is the index's lowest.
+            .{ .bits = 2, .value = s0 }, .{ .bits = 2, .value = s2 },
+            .{ .bits = 2, .value = s1 }, .{ .bits = 2, .value = s3 },
+        }),
+        else => unreachable, // the switch above returned
+    };
 }
 
 // =========================================================================
 // Context Lookup Table (RFC 7932 Section 7.1)
 // =========================================================================
-
-// Context modes
-const CONTEXT_LSB6: u2 = 0;
-const CONTEXT_MSB6: u2 = 1;
-const CONTEXT_UTF8: u2 = 2;
-const CONTEXT_SIGNED: u2 = 3;
 
 // Context lookup table — exact copy of _kBrotliContextLookupTable from the C reference.
 // 4 modes x 512 entries (256 for p1, 256 for p2). Context ID = table[mode*512 + p1] | table[mode*512 + 256 + p2].
@@ -632,9 +528,7 @@ fn readBlockLength(reader: *BitReader, table: *const HuffmanTable) Error!u32 {
     const code = try table.lookup(reader);
     if (code >= 26) return error.DecompressionError;
     const entry = kBlockLengthPrefixCode[code];
-    if (entry.nbits == 0) return entry.offset;
-    const extra = try reader.readBitsWide(@intCast(entry.nbits));
-    return entry.offset + extra;
+    return entry.offset + try reader.readBits(@intCast(entry.nbits));
 }
 
 // =========================================================================
@@ -819,19 +713,9 @@ fn applyTransform(
     var word_end: usize = word.len;
 
     if (transform_type >= TRANSFORM_OMIT_LAST_1 and transform_type <= TRANSFORM_OMIT_LAST_9) {
-        const omit = transform_type - TRANSFORM_OMIT_LAST_1 + 1;
-        if (word.len > omit) {
-            word_end = word.len - omit;
-        } else {
-            word_end = 0;
-        }
+        word_end = word.len -| (transform_type - TRANSFORM_OMIT_LAST_1 + 1);
     } else if (transform_type >= TRANSFORM_OMIT_FIRST_1 and transform_type <= TRANSFORM_OMIT_FIRST_9) {
-        const omit = transform_type - TRANSFORM_OMIT_FIRST_1 + 1;
-        if (omit < word.len) {
-            word_start = omit;
-        } else {
-            word_start = word.len;
-        }
+        word_start = @min(transform_type - TRANSFORM_OMIT_FIRST_1 + 1, word.len);
     }
 
     // Write word
@@ -859,9 +743,7 @@ fn applyTransform(
 fn decodeVarLenUint8(reader: *BitReader) Error!u32 {
     const bit = try reader.readBits(1);
     if (bit == 0) return 0;
-    const n = try reader.readBits(3);
-    if (n == 0) return 1;
-    const nbits: u5 = @intCast(n);
+    const nbits: u5 = @intCast(try reader.readBits(3));
     const val = try reader.readBits(nbits);
     return (@as(u32, 1) << nbits) + val;
 }
@@ -899,11 +781,9 @@ fn decodeContextMap(allocator: std.mem.Allocator, reader: *BitReader, context_ma
             const rle_bits: u5 = @intCast(code);
             const rle_extra = try reader.readBits(rle_bits);
             const rle_len = (@as(u32, 1) << rle_bits) + rle_extra;
-            var j: u32 = 0;
-            while (j < rle_len and i < context_map_size) : (j += 1) {
-                context_map[i] = 0;
-                i += 1;
-            }
+            const zeros = @min(rle_len, context_map_size - i);
+            @memset(context_map[i..][0..zeros], 0);
+            i += zeros;
         } else {
             const htree_val = code - max_rle_prefix;
             if (htree_val > std.math.maxInt(u8)) return error.DecompressionError;
@@ -923,18 +803,13 @@ fn decodeContextMap(allocator: std.mem.Allocator, reader: *BitReader, context_ma
 
 fn inverseMoveToFront(context_map: []u8) void {
     var mtf: [256]u8 = undefined;
-    for (0..256) |i| {
-        mtf[i] = @intCast(i);
-    }
+    for (&mtf, 0..) |*v, i| v.* = @intCast(i);
     for (context_map) |*v| {
         const idx = v.*;
         const val = mtf[idx];
         v.* = val;
         // Move val to front
-        var j: usize = idx;
-        while (j > 0) : (j -= 1) {
-            mtf[j] = mtf[j - 1];
-        }
+        std.mem.copyBackwards(u8, mtf[1 .. @as(usize, idx) + 1], mtf[0..idx]);
         mtf[0] = val;
     }
 }
@@ -953,94 +828,20 @@ fn readHuffmanCode(allocator: std.mem.Allocator, reader: *BitReader, alphabet_si
         const nsym: u8 = @intCast(nsym_minus1 + 1);
         var symbols: [4]u16 = @splat(0);
 
-        // Number of bits per symbol: Log2Floor(alphabet_size - 1), matching C reference
-        // C's Log2Floor counts right-shifts until 0, i.e. ceil(log2(x+1)) = number of bits needed
-        const sym_bits: u5 = blk: {
-            var n: u16 = alphabet_size - 1;
-            var bits: u5 = 0;
-            while (n != 0) : (n >>= 1) {
-                bits += 1;
-            }
-            break :blk bits;
-        };
-
-        for (0..nsym) |i| {
-            if (sym_bits <= 25) {
-                symbols[i] = @intCast(try reader.readBits(@intCast(sym_bits)));
-            } else {
-                symbols[i] = @intCast(try reader.readBitsWide(@intCast(sym_bits)));
-            }
+        // Each symbol takes as many bits as the largest one of the alphabet.
+        const sym_bits: u5 = 16 - @as(u5, @clz(alphabet_size - 1));
+        for (symbols[0..nsym]) |*symbol| {
+            symbol.* = @intCast(try reader.readBits(sym_bits));
             // `sym_bits` bits can hold values past the alphabet.
-            if (symbols[i] >= alphabet_size) return error.DecompressionError;
+            if (symbol.* >= alphabet_size) return error.DecompressionError;
         }
 
-        if (nsym == 4) {
-            // Read tree-select bit
-            const tree_select = try reader.readBits(1);
-            if (tree_select != 0) {
-                // Shape 1,2,3,3: only sort the two 3-bit symbols (indices 2,3).
-                // Symbols 0 and 1 keep their stream order (matching C case 4).
-                if (symbols[2] > symbols[3]) {
-                    const tmp = symbols[2];
-                    symbols[2] = symbols[3];
-                    symbols[3] = tmp;
-                }
-                return buildSimple4SymbolHuffmanTableDeep(allocator, &symbols);
-            }
-            // Shape 2,2,2,2: full sort all 4 symbols (matching C case 3)
-            if (symbols[0] > symbols[1]) {
-                const tmp = symbols[0];
-                symbols[0] = symbols[1];
-                symbols[1] = tmp;
-            }
-            if (symbols[2] > symbols[3]) {
-                const tmp = symbols[2];
-                symbols[2] = symbols[3];
-                symbols[3] = tmp;
-            }
-            if (symbols[0] > symbols[2]) {
-                const tmp = symbols[0];
-                symbols[0] = symbols[2];
-                symbols[2] = tmp;
-            }
-            if (symbols[1] > symbols[3]) {
-                const tmp = symbols[1];
-                symbols[1] = symbols[3];
-                symbols[3] = tmp;
-            }
-            if (symbols[1] > symbols[2]) {
-                const tmp = symbols[1];
-                symbols[1] = symbols[2];
-                symbols[2] = tmp;
-            }
-        }
-
-        return buildSimpleHuffmanTable(allocator, &symbols, nsym);
+        const tree_select = nsym == 4 and try reader.readBits(1) != 0;
+        return buildSimpleHuffmanTable(allocator, &symbols, nsym, tree_select);
     } else {
         // Complex prefix code — `simple` value (0, 2, or 3) is the HSKIP
         return readComplexHuffmanCodeWithSkip(allocator, reader, alphabet_size, simple);
     }
-}
-
-fn buildSimple4SymbolHuffmanTableDeep(allocator: std.mem.Allocator, symbols: *const [4]u16) Error!HuffmanTable {
-    // Tree shape: symbol[0]=1bit, symbol[1]=2bits, symbol[2]=3bits, symbol[3]=3bits
-    const entries = allocator.alloc(HuffmanEntry, PRIMARY_TABLE_SIZE) catch return error.OutOfMemory;
-    errdefer allocator.free(entries);
-
-    var i: usize = 0;
-    while (i < PRIMARY_TABLE_SIZE) : (i += 1) {
-        if (i & 1 == 0) {
-            entries[i] = .{ .bits = 1, .value = symbols[0] };
-        } else if (i & 3 == 1) {
-            entries[i] = .{ .bits = 2, .value = symbols[1] };
-        } else if (i & 7 == 3) {
-            entries[i] = .{ .bits = 3, .value = symbols[2] };
-        } else {
-            entries[i] = .{ .bits = 3, .value = symbols[3] };
-        }
-    }
-
-    return .{ .entries = entries, .allocator = allocator };
 }
 
 fn readComplexHuffmanCodeWithSkip(allocator: std.mem.Allocator, reader: *BitReader, alphabet_size: u16, hskip: u32) Error!HuffmanTable {
@@ -1064,7 +865,7 @@ fn readComplexHuffmanCodeWithSkip(allocator: std.mem.Allocator, reader: *BitRead
     }
 
     // Build Huffman table for code lengths
-    var cl_table = try buildHuffmanTable(allocator, &cl_code_lengths, 18);
+    var cl_table = try buildHuffmanTable(allocator, &cl_code_lengths);
     defer cl_table.deinit();
 
     // Decode the actual code lengths using the same repeat accumulation as C reference
@@ -1127,7 +928,7 @@ fn readComplexHuffmanCodeWithSkip(allocator: std.mem.Allocator, reader: *BitRead
     }
 
     if (code_space != 0) return error.DecompressionError;
-    return buildHuffmanTable(allocator, code_lengths, alphabet_size);
+    return buildHuffmanTable(allocator, code_lengths);
 }
 
 fn readCodeLengthCodeLength(reader: *BitReader) Error!u8 {
@@ -1175,6 +976,79 @@ fn decodeWindowBits(reader: *BitReader) Error!u5 {
     if (n2 == 0) return 17;
     if (n2 == 1) return error.DecompressionError; // large window, not supported
     return @intCast(8 + n2);
+}
+
+// =========================================================================
+// Block Categories
+// =========================================================================
+
+/// The block types of literals, commands or distances in a compressed meta-block (RFC 7932
+/// section 6).
+const BlockCategory = struct {
+    num_types: u32,
+    type: u32 = 0,
+    prev_type: u32 = 1, // initial value per RFC 7932 section 6
+    /// Symbols left in the current block.
+    count: u32,
+    /// The codes of the block switches, which only a category of several types has.
+    type_table: ?HuffmanTable = null,
+    count_table: ?HuffmanTable = null,
+
+    fn read(allocator: std.mem.Allocator, reader: *BitReader, meta_block_len: usize) Error!BlockCategory {
+        var self: BlockCategory = .{ .num_types = (try decodeVarLenUint8(reader)) + 1, .count = undefined };
+        errdefer self.deinit();
+        if (self.num_types >= 2) {
+            self.type_table = try readHuffmanCode(allocator, reader, @intCast(self.num_types + 2));
+            self.count_table = try readHuffmanCode(allocator, reader, 26);
+            self.count = try readBlockLength(reader, &self.count_table.?);
+        } else {
+            self.count = @intCast(meta_block_len);
+        }
+        return self;
+    }
+
+    fn deinit(self: *BlockCategory) void {
+        if (self.type_table) |*t| t.deinit();
+        if (self.count_table) |*t| t.deinit();
+    }
+
+    /// Counts one symbol of the category, after a block switch when the block is used up.
+    /// Inlined: the command loop calls it for each literal.
+    inline fn next(self: *BlockCategory, reader: *BitReader) Error!void {
+        if (self.count == 0 and self.num_types >= 2) try self.switchBlock(reader);
+        self.count -|= 1;
+    }
+
+    fn switchBlock(self: *BlockCategory, reader: *BitReader) Error!void {
+        const code = try self.type_table.?.lookup(reader);
+        self.count = try readBlockLength(reader, &self.count_table.?);
+        const new_type: u32 = switch (code) {
+            0 => self.prev_type, // the type before this one
+            1 => (self.type + 1) % self.num_types,
+            else => code - 2,
+        };
+        if (new_type >= self.num_types) return error.DecompressionError;
+        self.prev_type = self.type;
+        self.type = new_type;
+    }
+};
+
+/// Reads `count` prefix codes, which `freeHuffmanCodes` frees.
+fn readHuffmanCodes(allocator: std.mem.Allocator, reader: *BitReader, count: usize, alphabet_size: u16) Error![]HuffmanTable {
+    const tables = allocator.alloc(HuffmanTable, count) catch return error.OutOfMemory;
+    var initialized: usize = 0;
+    errdefer freeHuffmanCodes(allocator, tables, initialized);
+    for (tables) |*table| {
+        table.* = try readHuffmanCode(allocator, reader, alphabet_size);
+        initialized += 1;
+    }
+    return tables;
+}
+
+/// Frees the first `initialized` of `tables`, and the slice.
+fn freeHuffmanCodes(allocator: std.mem.Allocator, tables: []HuffmanTable, initialized: usize) void {
+    for (tables[0..initialized]) |*table| table.deinit();
+    allocator.free(tables);
 }
 
 // =========================================================================
@@ -1229,10 +1103,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         if (meta_block_len > output.len - pos) return error.DecompressionError;
 
         // ISUNCOMPRESSED bit is only present when ISLAST=0
-        var is_uncompressed = false;
-        if (!is_last) {
-            is_uncompressed = (try reader.readBits(1)) != 0;
-        }
+        const is_uncompressed = !is_last and (try reader.readBits(1)) != 0;
 
         if (is_uncompressed) {
             // Uncompressed meta-block
@@ -1243,63 +1114,12 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
         // Compressed meta-block
         // Read block type / count info for 3 categories
-        var lit_block_types: u32 = undefined;
-        var lit_block_type_table: ?HuffmanTable = null;
-        var lit_block_count_table: ?HuffmanTable = null;
-        var lit_block_count: u32 = undefined;
-        var lit_block_type: u32 = 0;
-        var lit_prev_block_type: u32 = 1; // initial value per RFC 7932 section 6
-        defer if (lit_block_type_table) |*t| t.deinit();
-        defer if (lit_block_count_table) |*t| t.deinit();
-
-        var cmd_block_types: u32 = undefined;
-        var cmd_block_type_table: ?HuffmanTable = null;
-        var cmd_block_count_table: ?HuffmanTable = null;
-        var cmd_block_count: u32 = undefined;
-        var cmd_block_type: u32 = 0;
-        var cmd_prev_block_type: u32 = 1; // initial value per RFC 7932 section 6
-        defer if (cmd_block_type_table) |*t| t.deinit();
-        defer if (cmd_block_count_table) |*t| t.deinit();
-
-        var dist_block_types: u32 = undefined;
-        var dist_block_type_table: ?HuffmanTable = null;
-        var dist_block_count_table: ?HuffmanTable = null;
-        var dist_block_count: u32 = undefined;
-        var dist_block_type: u32 = 0;
-        var dist_prev_block_type: u32 = 1; // initial value per RFC 7932 section 6
-        defer if (dist_block_type_table) |*t| t.deinit();
-        defer if (dist_block_count_table) |*t| t.deinit();
-
-        // Literal block types
-        lit_block_types = (try decodeVarLenUint8(&reader)) + 1;
-        if (lit_block_types >= 2) {
-            lit_block_type_table = try readHuffmanCode(allocator, &reader, @intCast(lit_block_types + 2));
-            lit_block_count_table = try readHuffmanCode(allocator, &reader, 26);
-            lit_block_count = try readBlockLength(&reader, &lit_block_count_table.?);
-        } else {
-            lit_block_count = @intCast(meta_block_len);
-        }
-
-        // Command block types
-        cmd_block_types = (try decodeVarLenUint8(&reader)) + 1;
-        if (cmd_block_types >= 2) {
-            cmd_block_type_table = try readHuffmanCode(allocator, &reader, @intCast(cmd_block_types + 2));
-            cmd_block_count_table = try readHuffmanCode(allocator, &reader, 26);
-            cmd_block_count = try readBlockLength(&reader, &cmd_block_count_table.?);
-        } else {
-            cmd_block_count = @intCast(meta_block_len);
-        }
-
-        // Distance block types
-        dist_block_types = (try decodeVarLenUint8(&reader)) + 1;
-        if (dist_block_types >= 2) {
-            dist_block_type_table = try readHuffmanCode(allocator, &reader, @intCast(dist_block_types + 2));
-            dist_block_count_table = try readHuffmanCode(allocator, &reader, 26);
-            dist_block_count = try readBlockLength(&reader, &dist_block_count_table.?);
-        } else {
-            dist_block_count = @intCast(meta_block_len);
-        }
-
+        var lit: BlockCategory = try .read(allocator, &reader, meta_block_len);
+        defer lit.deinit();
+        var cmds: BlockCategory = try .read(allocator, &reader, meta_block_len);
+        defer cmds.deinit();
+        var dists: BlockCategory = try .read(allocator, &reader, meta_block_len);
+        defer dists.deinit();
 
         // Read NPOSTFIX and NDIRECT
         const npostfix = try reader.readBits(2);
@@ -1307,140 +1127,51 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
         const ndirect = ndirect_raw << @intCast(npostfix);
 
         // Context modes for literal block types
-        const context_modes = allocator.alloc(u2, lit_block_types) catch return error.OutOfMemory;
+        const context_modes = allocator.alloc(u2, lit.num_types) catch return error.OutOfMemory;
         defer allocator.free(context_modes);
-        for (0..lit_block_types) |ci| {
-            context_modes[ci] = @intCast(try reader.readBits(2));
-        }
-
+        for (context_modes) |*mode| mode.* = @intCast(try reader.readBits(2));
 
         // Context maps
-        const lit_context_map_size = lit_block_types * 64;
         var num_lit_htrees: u32 = 0;
-        const lit_context_map = try decodeContextMap(allocator, &reader, lit_context_map_size, &num_lit_htrees);
+        const lit_context_map = try decodeContextMap(allocator, &reader, lit.num_types * 64, &num_lit_htrees);
         defer allocator.free(lit_context_map);
 
-        const dist_context_map_size = dist_block_types * 4;
         var num_dist_htrees: u32 = 0;
-        const dist_context_map = try decodeContextMap(allocator, &reader, dist_context_map_size, &num_dist_htrees);
+        const dist_context_map = try decodeContextMap(allocator, &reader, dists.num_types * 4, &num_dist_htrees);
         defer allocator.free(dist_context_map);
 
         // Read Huffman code groups
-        // Literal trees
-        const lit_htrees = allocator.alloc(HuffmanTable, num_lit_htrees) catch return error.OutOfMemory;
-        var lit_htrees_init: usize = 0;
-        defer {
-            for (0..lit_htrees_init) |hi| {
-                lit_htrees[hi].deinit();
-            }
-            allocator.free(lit_htrees);
-        }
-        for (0..num_lit_htrees) |hi| {
-            lit_htrees[hi] = try readHuffmanCode(allocator, &reader, 256);
-            lit_htrees_init = hi + 1;
-        }
-
-        // Command trees
-        const cmd_htrees = allocator.alloc(HuffmanTable, cmd_block_types) catch return error.OutOfMemory;
-        var cmd_htrees_init: usize = 0;
-        defer {
-            for (0..cmd_htrees_init) |hi| {
-                cmd_htrees[hi].deinit();
-            }
-            allocator.free(cmd_htrees);
-        }
-        for (0..cmd_block_types) |hi| {
-            cmd_htrees[hi] = try readHuffmanCode(allocator, &reader, 704);
-            cmd_htrees_init = hi + 1;
-        }
-
-
-        // Distance trees
+        const lit_htrees = try readHuffmanCodes(allocator, &reader, num_lit_htrees, 256);
+        defer freeHuffmanCodes(allocator, lit_htrees, lit_htrees.len);
+        const cmd_htrees = try readHuffmanCodes(allocator, &reader, cmds.num_types, 704);
+        defer freeHuffmanCodes(allocator, cmd_htrees, cmd_htrees.len);
         const num_dist_codes: u16 = @intCast(16 + ndirect + (@as(u32, 48) << @as(u5, @intCast(npostfix))));
-        const dist_htrees = allocator.alloc(HuffmanTable, num_dist_htrees) catch return error.OutOfMemory;
-        var dist_htrees_init: usize = 0;
-        defer {
-            for (0..dist_htrees_init) |hi| {
-                dist_htrees[hi].deinit();
-            }
-            allocator.free(dist_htrees);
-        }
-        for (0..num_dist_htrees) |hi| {
-            dist_htrees[hi] = try readHuffmanCode(allocator, &reader, num_dist_codes);
-            dist_htrees_init = hi + 1;
-        }
-
+        const dist_htrees = try readHuffmanCodes(allocator, &reader, num_dist_htrees, num_dist_codes);
+        defer freeHuffmanCodes(allocator, dist_htrees, dist_htrees.len);
 
         // Command loop
         const meta_block_end = pos + meta_block_len;
         while (pos < meta_block_end) {
-            // Check/switch command block type
-            if (cmd_block_count == 0 and cmd_block_types >= 2) {
-                const new_type = try cmd_block_type_table.?.lookup(&reader);
-                cmd_block_count = try readBlockLength(&reader, &cmd_block_count_table.?);
-                if (new_type == 0) {
-                    // Repeat previous type
-                    const tmp = cmd_block_type;
-                    cmd_block_type = cmd_prev_block_type;
-                    cmd_prev_block_type = tmp;
-                } else if (new_type == 1) {
-                    // Next type
-                    cmd_prev_block_type = cmd_block_type;
-                    cmd_block_type = (cmd_block_type + 1) % cmd_block_types;
-                } else {
-                    if (new_type - 2 >= cmd_block_types) return error.DecompressionError;
-                    cmd_prev_block_type = cmd_block_type;
-                    cmd_block_type = new_type - 2;
-                }
-            }
-            cmd_block_count -|= 1;
+            try cmds.next(&reader);
 
             // Read command
-            const cmd_code = try cmd_htrees[cmd_block_type].lookup(&reader);
+            const cmd_code = try cmd_htrees[cmds.type].lookup(&reader);
             if (cmd_code >= 704) return error.DecompressionError;
             const cmd = kCmdLut[cmd_code];
 
-            // Calculate insert length
-            var insert_len = @as(u32, cmd.insert_len_offset);
-            if (cmd.insert_len_extra_bits > 0) {
-                const extra = try reader.readBitsWide(@intCast(cmd.insert_len_extra_bits));
-                insert_len += extra;
-            }
-
-            // Calculate copy length
-            var copy_len = @as(u32, cmd.copy_len_offset);
-            if (cmd.copy_len_extra_bits > 0) {
-                const extra = try reader.readBitsWide(@intCast(cmd.copy_len_extra_bits));
-                copy_len += extra;
-            }
+            const insert_len = cmd.insert_len_offset + try reader.readBits(@intCast(cmd.insert_len_extra_bits));
+            const copy_len = cmd.copy_len_offset + try reader.readBits(@intCast(cmd.copy_len_extra_bits));
 
             // Emit literals
             if (insert_len > meta_block_end - pos) return error.DecompressionError;
             for (0..insert_len) |_| {
-                // Check/switch literal block type
-                if (lit_block_count == 0 and lit_block_types >= 2) {
-                    const new_type = try lit_block_type_table.?.lookup(&reader);
-                    lit_block_count = try readBlockLength(&reader, &lit_block_count_table.?);
-                    if (new_type == 0) {
-                        const tmp = lit_block_type;
-                        lit_block_type = lit_prev_block_type;
-                        lit_prev_block_type = tmp;
-                    } else if (new_type == 1) {
-                        lit_prev_block_type = lit_block_type;
-                        lit_block_type = (lit_block_type + 1) % lit_block_types;
-                    } else {
-                        if (new_type - 2 >= lit_block_types) return error.DecompressionError;
-                        lit_prev_block_type = lit_block_type;
-                        lit_block_type = new_type - 2;
-                    }
-                }
-                lit_block_count -|= 1;
+                try lit.next(&reader);
 
                 // Context for literal
                 const p1: u8 = if (pos > 0) output[pos - 1] else 0;
                 const p2: u8 = if (pos > 1) output[pos - 2] else 0;
-                const context_id = getContextId(context_modes[lit_block_type], p1, p2);
-                const cm_idx = lit_block_type * 64 + context_id;
+                const context_id = getContextId(context_modes[lit.type], p1, p2);
+                const cm_idx = lit.type * 64 + context_id;
                 const htree_idx = if (cm_idx < lit_context_map.len) lit_context_map[cm_idx] else 0;
                 if (htree_idx >= num_lit_htrees) return error.DecompressionError;
                 const literal = try lit_htrees[htree_idx].lookup(&reader);
@@ -1461,28 +1192,11 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 
             if (distance_code < 0) {
                 // Use distance code from stream
-                // Check/switch distance block type
-                if (dist_block_count == 0 and dist_block_types >= 2) {
-                    const new_type = try dist_block_type_table.?.lookup(&reader);
-                    dist_block_count = try readBlockLength(&reader, &dist_block_count_table.?);
-                    if (new_type == 0) {
-                        const tmp = dist_block_type;
-                        dist_block_type = dist_prev_block_type;
-                        dist_prev_block_type = tmp;
-                    } else if (new_type == 1) {
-                        dist_prev_block_type = dist_block_type;
-                        dist_block_type = (dist_block_type + 1) % dist_block_types;
-                    } else {
-                        if (new_type - 2 >= dist_block_types) return error.DecompressionError;
-                        dist_prev_block_type = dist_block_type;
-                        dist_block_type = new_type - 2;
-                    }
-                }
-                dist_block_count -|= 1;
+                try dists.next(&reader);
 
                 // Distance context
                 const dist_context = cmd.context;
-                const dcm_idx = dist_block_type * 4 + dist_context;
+                const dcm_idx = dists.type * 4 + dist_context;
                 const dist_htree_idx = if (dcm_idx < dist_context_map.len) dist_context_map[dcm_idx] else 0;
                 if (dist_htree_idx >= num_dist_htrees) return error.DecompressionError;
                 const dist_code = try dist_htrees[dist_htree_idx].lookup(&reader);
@@ -1584,28 +1298,15 @@ fn readMetaBlockLength(reader: *BitReader) Error!MetaBlockLength {
         const reserved = try reader.readBits(1);
         if (reserved != 0) return error.DecompressionError;
         const mskipbytes = try reader.readBits(2);
-        if (mskipbytes == 0) {
-            return .{ .len = 0, .is_metadata = true };
-        }
-        var metadata_len: usize = 0;
-        for (0..mskipbytes) |i| {
-            const byte = try reader.readBits(8);
-            metadata_len |= @as(usize, byte) << @intCast(i * 8);
-        }
-        metadata_len += 1;
+        const metadata_len = if (mskipbytes == 0) 0 else try reader.readBits(@intCast(mskipbytes * 8)) + 1;
         return .{ .len = metadata_len, .is_metadata = true };
     }
 
-    const mnibbles: usize = mnibbles_raw + 4;
-    var mlen: usize = 0;
-    for (0..mnibbles) |i| {
-        const nibble = try reader.readBits(4);
-        mlen |= @as(usize, nibble) << @intCast(i * 4);
-    }
-    mlen += 1;
+    // MLEN - 1 in 4 to 6 nibbles.
+    const mlen = try reader.readBits(@intCast((mnibbles_raw + 4) * 4));
 
     // The caller reads ISUNCOMPRESSED, which only a meta-block with ISLAST=0 has.
-    return .{ .len = mlen, .is_metadata = false };
+    return .{ .len = @as(usize, mlen) + 1, .is_metadata = false };
 }
 
 // =========================================================================
@@ -1650,44 +1351,13 @@ test "uppercase transforms change letters outside ASCII" {
     try std.testing.expectEqualStrings("\u{c9}T\u{c9}S", out[0..applyTransform("\u{e9}t\u{e9}s", all, &out)]);
 }
 
-test "brotli zig round-trip" {
-    const allocator = std.testing.allocator;
-    const original = "Hello, World! This is a test of Brotli compression.";
-    const compressed_data = try compress(allocator, original);
-    defer allocator.free(compressed_data);
-    const decompressed = try decompress(allocator, compressed_data, original.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "brotli zig compress empty data" {
-    const allocator = std.testing.allocator;
-    const original = "";
-    const compressed_data = try compress(allocator, original);
-    defer allocator.free(compressed_data);
-    const decompressed = try decompress(allocator, compressed_data, original.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
-}
-
-test "brotli zig round-trip repeated data" {
-    const allocator = std.testing.allocator;
-    const original = test_util.repeatString(200, "ABCDEFGH");
-    const compressed_data = try compress(allocator, original);
-    defer allocator.free(compressed_data);
-    const decompressed = try decompress(allocator, compressed_data, original.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-
 test "buildHuffmanTable: lookup correctness" {
     const allocator = std.testing.allocator;
 
     // Test 1: 8-symbol alphabet {1,2,3,4,5,5,5,5}
     {
         var cl = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 7 };
-        var table = try buildHuffmanTable(allocator, &cl, 8);
+        var table = try buildHuffmanTable(allocator, &cl);
         defer table.deinit();
         // sym 0: 1-bit code
         var d0 = [_]u8{0b00000000};
@@ -1711,7 +1381,7 @@ test "buildHuffmanTable: lookup correctness" {
         var cl: [300]u8 = @splat(0);
         cl[0] = 1;
         for (1..10) |i| cl[i] = 9;
-        var table = try buildHuffmanTable(allocator, &cl, 300);
+        var table = try buildHuffmanTable(allocator, &cl);
         defer table.deinit();
         // sym 0: 1-bit code
         var d0 = [_]u8{ 0, 0 };
@@ -1735,7 +1405,7 @@ test "buildHuffmanTable: lookup correctness" {
         var cl: [704]u8 = @splat(0);
         cl[0] = 2; cl[1] = 2; cl[2] = 4; cl[3] = 4; cl[4] = 4; cl[5] = 4;
         cl[6] = 9; cl[7] = 9; cl[8] = 9; cl[9] = 9;
-        var table = try buildHuffmanTable(allocator, &cl, 704);
+        var table = try buildHuffmanTable(allocator, &cl);
         defer table.deinit();
         // sym 0: 2-bit
         var d0 = [_]u8{0b00000000};
@@ -1753,20 +1423,6 @@ test "buildHuffmanTable: lookup correctness" {
         try std.testing.expectEqual(@as(u16, 2), try table.lookup(&r2));
         try std.testing.expectEqual(@as(usize, 4), r2.pos);
     }
-}
-
-test "brotli zig round-trip large data" {
-    const allocator = std.testing.allocator;
-    const size = 100_000;
-    const data = try allocator.alloc(u8, size);
-    defer allocator.free(data);
-    var prng = std.Random.DefaultPrng.init(0xdeadbeef);
-    prng.random().bytes(data);
-    const compressed_data = try compress(allocator, data);
-    defer allocator.free(compressed_data);
-    const decompressed = try decompress(allocator, compressed_data, size);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualSlices(u8, data, decompressed);
 }
 
 test "brotli decompress ignores oversized size hint" {

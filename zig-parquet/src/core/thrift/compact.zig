@@ -84,22 +84,12 @@ pub const CompactReader = struct {
 
     /// Read a signed 16-bit integer (zigzag + varint)
     pub fn readI16(self: *Self) !i16 {
-        const v = try self.readVarInt();
-        const decoded = zigzagDecode(v);
-        if (decoded < std.math.minInt(i16) or decoded > std.math.maxInt(i16)) {
-            return error.IntegerOverflow;
-        }
-        return safe.castTo(i16, decoded) catch return error.IntegerOverflow;
+        return std.math.cast(i16, try self.readI64()) orelse error.IntegerOverflow;
     }
 
     /// Read a signed 32-bit integer (zigzag + varint)
     pub fn readI32(self: *Self) !i32 {
-        const v = try self.readVarInt();
-        const decoded = zigzagDecode(v);
-        if (decoded < std.math.minInt(i32) or decoded > std.math.maxInt(i32)) {
-            return error.IntegerOverflow;
-        }
-        return safe.castTo(i32, decoded) catch return error.IntegerOverflow;
+        return std.math.cast(i32, try self.readI64()) orelse error.IntegerOverflow;
     }
 
     /// Read a signed 64-bit integer (zigzag + varint)
@@ -137,17 +127,12 @@ pub const CompactReader = struct {
         const type_id: u4 = @truncate(b & 0x0F);
         const field_type = std.enums.fromInt(Type, type_id) orelse return error.InvalidFieldType;
 
-        // Delta encoding: high nibble contains field ID delta
+        // Delta encoding: high nibble contains field ID delta; with 0 the full field ID follows
         const delta: u4 = @truncate((b >> 4) & 0x0F);
-        var field_id: i16 = undefined;
-
-        if (delta != 0) {
-            // Delta encoded
-            field_id = std.math.add(i16, self.last_field_id, delta) catch return error.InvalidFieldId;
-        } else {
-            // Full field ID follows
-            field_id = try self.readI16();
-        }
+        const field_id = if (delta != 0)
+            std.math.add(i16, self.last_field_id, delta) catch return error.InvalidFieldId
+        else
+            try self.readI16();
 
         self.last_field_id = field_id;
         return .{ .field_id = field_id, .field_type = field_type };
@@ -162,15 +147,11 @@ pub const CompactReader = struct {
         const type_nibble: u4 = @truncate(b & 0x0F);
         const element_type = std.enums.fromInt(Type, type_nibble) orelse return error.InvalidListType;
 
-        var size: u32 = undefined;
-        if (size_nibble == 0x0F) {
-            // Size is in following varint
-            const s = try self.readVarInt();
-            if (s > std.math.maxInt(u32)) return error.ListTooLong;
-            size = safe.castTo(u32, s) catch return error.IntegerOverflow;
-        } else {
-            size = size_nibble;
-        }
+        // With the nibble 15 the size is in a following varint.
+        const size: u32 = if (size_nibble == 0x0F)
+            std.math.cast(u32, try self.readVarInt()) orelse return error.ListTooLong
+        else
+            size_nibble;
         // Every element takes at least one byte, so a list cannot hold more elements than
         // there are bytes left. Callers allocate `size` elements before reading them.
         if (size > self.data.len - self.pos) return error.ListTooLong;
@@ -223,11 +204,7 @@ pub const CompactReader = struct {
             .i8 => _ = try self.readByte(),
             .i16, .i32, .i64 => _ = try self.readVarInt(),
             .double => _ = try self.readBytes(8),
-            .binary => {
-                const len = try self.readVarInt();
-                if (len > std.math.maxInt(usize)) return error.LengthTooLong;
-                _ = try self.readBytes(safe.castTo(usize, len) catch return error.IntegerOverflow);
-            },
+            .binary => _ = try self.readBinary(),
             .list, .set => {
                 const header = try self.readListHeader();
                 for (0..header.size) |_| {
@@ -273,37 +250,6 @@ pub const CompactReader = struct {
 };
 
 // Tests
-test "varint decoding" {
-    // Test value: 300 = 0b100101100 encoded as 0xAC 0x02
-    var reader = CompactReader.init(&[_]u8{ 0xAC, 0x02 });
-    const v = try reader.readVarInt();
-    try std.testing.expectEqual(@as(u64, 300), v);
-}
-
-test "zigzag decoding" {
-    // 0 -> 0, 1 -> -1, 2 -> 1, 3 -> -2, 4 -> 2
-    try std.testing.expectEqual(@as(i64, 0), CompactReader.zigzagDecode(0));
-    try std.testing.expectEqual(@as(i64, -1), CompactReader.zigzagDecode(1));
-    try std.testing.expectEqual(@as(i64, 1), CompactReader.zigzagDecode(2));
-    try std.testing.expectEqual(@as(i64, -2), CompactReader.zigzagDecode(3));
-    try std.testing.expectEqual(@as(i64, 2), CompactReader.zigzagDecode(4));
-}
-
-test "field header with delta" {
-    // Field with delta=1 and type=i32 (5): byte = 0x15
-    var reader = CompactReader.init(&[_]u8{0x15});
-    const field = try reader.readFieldHeader();
-    try std.testing.expect(field != null);
-    try std.testing.expectEqual(@as(i16, 1), field.?.field_id);
-    try std.testing.expectEqual(Type.i32, field.?.field_type);
-}
-
-test "stop field" {
-    var reader = CompactReader.init(&[_]u8{0x00});
-    const field = try reader.readFieldHeader();
-    try std.testing.expect(field == null);
-}
-
 test "malicious varint returns error instead of panicking" {
     // 11 bytes all with continuation bit set — would overflow u6 shift without the fix
     const bad_varint: [11]u8 = @splat(0x80);

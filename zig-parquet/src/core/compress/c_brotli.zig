@@ -62,33 +62,14 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     return result;
 }
 
-test "brotli round-trip" {
+test "brotli round-trips" {
     const allocator = std.testing.allocator;
+    for ([_][]const u8{ "", "Hello, World! This is a test of Brotli compression." }) |original| {
+        const compressed = try compress(allocator, original);
+        defer allocator.free(compressed);
 
-    const original = "Hello, World! This is a test of Brotli compression.";
-
-    // Compress
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Decompress
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    // Verify
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "brotli compress empty data" {
-    const allocator = std.testing.allocator;
-
-    const original = "";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
+        const decompressed = try decompress(allocator, compressed, original.len);
+        defer allocator.free(decompressed);
+        try std.testing.expectEqualStrings(original, decompressed);
+    }
 }

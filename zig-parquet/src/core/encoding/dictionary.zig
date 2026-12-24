@@ -9,7 +9,6 @@
 
 const std = @import("std");
 const plain = @import("plain.zig");
-const rle = @import("rle.zig");
 const safe = @import("../safe.zig");
 
 /// Dictionary for string/binary values
@@ -33,7 +32,6 @@ pub const StringDictionary = struct {
 
         var pos: usize = 0;
         for (0..num_values) |i| {
-            if (pos + 4 > data.len) return error.EndOfData;
             const ba = try plain.decodeByteArray(data[pos..]);
             values[i] = try allocator.dupe(u8, ba.value);
             initialized += 1;
@@ -63,185 +61,58 @@ pub const StringDictionary = struct {
     }
 };
 
+/// Dictionary of values of one size, which `decodeValue` reads from their PLAIN encoding.
+fn PlainDictionary(comptime T: type, comptime decodeValue: fn ([]const u8) error{EndOfData}!T) type {
+    return struct {
+        allocator: std.mem.Allocator,
+        values: []T,
+
+        const Self = @This();
+
+        /// Create a dictionary from PLAIN-encoded values
+        pub fn fromPlain(allocator: std.mem.Allocator, data: []const u8, num_values: usize) !Self {
+            const required = std.math.mul(usize, num_values, @sizeOf(T)) catch return error.EndOfData;
+            if (data.len < required) return error.EndOfData;
+
+            const values = try allocator.alloc(T, num_values);
+            errdefer allocator.free(values);
+
+            for (values, 0..) |*value, i| {
+                value.* = try decodeValue(data[i * @sizeOf(T) ..]);
+            }
+
+            return .{
+                .allocator = allocator,
+                .values = values,
+            };
+        }
+
+        /// Look up a value by index
+        pub fn get(self: *const Self, index: u32) ?T {
+            if (index >= self.values.len) return null;
+            return self.values[index];
+        }
+
+        pub fn deinit(self: *Self) void {
+            self.allocator.free(self.values);
+        }
+    };
+}
+
+fn decodeInt96(data: []const u8) error{EndOfData}![12]u8 {
+    return (try safe.slice(data, 0, 12))[0..12].*;
+}
+
 /// Dictionary for i32 values
-pub const Int32Dictionary = struct {
-    allocator: std.mem.Allocator,
-    values: []i32,
-
-    const Self = @This();
-
-    /// Create a dictionary from PLAIN-encoded i32 values
-    pub fn fromPlain(allocator: std.mem.Allocator, data: []const u8, num_values: usize) !Self {
-        const required = std.math.mul(usize, num_values, 4) catch return error.EndOfData;
-        if (data.len < required) return error.EndOfData;
-
-        var values = try allocator.alloc(i32, num_values);
-        errdefer allocator.free(values);
-
-        for (0..num_values) |i| {
-            values[i] = try plain.decodeI32(data[i * 4 ..]);
-        }
-
-        return .{
-            .allocator = allocator,
-            .values = values,
-        };
-    }
-
-    /// Look up a value by index
-    pub fn get(self: *const Self, index: u32) ?i32 {
-        if (index >= self.values.len) return null;
-        return self.values[index];
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.allocator.free(self.values);
-    }
-};
-
+pub const Int32Dictionary = PlainDictionary(i32, plain.decodeI32);
 /// Dictionary for i64 values
-pub const Int64Dictionary = struct {
-    allocator: std.mem.Allocator,
-    values: []i64,
-
-    const Self = @This();
-
-    /// Create a dictionary from PLAIN-encoded i64 values
-    pub fn fromPlain(allocator: std.mem.Allocator, data: []const u8, num_values: usize) !Self {
-        const required = std.math.mul(usize, num_values, 8) catch return error.EndOfData;
-        if (data.len < required) return error.EndOfData;
-
-        var values = try allocator.alloc(i64, num_values);
-        errdefer allocator.free(values);
-
-        for (0..num_values) |i| {
-            values[i] = try plain.decodeI64(data[i * 8 ..]);
-        }
-
-        return .{
-            .allocator = allocator,
-            .values = values,
-        };
-    }
-
-    /// Look up a value by index
-    pub fn get(self: *const Self, index: u32) ?i64 {
-        if (index >= self.values.len) return null;
-        return self.values[index];
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.allocator.free(self.values);
-    }
-};
-
+pub const Int64Dictionary = PlainDictionary(i64, plain.decodeI64);
 /// Dictionary for f32 (float) values
-pub const Float32Dictionary = struct {
-    allocator: std.mem.Allocator,
-    values: []f32,
-
-    const Self = @This();
-
-    /// Create a dictionary from PLAIN-encoded f32 values
-    pub fn fromPlain(allocator: std.mem.Allocator, data: []const u8, num_values: usize) !Self {
-        const required = std.math.mul(usize, num_values, 4) catch return error.EndOfData;
-        if (data.len < required) return error.EndOfData;
-
-        var values = try allocator.alloc(f32, num_values);
-        errdefer allocator.free(values);
-
-        for (0..num_values) |i| {
-            values[i] = try plain.decodeFloat(data[i * 4 ..]);
-        }
-
-        return .{
-            .allocator = allocator,
-            .values = values,
-        };
-    }
-
-    /// Look up a value by index
-    pub fn get(self: *const Self, index: u32) ?f32 {
-        if (index >= self.values.len) return null;
-        return self.values[index];
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.allocator.free(self.values);
-    }
-};
-
+pub const Float32Dictionary = PlainDictionary(f32, plain.decodeFloat);
 /// Dictionary for f64 (double) values
-pub const Float64Dictionary = struct {
-    allocator: std.mem.Allocator,
-    values: []f64,
-
-    const Self = @This();
-
-    /// Create a dictionary from PLAIN-encoded f64 values
-    pub fn fromPlain(allocator: std.mem.Allocator, data: []const u8, num_values: usize) !Self {
-        const required = std.math.mul(usize, num_values, 8) catch return error.EndOfData;
-        if (data.len < required) return error.EndOfData;
-
-        var values = try allocator.alloc(f64, num_values);
-        errdefer allocator.free(values);
-
-        for (0..num_values) |i| {
-            values[i] = try plain.decodeDouble(data[i * 8 ..]);
-        }
-
-        return .{
-            .allocator = allocator,
-            .values = values,
-        };
-    }
-
-    /// Look up a value by index
-    pub fn get(self: *const Self, index: u32) ?f64 {
-        if (index >= self.values.len) return null;
-        return self.values[index];
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.allocator.free(self.values);
-    }
-};
-
-/// Dictionary for Int96 (legacy timestamp) values
-pub const Int96Dictionary = struct {
-    allocator: std.mem.Allocator,
-    values: [][12]u8,
-
-    const Self = @This();
-
-    /// Create a dictionary from PLAIN-encoded Int96 values (12 bytes each)
-    pub fn fromPlain(allocator: std.mem.Allocator, data: []const u8, num_values: usize) !Self {
-        const required = std.math.mul(usize, num_values, 12) catch return error.EndOfData;
-        if (data.len < required) return error.EndOfData;
-
-        var values = try allocator.alloc([12]u8, num_values);
-        errdefer allocator.free(values);
-
-        for (0..num_values) |i| {
-            values[i] = (safe.slice(data, i * 12, 12) catch return error.EndOfData)[0..12].*;
-        }
-
-        return .{
-            .allocator = allocator,
-            .values = values,
-        };
-    }
-
-    /// Look up a value by index (returns raw 12-byte array)
-    pub fn get(self: *const Self, index: u32) ?[12]u8 {
-        if (index >= self.values.len) return null;
-        return self.values[index];
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.allocator.free(self.values);
-    }
-};
+pub const Float64Dictionary = PlainDictionary(f64, plain.decodeDouble);
+/// Dictionary for Int96 (legacy timestamp) values, raw 12-byte arrays
+pub const Int96Dictionary = PlainDictionary([12]u8, decodeInt96);
 
 /// Dictionary for fixed-length byte array values (e.g., float16, UUID)
 pub const FixedByteArrayDictionary = struct {
@@ -265,7 +136,7 @@ pub const FixedByteArrayDictionary = struct {
 
         for (0..num_values) |i| {
             const start = i * fixed_len;
-            values[i] = try allocator.dupe(u8, safe.slice(data, start, fixed_len) catch return error.EndOfData);
+            values[i] = try allocator.dupe(u8, try safe.slice(data, start, fixed_len));
             initialized += 1;
         }
 

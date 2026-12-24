@@ -48,6 +48,19 @@ pub fn isSupported(codec: format.CompressionCodec) bool {
     };
 }
 
+/// The module that implements `codec` in this build, the Zig one if both are built; `void`
+/// when there is none.
+fn Implementation(comptime codec: format.CompressionCodec) type {
+    return switch (codec) {
+        .zstd => if (build_options.enable_zig_zstd) zig_zstd else if (build_options.enable_zstd) zstd else void,
+        .gzip => if (build_options.enable_zig_gzip) zig_gzip else if (build_options.enable_gzip) gzip else void,
+        .snappy => if (build_options.enable_zig_snappy) zig_snappy else if (build_options.enable_snappy) snappy else void,
+        .lz4_raw => if (build_options.enable_zig_lz4) zig_lz4 else if (build_options.enable_lz4) lz4 else void,
+        .brotli => if (build_options.enable_zig_brotli) zig_brotli else if (build_options.enable_brotli) brotli else void,
+        else => void,
+    };
+}
+
 /// Compress data based on the codec
 pub fn compress(
     allocator: std.mem.Allocator,
@@ -55,96 +68,14 @@ pub fn compress(
     codec: format.CompressionCodec,
 ) CompressError![]u8 {
     switch (codec) {
-        .uncompressed => {
-            return allocator.dupe(u8, data) catch return error.OutOfMemory;
-        },
-        .zstd => {
-            if (build_options.enable_zig_zstd) {
-                return zig_zstd.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                    error.InvalidSize => return error.CompressionError,
-                };
-            } else if (build_options.enable_zstd) {
-                return zstd.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                    error.InvalidSize => return error.CompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
-        },
-        .gzip => {
-            if (build_options.enable_zig_gzip) {
-                return zig_gzip.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                    error.InvalidSize => return error.CompressionError,
-                };
-            } else if (build_options.enable_gzip) {
-                return gzip.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                    error.InvalidSize => return error.CompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
-        },
-        .snappy => {
-            if (build_options.enable_zig_snappy) {
-                return zig_snappy.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                    error.InvalidSize => return error.CompressionError,
-                };
-            } else if (build_options.enable_snappy) {
-                return snappy.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                    error.InvalidSize => return error.CompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
-        },
-        .lz4_raw => {
-            if (build_options.enable_zig_lz4) {
-                return zig_lz4.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                    error.InvalidSize => return error.CompressionError,
-                };
-            } else if (build_options.enable_lz4) {
-                return lz4.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
-        },
-        .brotli => {
-            if (build_options.enable_zig_brotli) {
-                return zig_brotli.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                    error.InvalidSize => return error.CompressionError,
-                };
-            } else if (build_options.enable_brotli) {
-                return brotli.compress(allocator, data) catch |e| switch (e) {
-                    error.CompressionError => return error.CompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.DecompressionError => return error.CompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
+        .uncompressed => return allocator.dupe(u8, data),
+        inline .zstd, .gzip, .snappy, .lz4_raw, .brotli => |known| {
+            const impl = Implementation(known);
+            if (impl == void) return error.UnsupportedCompression;
+            return impl.compress(allocator, data) catch |e| switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.CompressionError,
+            };
         },
         else => return error.UnsupportedCompression,
     }
@@ -160,96 +91,14 @@ pub fn decompress(
     uncompressed_size: usize,
 ) DecompressError![]u8 {
     switch (codec) {
-        .uncompressed => {
-            return allocator.dupe(u8, compressed) catch return error.OutOfMemory;
-        },
-        .zstd => {
-            if (build_options.enable_zig_zstd) {
-                return zig_zstd.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                    error.InvalidSize => return error.DecompressionError,
-                };
-            } else if (build_options.enable_zstd) {
-                return zstd.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                    error.InvalidSize => return error.DecompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
-        },
-        .gzip => {
-            if (build_options.enable_zig_gzip) {
-                return zig_gzip.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                    error.InvalidSize => return error.DecompressionError,
-                };
-            } else if (build_options.enable_gzip) {
-                return gzip.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                    error.InvalidSize => return error.DecompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
-        },
-        .lz4_raw => {
-            if (build_options.enable_zig_lz4) {
-                return zig_lz4.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                    error.InvalidSize => return error.DecompressionError,
-                };
-            } else if (build_options.enable_lz4) {
-                return lz4.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
-        },
-        .brotli => {
-            if (build_options.enable_zig_brotli) {
-                return zig_brotli.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                    error.InvalidSize => return error.DecompressionError,
-                };
-            } else if (build_options.enable_brotli) {
-                return brotli.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
-        },
-        .snappy => {
-            if (build_options.enable_zig_snappy) {
-                return zig_snappy.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                    error.InvalidSize => return error.DecompressionError,
-                };
-            } else if (build_options.enable_snappy) {
-                return snappy.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
-                    error.DecompressionError => return error.DecompressionError,
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CompressionError => return error.DecompressionError,
-                    error.InvalidSize => return error.DecompressionError,
-                };
-            }
-            return error.UnsupportedCompression;
+        .uncompressed => return allocator.dupe(u8, compressed),
+        inline .zstd, .gzip, .snappy, .lz4_raw, .brotli => |known| {
+            const impl = Implementation(known);
+            if (impl == void) return error.UnsupportedCompression;
+            return impl.decompress(allocator, compressed, uncompressed_size) catch |e| switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.DecompressionError,
+            };
         },
         else => return error.UnsupportedCompression,
     }

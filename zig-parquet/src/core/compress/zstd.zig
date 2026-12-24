@@ -306,68 +306,50 @@ fn findSequences(
     const ip_limit = src.len - MIN_MATCH;
 
     while (ip <= ip_limit) {
+        // The match at `ip`: the position it copies from, and `Sequence.offset`.
+        var from: usize = undefined;
+        var offset: u32 = 0;
         // Check the repeat offset before the hash lookup, but only when lit_length > 0.
         // When lit_length == 0, off_base=1 means the offset before it (RFC 8878 sec
         // 3.1.1.5), so we skip rep matching for adjacent matches.
-        if (ip > anchor and repeat_offset.* <= ip) {
-            const rep_candidate = ip - repeat_offset.*;
-            if (std.mem.readInt(u32, src[rep_candidate..][0..4], .little) ==
-                std.mem.readInt(u32, src[ip..][0..4], .little))
-            {
-                var match_len: usize = 4;
-                while (ip + match_len < src.len and
-                    rep_candidate + match_len < ip and
-                    src[rep_candidate + match_len] == src[ip + match_len])
-                {
-                    match_len += 1;
-                }
+        if (ip > anchor and repeat_offset.* <= ip and startsMatch(src, ip - repeat_offset.*, ip)) {
+            from = ip - repeat_offset.*;
+        } else {
+            const h = hash4(src.ptr + ip);
+            from = hash_table[h];
+            hash_table[h] = safe.castTo(u32, ip) catch unreachable; // ip < BLOCK_SIZE_MAX (128KB)
 
-                const lit_length = ip - anchor;
-                try sequences.append(allocator, .{
-                    .lit_length = safe.castTo(u32, lit_length) catch unreachable, // bounded by BLOCK_SIZE_MAX
-                    .match_length = safe.castTo(u32, match_len) catch unreachable, // bounded by BLOCK_SIZE_MAX
-                    .offset = 0, // the repeat offset
-                });
-
-                ip += match_len;
-                anchor = ip;
+            if (from >= ip or !startsMatch(src, from, ip)) {
+                ip += 1;
                 continue;
             }
+            offset = safe.castTo(u32, ip - from) catch unreachable; // bounded by BLOCK_SIZE_MAX
+            repeat_offset.* = offset;
         }
 
-        const h = hash4(src.ptr + ip);
-        const candidate = hash_table[h];
-        hash_table[h] = safe.castTo(u32, ip) catch unreachable; // ip < BLOCK_SIZE_MAX (128KB)
-
-        if (candidate < ip and
-            std.mem.readInt(u32, src[candidate..][0..4], .little) ==
-            std.mem.readInt(u32, src[ip..][0..4], .little))
+        var match_len: usize = MIN_MATCH;
+        while (ip + match_len < src.len and
+            from + match_len < ip and
+            src[from + match_len] == src[ip + match_len])
         {
-            var match_len: usize = 4;
-            while (ip + match_len < src.len and
-                candidate + match_len < ip and
-                src[candidate + match_len] == src[ip + match_len])
-            {
-                match_len += 1;
-            }
-
-            const lit_length = ip - anchor;
-            const distance = ip - candidate;
-
-            try sequences.append(allocator, .{
-                .lit_length = safe.castTo(u32, lit_length) catch unreachable, // bounded by BLOCK_SIZE_MAX
-                .match_length = safe.castTo(u32, match_len) catch unreachable, // bounded by BLOCK_SIZE_MAX
-                .offset = safe.castTo(u32, distance) catch unreachable, // bounded by BLOCK_SIZE_MAX
-            });
-
-            repeat_offset.* = safe.castTo(u32, distance) catch unreachable; // bounded by BLOCK_SIZE_MAX
-
-            ip += match_len;
-            anchor = ip;
-        } else {
-            ip += 1;
+            match_len += 1;
         }
+
+        try sequences.append(allocator, .{
+            .lit_length = safe.castTo(u32, ip - anchor) catch unreachable, // bounded by BLOCK_SIZE_MAX
+            .match_length = safe.castTo(u32, match_len) catch unreachable, // bounded by BLOCK_SIZE_MAX
+            .offset = offset,
+        });
+
+        ip += match_len;
+        anchor = ip;
     }
+}
+
+/// Whether the `MIN_MATCH` bytes at `from` and at `ip` are equal.
+fn startsMatch(src: []const u8, from: usize, ip: usize) bool {
+    return std.mem.readInt(u32, src[from..][0..MIN_MATCH], .little) ==
+        std.mem.readInt(u32, src[ip..][0..MIN_MATCH], .little);
 }
 
 // =========================================================================
@@ -399,14 +381,8 @@ fn encodeBlock(allocator: std.mem.Allocator, src: []const u8, repeat_offset: u32
 
     const nb_seq = sequences.items.len;
 
-    var total_lit_len: usize = 0;
-    var last_pos: usize = 0;
-    for (sequences.items) |seq| {
-        total_lit_len += seq.lit_length;
-        last_pos += seq.lit_length + seq.match_length;
-    }
-    const trailing_lit = src.len - last_pos;
-    total_lit_len += trailing_lit;
+    var total_lit_len = src.len;
+    for (sequences.items) |seq| total_lit_len -= seq.match_length;
 
     const max_block_out = src.len * 2 + 64;
     var block_buf = try allocator.alloc(u8, max_block_out);
@@ -420,16 +396,13 @@ fn encodeBlock(allocator: std.mem.Allocator, src: []const u8, repeat_offset: u32
     var copy_pos: usize = 0;
     for (sequences.items) |seq| {
         const ll: usize = seq.lit_length;
-        if (ll > 0) {
-            @memcpy(block_buf[out_pos..][0..ll], src[copy_pos..][0..ll]);
-            out_pos += ll;
-        }
+        @memcpy(block_buf[out_pos..][0..ll], src[copy_pos..][0..ll]);
+        out_pos += ll;
         copy_pos += ll + seq.match_length;
     }
-    if (trailing_lit > 0) {
-        @memcpy(block_buf[out_pos..][0..trailing_lit], src[copy_pos..][0..trailing_lit]);
-        out_pos += trailing_lit;
-    }
+    const trailing_lit = src[copy_pos..];
+    @memcpy(block_buf[out_pos..][0..trailing_lit.len], trailing_lit);
+    out_pos += trailing_lit.len;
 
     // --- Sequences Section ---
     if (nb_seq < 128) {
@@ -467,54 +440,61 @@ fn encodeBlock(allocator: std.mem.Allocator, src: []const u8, repeat_offset: u32
     return .{ .data = block_buf, .repeat_offset = next_offset };
 }
 
-fn encodeSequences(sequences: []const Sequence, bitstream_buf: []u8) ?usize {
-    const nb_seq = sequences.len;
-    if (nb_seq == 0) return null;
+/// A sequence's FSE symbols and the value behind its offset code.
+const SequenceCodes = struct {
+    ll: u8,
+    ml: u8,
+    of: u5,
+    off_base: u32,
 
+    fn init(seq: Sequence) SequenceCodes {
+        // 1 is the repeat offset; a distance is at most `BLOCK_SIZE_MAX`.
+        const off_base = if (seq.offset == 0) 1 else seq.offset + 3;
+        return .{
+            .ll = getLLCode(seq.lit_length),
+            .ml = getMLCode(seq.match_length),
+            .of = getOFCode(off_base),
+            .off_base = off_base,
+        };
+    }
+
+    /// Order: LL, ML, OF.
+    fn addExtraBits(self: SequenceCodes, bw: *BitWriter, seq: Sequence) void {
+        bw.addBits(seq.lit_length, getLLBits(self.ll));
+        bw.addBits(seq.match_length - 3, getMLBits(self.ml));
+        bw.addBits(self.off_base, self.of);
+        bw.flush();
+    }
+};
+
+/// `sequences` is not empty.
+fn encodeSequences(sequences: []const Sequence, bitstream_buf: []u8) ?usize {
     var bw = BitWriter.init(bitstream_buf);
 
     // Process last sequence first (init states, no FSE bits emitted)
-    const last = sequences[nb_seq - 1];
-    const last_off_base = if (last.offset == 0) @as(u32, 1) else std.math.add(u32, last.offset, 3) catch return null;
-    const last_of_code = getOFCode(last_off_base);
-    const last_ml_code = getMLCode(last.match_length);
-    const last_ll_code = getLLCode(last.lit_length);
+    const last = sequences[sequences.len - 1];
+    const last_codes: SequenceCodes = .init(last);
 
-    var of_state = of_enc.initState(last_of_code);
-    var ml_state = ml_enc.initState(last_ml_code);
-    var ll_state = ll_enc.initState(last_ll_code);
+    var of_state = of_enc.initState(last_codes.of);
+    var ml_state = ml_enc.initState(last_codes.ml);
+    var ll_state = ll_enc.initState(last_codes.ll);
 
-    // Extra bits for last sequence
-    bw.addBits(last.lit_length, getLLBits(last_ll_code));
-    bw.addBits(last.match_length - 3, getMLBits(last_ml_code));
-    bw.addBits(last_off_base, last_of_code);
-    bw.flush();
+    last_codes.addExtraBits(&bw, last);
 
     // Process remaining sequences in reverse
-    if (nb_seq > 1) {
-        var n: usize = nb_seq - 2;
-        while (true) {
-            const seq = sequences[n];
-            const off_base = if (seq.offset == 0) @as(u32, 1) else std.math.add(u32, seq.offset, 3) catch return null;
-            const of_code = getOFCode(off_base);
-            const ml_code = getMLCode(seq.match_length);
-            const ll_code = getLLCode(seq.lit_length);
+    var n = sequences.len - 1;
+    while (n > 0) {
+        n -= 1;
+        const seq = sequences[n];
+        const codes: SequenceCodes = .init(seq);
 
-            // FSE encode (order: OF, ML, LL)
-            of_enc.encodeSymbol(&bw, &of_state, of_code);
-            ml_enc.encodeSymbol(&bw, &ml_state, ml_code);
-            ll_enc.encodeSymbol(&bw, &ll_state, ll_code);
-            bw.flush();
+        // FSE encode (order: OF, ML, LL)
+        of_enc.encodeSymbol(&bw, &of_state, codes.of);
+        ml_enc.encodeSymbol(&bw, &ml_state, codes.ml);
+        ll_enc.encodeSymbol(&bw, &ll_state, codes.ll);
+        bw.flush();
 
-            // Extra bits (order: LL, ML, OF)
-            bw.addBits(seq.lit_length, getLLBits(ll_code));
-            bw.addBits(seq.match_length - 3, getMLBits(ml_code));
-            bw.addBits(off_base, of_code);
-            bw.flush();
-
-            if (n == 0) break;
-            n -= 1;
-        }
+        codes.addExtraBits(&bw, seq);
     }
 
     // Flush final FSE states (order: ML, OF, LL)
@@ -537,10 +517,8 @@ fn writeLiteralsHeader(dst: []u8, size: usize) usize {
         return 2;
     } else {
         // 3-byte header: bits[1:0]=0 (raw), bits[3:2]=3, bits[23:4]=size
-        const val = safe.castTo(u32, (size << 4) | (3 << 2)) catch unreachable; // size bounded by BLOCK_SIZE_MAX
-        dst[0] = @truncate(val);
-        dst[1] = @truncate(val >> 8);
-        dst[2] = @truncate(val >> 16);
+        const val = safe.castTo(u24, (size << 4) | (3 << 2)) catch unreachable; // size bounded by BLOCK_SIZE_MAX
+        std.mem.writeInt(u24, dst[0..3], val, .little);
         return 3;
     }
 }
@@ -578,20 +556,15 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
             const block_data = data[block_start..block_end];
             const is_last = (block_end == data.len);
 
-            if (try encodeBlock(allocator, block_data, repeat_offset)) |block| {
-                defer allocator.free(block.data);
-                writeBlockHeader(frame_buf[pos..], block.data.len, 2, is_last);
-                pos += 3;
-                @memcpy(frame_buf[pos..][0..block.data.len], block.data);
-                pos += block.data.len;
-                repeat_offset = block.repeat_offset;
-            } else {
-                // Raw block
-                writeBlockHeader(frame_buf[pos..], block_data.len, 0, is_last);
-                pos += 3;
-                @memcpy(frame_buf[pos..][0..block_data.len], block_data);
-                pos += block_data.len;
-            }
+            const block = try encodeBlock(allocator, block_data, repeat_offset);
+            defer if (block) |b| allocator.free(b.data);
+            // A compressed block is of type 2, a raw one of type 0.
+            const content = if (block) |b| b.data else block_data;
+            writeBlockHeader(frame_buf[pos..], content.len, if (block != null) 2 else 0, is_last);
+            pos += 3;
+            @memcpy(frame_buf[pos..][0..content.len], content);
+            pos += content.len;
+            if (block) |b| repeat_offset = b.repeat_offset;
 
             block_start = block_end;
         }
@@ -602,43 +575,32 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
 }
 
 fn writeFrameHeader(dst: []u8, content_size: usize) usize {
-    // Frame_Header_Descriptor: Single_Segment=1, no checksum, no dict
-    const fcs = fcsParams(content_size);
-    dst[0] = (@as(u8, fcs.flag) << 6) | 0x20;
-
-    switch (fcs.flag) {
-        0 => {
-            dst[1] = safe.castTo(u8, content_size) catch unreachable; // fcsParams guarantees size <= 255
-            return 2;
-        },
-        1 => {
-            std.mem.writeInt(u16, dst[1..3], safe.castTo(u16, content_size - 256) catch unreachable, .little); // size <= 65791 → val <= 65535
-            return 3;
-        },
-        2 => {
-            std.mem.writeInt(u32, dst[1..5], safe.castTo(u32, content_size) catch unreachable, .little); // size <= maxInt(u32)
-            return 5;
-        },
-        3 => {
-            std.mem.writeInt(u64, dst[1..9], safe.castTo(u64, content_size) catch unreachable, .little); // usize fits in u64
-            return 9;
-        },
+    // Frame_Header_Descriptor: Single_Segment=1, no checksum, no dict; the top two bits are the
+    // Frame_Content_Size_Flag.
+    if (content_size <= 255) {
+        dst[0] = 0x20;
+        dst[1] = safe.castTo(u8, content_size) catch unreachable; // checked above
+        return 2;
     }
-}
-
-fn fcsParams(content_size: usize) struct { flag: u2 } {
-    if (content_size <= 255) return .{ .flag = 0 };
-    if (content_size <= 65791) return .{ .flag = 1 };
-    if (content_size <= std.math.maxInt(u32)) return .{ .flag = 2 };
-    return .{ .flag = 3 };
+    if (content_size <= 65791) {
+        dst[0] = 0x60;
+        std.mem.writeInt(u16, dst[1..3], safe.castTo(u16, content_size - 256) catch unreachable, .little); // 0 to 65535
+        return 3;
+    }
+    if (content_size <= std.math.maxInt(u32)) {
+        dst[0] = 0xa0;
+        std.mem.writeInt(u32, dst[1..5], safe.castTo(u32, content_size) catch unreachable, .little); // checked above
+        return 5;
+    }
+    dst[0] = 0xe0;
+    std.mem.writeInt(u64, dst[1..9], safe.castTo(u64, content_size) catch unreachable, .little); // usize fits in u64
+    return 9;
 }
 
 fn writeBlockHeader(dst: []u8, size: usize, block_type: u2, is_last: bool) void {
     // size <= BLOCK_SIZE_MAX (128KB), size<<3 fits in 21 bits, total fits in u24
     const val: u24 = safe.castTo(u24, (size << 3) | (@as(usize, block_type) << 1) | @intFromBool(is_last)) catch unreachable;
-    dst[0] = @truncate(val);
-    dst[1] = @truncate(val >> 8);
-    dst[2] = @truncate(val >> 16);
+    std.mem.writeInt(u24, dst[0..3], val, .little);
 }
 
 // =========================================================================
@@ -697,74 +659,27 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 // Tests
 // =========================================================================
 
-test "zstd round-trip" {
+test "zstd round-trips, also with a larger declared size" {
     const allocator = std.testing.allocator;
-    const original = "Hello, World! This is a test of zstd compression.";
+    var random: [600]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xdeadbeef);
+    prng.random().bytes(&random); // no matches: a raw block
+    const repetitive = test_util.repeatString(1000, "abcdefgh");
+    // More than one block.
+    const blocks = test_util.repeatString(BLOCK_SIZE_MAX / 16 + 64, "ABCDEFGHIJKLMNOP");
 
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "zstd compress empty data" {
-    const allocator = std.testing.allocator;
-    const original = "";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
-}
-
-test "zstd round-trip repetitive data" {
-    const allocator = std.testing.allocator;
-    const original = test_util.repeatString(1000, "abcdefgh");
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < original.len);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "zstd round-trip small data" {
-    const allocator = std.testing.allocator;
-    const original = "abc";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "zstd round-trip multi-block data" {
-    const allocator = std.testing.allocator;
-    // 256KB > BLOCK_SIZE_MAX (128KB), forces at least 2 blocks
-    const original = test_util.repeatString(256 * 1024 / 16, "ABCDEFGHIJKLMNOP");
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < original.len);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    for ([_][]const u8{ "", "abc", "abcd", "Hello, World! This is a test of zstd compression.", repetitive, blocks, &random }) |original| {
+        const compressed = try compress(allocator, original);
+        defer allocator.free(compressed);
+        // Repeat offsets make the columnar pattern far smaller.
+        if (original.ptr == repetitive.ptr) try std.testing.expect(compressed.len < original.len / 3);
+        if (original.ptr == blocks.ptr) try std.testing.expect(compressed.len < original.len);
+        for ([_]usize{ original.len, original.len + 1 }) |size| {
+            const decompressed = try decompress(allocator, compressed, size);
+            defer allocator.free(decompressed);
+            try std.testing.expectEqualSlices(u8, original, decompressed);
+        }
+    }
 }
 
 test "a zstd block starts with the repeat offset of the block before it" {
@@ -786,76 +701,9 @@ test "a zstd block starts with the repeat offset of the block before it" {
     try std.testing.expect(std.mem.eql(u8, &data, decompressed));
 }
 
-test "zstd round-trip incompressible data" {
-    const allocator = std.testing.allocator;
-    // Pseudo-random bytes that defeat LZ matching — exercises raw block fallback
-    var buf: [4096]u8 = undefined;
-    var x: u32 = 0xDEADBEEF;
-    for (&buf) |*b| {
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        b.* = @truncate(x);
-    }
-
-    const compressed = try compress(allocator, &buf);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, buf.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, &buf, decompressed);
-}
-
-test "zstd round-trip exactly MIN_MATCH bytes" {
-    const allocator = std.testing.allocator;
-    const original = "abcd"; // exactly MIN_MATCH (4) bytes
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "zstd decompress ignores mismatched uncompressed_size hint" {
-    const allocator = std.testing.allocator;
-    const original = "test data";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Wrong size hint is ignored — actual decompressed bytes are returned
-    const result = try decompress(allocator, compressed, original.len + 1);
-    defer allocator.free(result);
-    try std.testing.expectEqualStrings(original, result);
-}
-
 test "zstd decompress rejects empty compressed data" {
     const allocator = std.testing.allocator;
 
     const result = decompress(allocator, "", 100);
     try std.testing.expectError(error.DecompressionError, result);
-}
-
-test "zstd rep offsets improve columnar data compression" {
-    const allocator = std.testing.allocator;
-
-    // Simulate columnar data: repeating 8-byte pattern where rep[0] should fire
-    const original = test_util.repeatString(1000, "abcdefgh");
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Rep offsets should give significantly better compression than raw matches
-    // Without rep offsets, each match emits a full offset (8); with rep offsets,
-    // subsequent matches use off_base=1 which encodes much smaller.
-    try std.testing.expect(compressed.len < original.len / 3);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
 }

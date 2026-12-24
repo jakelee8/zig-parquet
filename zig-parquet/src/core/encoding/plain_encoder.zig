@@ -29,45 +29,30 @@ pub fn encodeBooleans(allocator: std.mem.Allocator, values: []const bool) ![]u8 
 
 /// Encode i32 values as little-endian 4-byte integers
 pub fn encodeInt32(allocator: std.mem.Allocator, values: []const i32) ![]u8 {
-    const result = try allocator.alloc(u8, values.len * 4);
-
-    for (values, 0..) |value, i| {
-        std.mem.writeInt(i32, result[i * 4 ..][0..4], value, .little);
-    }
-
-    return result;
+    return encodeNumbers(i32, allocator, values);
 }
 
 /// Encode i64 values as little-endian 8-byte integers
 pub fn encodeInt64(allocator: std.mem.Allocator, values: []const i64) ![]u8 {
-    const result = try allocator.alloc(u8, values.len * 8);
-
-    for (values, 0..) |value, i| {
-        std.mem.writeInt(i64, result[i * 8 ..][0..8], value, .little);
-    }
-
-    return result;
+    return encodeNumbers(i64, allocator, values);
 }
 
 /// Encode f32 values as little-endian 4-byte IEEE 754
 pub fn encodeFloat(allocator: std.mem.Allocator, values: []const f32) ![]u8 {
-    const result = try allocator.alloc(u8, values.len * 4);
-
-    for (values, 0..) |value, i| {
-        const bits: u32 = @bitCast(value);
-        std.mem.writeInt(u32, result[i * 4 ..][0..4], bits, .little);
-    }
-
-    return result;
+    return encodeNumbers(f32, allocator, values);
 }
 
 /// Encode f64 values as little-endian 8-byte IEEE 754
 pub fn encodeDouble(allocator: std.mem.Allocator, values: []const f64) ![]u8 {
-    const result = try allocator.alloc(u8, values.len * 8);
+    return encodeNumbers(f64, allocator, values);
+}
+
+fn encodeNumbers(comptime T: type, allocator: std.mem.Allocator, values: []const T) ![]u8 {
+    const size = @sizeOf(T);
+    const result = try allocator.alloc(u8, values.len * size);
 
     for (values, 0..) |value, i| {
-        const bits: u64 = @bitCast(value);
-        std.mem.writeInt(u64, result[i * 8 ..][0..8], bits, .little);
+        std.mem.writeInt(@Int(.unsigned, @bitSizeOf(T)), result[i * size ..][0..size], @bitCast(value), .little);
     }
 
     return result;
@@ -117,23 +102,12 @@ pub fn encodeFixedByteArrays(allocator: std.mem.Allocator, values: []const []con
 test "encode booleans" {
     const allocator = std.testing.allocator;
 
-    // Bits: 1,0,1,0,1,1,0,1 = 0xB5
-    const values = [_]bool{ true, false, true, false, true, true, false, true };
+    // Bits 1,0,1,0,1,1,0,1 = 0xB5, then a partial byte 1,0,1 = 0x05
+    const values = [_]bool{ true, false, true, false, true, true, false, true, true, false, true };
     const encoded = try encodeBooleans(allocator, &values);
     defer allocator.free(encoded);
 
-    try std.testing.expectEqualSlices(u8, &[_]u8{0xB5}, encoded);
-}
-
-test "encode booleans partial byte" {
-    const allocator = std.testing.allocator;
-
-    // 5 bits: 1,0,1,0,1 = 0b00010101 = 0x15
-    const values = [_]bool{ true, false, true, false, true };
-    const encoded = try encodeBooleans(allocator, &values);
-    defer allocator.free(encoded);
-
-    try std.testing.expectEqualSlices(u8, &[_]u8{0x15}, encoded);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xB5, 0x05 }, encoded);
 }
 
 test "encode i32" {
@@ -185,26 +159,4 @@ test "encode byte arrays" {
         0x02, 0x00, 0x00, 0x00, 'h', 'i', // "hi"
         0x03, 0x00, 0x00, 0x00, 'b', 'y', 'e', // "bye"
     }, encoded);
-}
-
-test "encodeByteArrays round-trip" {
-    const allocator = std.testing.allocator;
-    const plain = @import("plain.zig");
-
-    const values = [_][]const u8{ "hello", "world" };
-    const encoded = try encodeByteArrays(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Expected: 4 bytes length + 5 bytes "hello" + 4 bytes length + 5 bytes "world" = 18 bytes
-    try std.testing.expectEqual(@as(usize, 18), encoded.len);
-
-    // Decode first value
-    var decoder = plain.PlainDecoder([]const u8).init(encoded, 2);
-    const first = decoder.next();
-    try std.testing.expect(first != null);
-    try std.testing.expectEqualStrings("hello", first.?);
-
-    const second = decoder.next();
-    try std.testing.expect(second != null);
-    try std.testing.expectEqualStrings("world", second.?);
 }

@@ -145,42 +145,18 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     return dst;
 }
 
-test "gzip round-trip" {
+test "gzip round-trips" {
     const allocator = std.testing.allocator;
+    for ([_][]const u8{ "", "Hello, World! This is a test of gzip compression." }) |original| {
+        const compressed = try compress(allocator, original);
+        defer allocator.free(compressed);
+        // Empty data still has a member.
+        try std.testing.expect(compressed.len > 0);
 
-    const original = "Hello, World! This is a test of gzip compression.";
-
-    // Compress
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Verify gzip magic bytes (0x1f, 0x8b)
-    try std.testing.expectEqual(@as(u8, 0x1f), compressed[0]);
-    try std.testing.expectEqual(@as(u8, 0x8b), compressed[1]);
-
-    // Decompress
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    // Verify
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "gzip compress empty data" {
-    const allocator = std.testing.allocator;
-
-    const original = "";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Gzip header is still present even for empty data
-    try std.testing.expect(compressed.len > 0);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
+        const decompressed = try decompress(allocator, compressed, original.len);
+        defer allocator.free(decompressed);
+        try std.testing.expectEqualStrings(original, decompressed);
+    }
 }
 
 test "gzip concatenated streams" {

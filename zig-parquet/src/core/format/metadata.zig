@@ -1,7 +1,6 @@
 //! File metadata - the root structure in the Parquet footer
 
 const std = @import("std");
-const safe = @import("../safe.zig");
 const thrift = @import("../thrift/mod.zig");
 const schema_mod = @import("schema.zig");
 const row_group_mod = @import("row_group.zig");
@@ -55,31 +54,10 @@ pub const FileMetaData = struct {
         while (try reader.readFieldHeader()) |field| {
             switch (field.field_id) {
                 1 => meta.version = try reader.readI32(),
-                2 => {
-                    const list_header = try reader.readListHeader();
-                    var schema_list = try allocator.alloc(SchemaElement, list_header.size);
-                    for (0..list_header.size) |i| {
-                        schema_list[i] = try SchemaElement.parse(allocator, reader);
-                    }
-                    meta.schema = schema_list;
-                },
+                2 => meta.schema = try parseStructs(SchemaElement, allocator, reader),
                 3 => meta.num_rows = try reader.readI64(),
-                4 => {
-                    const list_header = try reader.readListHeader();
-                    var row_groups_list = try allocator.alloc(RowGroup, list_header.size);
-                    for (0..list_header.size) |i| {
-                        row_groups_list[i] = try RowGroup.parse(allocator, reader);
-                    }
-                    meta.row_groups = row_groups_list;
-                },
-                5 => {
-                    const list_header = try reader.readListHeader();
-                    var kvs = try allocator.alloc(KeyValue, list_header.size);
-                    for (0..list_header.size) |i| {
-                        kvs[i] = try KeyValue.parse(allocator, reader);
-                    }
-                    meta.key_value_metadata = kvs;
-                },
+                4 => meta.row_groups = try parseStructs(RowGroup, allocator, reader),
+                5 => meta.key_value_metadata = try parseStructs(KeyValue, allocator, reader),
                 6 => meta.created_by = try allocator.dupe(u8, try reader.readString()),
                 7 => {
                     const list_header = try reader.readListHeader();
@@ -94,40 +72,40 @@ pub const FileMetaData = struct {
         return meta;
     }
 
+    /// Reads a list of structs.
+    fn parseStructs(comptime T: type, allocator: std.mem.Allocator, reader: *thrift.CompactReader) ![]T {
+        const list_header = try reader.readListHeader();
+        const list = try allocator.alloc(T, list_header.size);
+        for (list) |*item| item.* = try T.parse(allocator, reader);
+        return list;
+    }
+
     /// Serialize to Thrift Compact Protocol
     pub fn serialize(self: *const Self, writer: *thrift.CompactWriter) !void {
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .i32);
-        try writer.writeI32(self.version);
+        try writer.writeI32Field(1, self.version);
 
-        try writer.writeFieldHeader(2, .list);
-        try writer.writeListHeader(.struct_, safe.castTo(u32, self.schema.len) catch return error.IntegerOverflow);
+        try writer.writeListField(2, .struct_, self.schema.len);
         for (self.schema) |*elem| {
             try elem.serialize(writer);
         }
 
-        try writer.writeFieldHeader(3, .i64);
-        try writer.writeI64(self.num_rows);
+        try writer.writeI64Field(3, self.num_rows);
 
-        try writer.writeFieldHeader(4, .list);
-        try writer.writeListHeader(.struct_, safe.castTo(u32, self.row_groups.len) catch return error.IntegerOverflow);
+        try writer.writeListField(4, .struct_, self.row_groups.len);
         for (self.row_groups) |*rg| {
             try rg.serialize(writer);
         }
 
         if (self.key_value_metadata) |kvs| {
-            try writer.writeFieldHeader(5, .list);
-            try writer.writeListHeader(.struct_, safe.castTo(u32, kvs.len) catch return error.IntegerOverflow);
+            try writer.writeListField(5, .struct_, kvs.len);
             for (kvs) |*kv| {
                 try kv.serialize(writer);
             }
         }
 
-        if (self.created_by) |cb| {
-            try writer.writeFieldHeader(6, .binary);
-            try writer.writeString(cb);
-        }
+        if (self.created_by) |cb| try writer.writeBinaryField(6, cb);
 
         // Field 7, column_orders: one entry for each leaf column in schema order. Readers need it
         // to use min and max values.
@@ -145,8 +123,7 @@ pub const FileMetaData = struct {
                 }
             },
             .listed => |list| {
-                try writer.writeFieldHeader(7, .list);
-                try writer.writeListHeader(.struct_, safe.castTo(u32, list.len) catch return error.IntegerOverflow);
+                try writer.writeListField(7, .struct_, list.len);
                 for (list) |order| try serializeColumnOrder(writer, order);
             },
         }

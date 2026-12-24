@@ -74,33 +74,14 @@ pub fn getUncompressedLength(compressed: []const u8) ?usize {
     return result;
 }
 
-test "snappy round-trip" {
+test "snappy round-trips" {
     const allocator = std.testing.allocator;
+    for ([_][]const u8{ "", "Hello, World! This is a test of snappy compression." }) |original| {
+        const compressed = try compress(allocator, original);
+        defer allocator.free(compressed);
 
-    const original = "Hello, World! This is a test of snappy compression.";
-
-    // Compress
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Decompress
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    // Verify
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "snappy compress empty data" {
-    const allocator = std.testing.allocator;
-
-    const original = "";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
+        const decompressed = try decompress(allocator, compressed, original.len);
+        defer allocator.free(decompressed);
+        try std.testing.expectEqualStrings(original, decompressed);
+    }
 }

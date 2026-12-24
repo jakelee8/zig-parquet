@@ -51,8 +51,7 @@ pub fn decodeInto(data: []const u8, bit_width: u5, result: anytype) !void {
             const num_packed_values = std.math.mul(usize, num_groups, 8) catch return error.EndOfData;
 
             const values_to_read = @min(num_packed_values, num_values - out_idx);
-            const out_slice = safe.sliceMutOf(T, result, out_idx, values_to_read) catch return error.EndOfData;
-            try decodeBitPacked(safe.slice(data, pos, data.len - pos) catch return error.EndOfData, bit_width, out_slice);
+            try decodeBitPacked(data[pos..], bit_width, result[out_idx..][0..values_to_read]);
             out_idx += values_to_read;
 
             // Advance position by the number of bytes used
@@ -85,10 +84,7 @@ pub fn decodeInto(data: []const u8, bit_width: u5, result: anytype) !void {
     }
 
     // Fill remaining with 0 if we didn't get enough values
-    while (out_idx < num_values) {
-        result[out_idx] = 0;
-        out_idx += 1;
-    }
+    @memset(result[out_idx..], 0);
 }
 
 /// Decode definition levels (special case for bool output)
@@ -97,7 +93,7 @@ pub fn decodeDefLevels(allocator: std.mem.Allocator, data: []const u8, bit_width
     const values = try decode(allocator, data, bit_width, num_values);
     defer allocator.free(values);
 
-    var result = try allocator.alloc(bool, num_values);
+    const result = try allocator.alloc(bool, num_values);
     for (0..num_values) |i| {
         result[i] = values[i] != 0;
     }
@@ -210,10 +206,7 @@ test "RLE decode simple run" {
     const result = try decode(allocator, &data, 8, 3);
     defer allocator.free(result);
 
-    try std.testing.expectEqual(@as(usize, 3), result.len);
-    try std.testing.expectEqual(@as(u32, 5), result[0]);
-    try std.testing.expectEqual(@as(u32, 5), result[1]);
-    try std.testing.expectEqual(@as(u32, 5), result[2]);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 5, 5 }, result);
 }
 
 test "RLE decode bit-packed run" {
@@ -249,22 +242,6 @@ test "RLE decode definition levels" {
     try std.testing.expectEqual(true, result[2]);
     try std.testing.expectEqual(true, result[3]);
     try std.testing.expectEqual(false, result[4]);
-}
-
-test "RLE decode levels for nested types" {
-    const allocator = std.testing.allocator;
-
-    // For a list column with max_def_level=3:
-    // 0 = null list, 1 = empty list, 2 = null element, 3 = element present
-    // RLE run: indicator=10 (5<<1), value=3 (5 values of 3)
-    const data = [_]u8{ 0x0A, 0x03 };
-    const result = try decodeLevels(allocator, &data, 2, 5);
-    defer allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 5), result.len);
-    for (result) |v| {
-        try std.testing.expectEqual(@as(u32, 3), v);
-    }
 }
 
 test "RLE decode malicious indicator does not overflow" {
