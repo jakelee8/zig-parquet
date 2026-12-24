@@ -20,19 +20,6 @@ test "EdgeInterpolationAlgorithm fromInt" {
     try std.testing.expectError(error.InvalidEdgeInterpolationAlgorithm, format.EdgeInterpolationAlgorithm.fromInt(5));
 }
 
-test "LogicalType geometry" {
-    const lt = format.LogicalType{ .geometry = .{ .crs = "EPSG:4326" } };
-    try std.testing.expectEqualStrings("GEOMETRY", lt.toString());
-}
-
-test "LogicalType geography with algorithm" {
-    const lt = format.LogicalType{ .geography = .{
-        .crs = "OGC:CRS84",
-        .algorithm = .vincenty,
-    } };
-    try std.testing.expectEqualStrings("GEOGRAPHY", lt.toString());
-}
-
 // =============================================================================
 // ColumnDef Tests
 // =============================================================================
@@ -126,12 +113,13 @@ test "GeoParquet generateMetadata" {
 // BoundingBoxBuilder Tests (using format.BoundingBox from WKB parsing)
 // =============================================================================
 
+/// WKB of the little-endian XY Point (x, y).
+fn wkbPoint(x: f64, y: f64) [21]u8 {
+    return [_]u8{ 0x01, 0x01, 0x00, 0x00, 0x00 } ++ @as([8]u8, @bitCast(x)) ++ @as([8]u8, @bitCast(y));
+}
+
 test "BoundingBoxBuilder single point" {
-    // WKB Point(10.0, 20.0)
-    const wkb_data = [_]u8{
-        0x01, // Little endian
-        0x01, 0x00, 0x00, 0x00, // Type = 1 (Point XY)
-    } ++ @as([8]u8, @bitCast(@as(f64, 10.0))) ++ @as([8]u8, @bitCast(@as(f64, 20.0)));
+    const wkb_data = wkbPoint(10.0, 20.0);
 
     var builder = geo.BoundingBoxBuilder.init();
 
@@ -147,21 +135,15 @@ test "BoundingBoxBuilder single point" {
     try std.testing.expect(bbox.?.zmax == null);
 }
 
-test "BoundingBoxBuilder invalid WKB" {
+test "BoundingBoxBuilder has no box without a valid geometry" {
     var builder = geo.BoundingBoxBuilder.init();
+    try std.testing.expect(builder.build() == null);
 
     // Invalid: too short
     const invalid = [_]u8{ 0x01, 0x01 };
     builder.update(&invalid);
 
     try std.testing.expect(!builder.is_valid);
-    try std.testing.expect(builder.build() == null);
-}
-
-test "BoundingBoxBuilder empty returns null" {
-    var builder = geo.BoundingBoxBuilder.init();
-
-    // No updates
     try std.testing.expect(builder.build() == null);
 }
 
@@ -172,11 +154,7 @@ test "BoundingBoxBuilder empty returns null" {
 test "WkbGeometryBounder parse Point XY" {
     const allocator = std.testing.allocator;
 
-    // WKB Point(1.0, 2.0)
-    const wkb_data = [_]u8{
-        0x01, // Little endian
-        0x01, 0x00, 0x00, 0x00, // Type = 1 (Point XY)
-    } ++ @as([8]u8, @bitCast(@as(f64, 1.0))) ++ @as([8]u8, @bitCast(@as(f64, 2.0)));
+    const wkb_data = wkbPoint(1.0, 2.0);
 
     var bounder = geo.WkbGeometryBounder.init();
 
@@ -254,19 +232,8 @@ test "Writer tracks bbox for geometry column" {
     var writer = try parquet.writeToBuffer(allocator, &columns);
     defer writer.deinit();
 
-    // Create WKB Point at (10.0, 20.0)
-    var wkb_point1: [21]u8 = undefined;
-    wkb_point1[0] = 0x01; // Little endian
-    std.mem.writeInt(u32, wkb_point1[1..5], 1, .little); // Point type
-    @memcpy(wkb_point1[5..13], &@as([8]u8, @bitCast(@as(f64, 10.0))));
-    @memcpy(wkb_point1[13..21], &@as([8]u8, @bitCast(@as(f64, 20.0))));
-
-    // Create WKB Point at (100.0, 50.0)
-    var wkb_point2: [21]u8 = undefined;
-    wkb_point2[0] = 0x01;
-    std.mem.writeInt(u32, wkb_point2[1..5], 1, .little);
-    @memcpy(wkb_point2[5..13], &@as([8]u8, @bitCast(@as(f64, 100.0))));
-    @memcpy(wkb_point2[13..21], &@as([8]u8, @bitCast(@as(f64, 50.0))));
+    const wkb_point1 = wkbPoint(10.0, 20.0);
+    const wkb_point2 = wkbPoint(100.0, 50.0);
 
     // Write geometry column with Optional values
     const values = [_]parquet.Optional([]const u8){

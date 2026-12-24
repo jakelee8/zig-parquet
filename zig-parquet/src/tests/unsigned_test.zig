@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
+const helpers = @import("write_helpers.zig");
 const arrow = @import("../core/arrow.zig");
 const arrow_batch = @import("../core/arrow_batch.zig");
 const api_writer = @import("../api/zig/writer.zig");
@@ -90,10 +91,7 @@ fn expectUnsignedFile(file: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer helpers.freeRows(rows);
     for (rows, 0..) |row, r| for (try rowValues(arena.allocator(), r), row.values) |want, got| {
         try std.testing.expectEqualDeep(want, got);
     };
@@ -218,16 +216,10 @@ test "unsigned Arrow values are stored as numbers in columns that are not unsign
                 continue;
             }
             try result;
-            try writer.close();
-            const file = try writer.toOwnedSlice();
-            defer allocator.free(file);
-            var reader = try api_reader.openBufferDynamic(allocator, file, .{});
-            defer reader.deinit();
-            const rows = try reader.readAllRows(0);
-            defer {
-                for (rows) |row| row.deinit();
-                allocator.free(rows);
-            }
+            var written = try helpers.closeAndOpen(&writer);
+            defer written.deinit();
+            const rows = try written.reader.readAllRows(0);
+            defer helpers.freeRows(rows);
             const got = if (shape == 0) rows[1].values[0] else rows[0].values[0].list_val[1];
             const number: i64 = if (got == .int32_val) got.int32_val else got.int64_val;
             try std.testing.expectEqual(@as(i64, @intCast(case.large)), number);
@@ -248,12 +240,9 @@ test "the bounds of a float column follow the format's rules for zero and NaN" {
             try writer.setDouble(0, v);
             try writer.addRow();
         }
-        try writer.close();
-        const file = try writer.toOwnedSlice();
-        defer allocator.free(file);
-        var reader = try api_reader.openBufferDynamic(allocator, file, .{});
-        defer reader.deinit();
-        const chunk = reader.metadata.row_groups[0].columns[0];
+        var written = try helpers.closeAndOpen(&writer);
+        defer written.deinit();
+        const chunk = written.reader.metadata.row_groups[0].columns[0];
         try std.testing.expect(chunk.offset_index_offset != null);
         // The second page of the second case holds only NaN.
         try std.testing.expectEqual(case == 0, chunk.column_index_offset != null);
