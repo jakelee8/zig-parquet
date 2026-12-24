@@ -535,14 +535,9 @@ test "a raised max_page_size reads a DELTA_BYTE_ARRAY page of more than 256 MiB 
 
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
-    // Batches of one row: the page is decoded whole, and its values are not copied again.
-    var refused = try reader.columnBatches(.{ .batch_rows = 1 });
-    defer refused.deinit();
-    try testing.expectError(error.AllocationLimitExceeded, refused.next());
-    var batches = try reader.columnBatches(.{ .batch_rows = 1, .limits = .{ .max_page_size = 257 << 20 } });
-    defer batches.deinit();
-    var batch = (try batches.next()).?;
-    batch.deinit();
+    try testing.expectError(error.AllocationLimitExceeded, reader.readColumns(0, .{}));
+    var result = try reader.readColumns(0, .{ .limits = .{ .max_page_size = 257 << 20 } });
+    result.deinit();
 }
 
 test "a V2 page header is read as it was written" {
