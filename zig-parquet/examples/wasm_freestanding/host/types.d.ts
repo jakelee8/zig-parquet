@@ -278,7 +278,10 @@ export interface ParquetFreestandingExports {
   /** Set a bytes/string column value. Data is copied internally. */
   zp_row_writer_set_bytes(handle_id: HandleId, col_index: number, data_ptr: number, len: number): StatusCode;
 
-  /** Commit the current row. Unset columns default to null. */
+  /**
+   * Commit the current row. Unset columns default to null, which is an error for a nested
+   * column whose schema is not optional.
+   */
   zp_row_writer_add_row(handle_id: HandleId): StatusCode;
 
   /** Write buffered rows as a row group. */

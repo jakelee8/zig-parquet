@@ -1049,7 +1049,8 @@ int zp_row_writer_end_map_entry(zp_row_writer_t handle, int col_index);
 int zp_row_writer_end_map(zp_row_writer_t handle, int col_index);
 
 /**
- * Commit the current row to the buffer. Unset columns default to null.
+ * Commit the current row to the buffer. Unset columns default to null, which
+ * is an error for a nested column whose schema is not optional.
  * Must be called after begin().
  * An error means that the row was not added and stays current, so the call can
  * be repeated.

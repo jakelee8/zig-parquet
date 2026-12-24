@@ -40,7 +40,8 @@ All notable changes to this project will be documented in this file.
 - A column write of the typed `Writer` that failed could be followed by one that succeeded and left wrong data: a retried column read back values of the failed write, and a column refused for its row count could not be written again. Every operation of both writers now takes effect whole or not at all, and can be repeated. After a write that the output refused, every later write returns `error.WriteError`.
 - `writeRowGroupFromArrow` and `zp_writer_write_row_group` write the batch whole or not at all. Before, a batch with an error in a later column kept the earlier ones, and the corrected batch was refused with `ColumnAlreadyWritten`.
 - Arrow batches with nested columns return `error.OutOfMemory` and `error.IntegerOverflow` for these causes; both were `error.TypeMismatch`.
-- In Arrow batches, a value under a null struct that is out of range no longer fails the write, and a null map key is refused; the bytes under it were written as the key.
+- In Arrow batches, a value that no row holds, such as one under a null struct or list, no longer fails the write when it is out of range. A null map key is refused; the bytes under it were written as the key.
+- In Arrow batches, the children of a struct are matched to the fields of its schema by name, one child for each field, and any other struct returns `error.TypeMismatch`. Before, a struct with nested fields dropped a child without a field and wrote a field without a child as null, and a struct without nested fields took its children by position, also under other names.
 - `Writer.close` after a write that the output refused returns `error.WriteError`, not `error.ColumnNotWritten`.
 - An allocation failure could leave the `geo` metadata or the properties of a column path out of the file without an error.
 - A nested struct without fields was written to a file that could not be read; it is refused.
@@ -64,6 +65,7 @@ All notable changes to this project will be documented in this file.
 - `zp_row_reader_open_file` leaked an allocation when the file could not be opened.
 
 ### Security
+- Arrow batches with an array of the null type in a nested column, or with a list whose unused elements have no buffers, crashed the writer; the first is an error and the second is written.
 - Memory errors: the C and WASM row readers freed uninitialised column names; the C codecs freed the output twice on corrupt data (`c-only` and `c-<codec>` builds); the WASM row readers freed the callback adapter twice when an open failed; the Arrow list and map writers freed unset rows after a value out of range; `PageIterator` freed page statistics twice; Arrow export could describe more data than a buffer holds.
 - Panics and stack overflows: RLE runs of bit widths 25 to 31, damaged brotli data, nested LIST schemas, nested WKB collections, and malformed footers in `pqi`.
 - Allocations and time: row counts, batch lists, string dictionaries, page index blobs and schema child counts are checked against the data; Thrift lists of the `stop` type are rejected.

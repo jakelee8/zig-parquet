@@ -238,6 +238,138 @@ test "a struct array needs every field, and hidden values under a null struct ar
     try testing.expectEqual(5, fields[1].value.int32_val);
 }
 
+/// Writes one array as the one column `def`, and returns its rows, printed.
+fn written(arena: std.mem.Allocator, def: ColumnDef, arr: ArrowArray, schema: ArrowSchema) ![]const u8 {
+    var writer = try parquet.writeToBuffer(testing.allocator, &.{def});
+    defer writer.deinit();
+    try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{arr}, &.{schema});
+    return rowsOf(arena, &writer);
+}
+
+test "the children of a struct are matched to its fields by name, one for each" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const int: SchemaNode = .{ .int32 = .{} };
+    const nullable: SchemaNode = .{ .optional = &int };
+    const node: SchemaNode = .{ .struct_ = .{ .fields = &.{ .{ .name = "a", .node = &nullable }, .{ .name = "b", .node = &nullable } } } };
+    const list: SchemaNode = .{ .list = &node };
+    const flat: ColumnDef = .{ .name = "s", .type_ = .int32, .is_struct = true, .struct_fields = &.{
+        .{ .name = "a", .type_ = .int32, .optional = true },
+        .{ .name = "b", .type_ = .int32, .optional = true },
+    } };
+
+    var first = [_]i32{ 1, 2 };
+    var second = [_]i32{ 7, 8 };
+    var first_buffers = [_]?*anyopaque{ null, &first };
+    var second_buffers = [_]?*anyopaque{ null, &second };
+    var first_array = array(2, &first_buffers, &.{});
+    var second_array = array(2, &second_buffers, &.{});
+    var no_validity = [_]?*anyopaque{null};
+    var a_schema = schemaOf("i", "a", &.{});
+    var b_schema = schemaOf("i", "b", &.{});
+    var c_schema = schemaOf("i", "c", &.{});
+    var children = [_]*ArrowArray{ &first_array, &second_array, &second_array };
+    var in_order = [_]*ArrowSchema{ &a_schema, &b_schema, &c_schema };
+    var swapped_arrays = [_]*ArrowArray{ &second_array, &first_array };
+    var swapped = [_]*ArrowSchema{ &b_schema, &a_schema };
+    var misnamed = [_]*ArrowSchema{ &a_schema, &c_schema };
+    var offsets = [_]i32{ 0, 1, 2 };
+    var list_buffers = [_]?*anyopaque{ null, &offsets };
+
+    for ([_]ColumnDef{ flat, ColumnDef.fromNode("s", &node), ColumnDef.fromNode("s", &list) }, 0..) |def, shape| {
+        const Case = struct { arrays: []*ArrowArray, schemas: []*ArrowSchema, fits: bool };
+        var want: ?[]const u8 = null;
+        for ([_]Case{
+            .{ .arrays = children[0..2], .schemas = in_order[0..2], .fits = true },
+            .{ .arrays = &swapped_arrays, .schemas = &swapped, .fits = true },
+            .{ .arrays = children[0..2], .schemas = &misnamed, .fits = false },
+            .{ .arrays = children[0..1], .schemas = in_order[0..1], .fits = false },
+            .{ .arrays = &children, .schemas = &in_order, .fits = false },
+        }) |case| {
+            var struct_array = array(2, &no_validity, case.arrays);
+            var struct_schema = schemaOf("+s", "s", case.schemas);
+            var list_children = [_]*ArrowArray{&struct_array};
+            var list_schemas = [_]*ArrowSchema{&struct_schema};
+            const got = if (shape == 2)
+                written(a, def, array(2, &list_buffers, &list_children), schemaOf("+l", "s", &list_schemas))
+            else
+                written(a, def, struct_array, struct_schema);
+            if (!case.fits) {
+                try testing.expectError(error.TypeMismatch, got);
+            } else if (want) |rows| {
+                try testing.expectEqualStrings(rows, try got);
+            } else want = try got;
+        }
+    }
+}
+
+test "only the elements that a list addresses are read" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const int: SchemaNode = .{ .int32 = .{} };
+    const list: SchemaNode = .{ .list = &int };
+    const optional: SchemaNode = .{ .optional = &list };
+    const flat: ColumnDef = .{ .name = "l", .type_ = .int32, .optional = true, .is_list = true };
+    const node = ColumnDef.fromNode("l", &optional);
+
+    // Values that fit INT32 lie between ones that do not.
+    const big = 1 << 100;
+    var decimals = [_]i128{ big, 5, 6, big, 7, big };
+    var decimal_buffers = [_]?*anyopaque{ null, &decimals };
+    var elements = array(decimals.len, &decimal_buffers, &.{});
+    var children = [_]*ArrowArray{&elements};
+    var element_schema = schemaOf("d:9,0", "element", &.{});
+    var schemas = [_]*ArrowSchema{&element_schema};
+    const schema = schemaOf("+l", "l", &schemas);
+    // The lists [big], [5, 6], null over big, [7] and [big]; the slice holds the middle three.
+    var offsets = [_]i32{ 0, 1, 3, 4, 5, 6 };
+    var valid: u8 = 0b11011;
+    var buffers = [_]?*anyopaque{ &valid, &offsets };
+    var lists = array(3, &buffers, &children);
+    lists.offset = 1;
+    const want = try written(a, flat, lists, schema);
+    try testing.expectEqualStrings(want, try written(a, node, lists, schema));
+    try testing.expect(std.mem.indexOf(u8, want, "7") != null);
+    lists.length = 4;
+    for ([_]ColumnDef{ flat, node }) |def| try testing.expectError(error.IntegerOverflow, written(a, def, lists, schema));
+
+    // Elements that no list addresses need no buffers, and neither does an array without rows.
+    var no_buffers = [_]?*anyopaque{ null, null };
+    elements = array(3, &no_buffers, &.{});
+    var element_int = schemaOf("i", "element", &.{});
+    schemas[0] = &element_int;
+    var empty_offsets = [_]i32{ 3, 3, 3 };
+    buffers = .{ null, &empty_offsets };
+    lists = array(2, &buffers, &children);
+    const empty = try written(a, flat, lists, schema);
+    try testing.expectEqualStrings(empty, try written(a, node, lists, schema));
+    for ([_]ColumnDef{ flat, node }) |def| {
+        try testing.expectEqualStrings("", try written(a, def, array(0, &no_buffers, &children), schema));
+        // The same elements in use.
+        empty_offsets = .{ 0, 1, 3 };
+        try testing.expectError(error.TypeMismatch, written(a, def, lists, schema));
+        empty_offsets = .{ 3, 3, 3 };
+    }
+}
+
+test "an array of the null type is refused in every place" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const int: SchemaNode = .{ .int32 = .{} };
+    const nullable: SchemaNode = .{ .optional = &int };
+    const list: SchemaNode = .{ .list = &nullable };
+    const node: SchemaNode = .{ .struct_ = .{ .fields = &.{.{ .name = "a", .node = &list }} } };
+    var nulls = array(2, &.{}, &.{});
+    var null_schema = schemaOf("n", "a", &.{});
+    var children = [_]*ArrowArray{&nulls};
+    var schemas = [_]*ArrowSchema{&null_schema};
+    var no_validity = [_]?*anyopaque{null};
+    try testing.expectError(error.TypeMismatch, written(arena.allocator(), ColumnDef.fromNode("s", &node), array(2, &no_validity, &children), schemaOf("+s", "s", &schemas)));
+    try testing.expectError(error.TypeMismatch, written(arena.allocator(), .{ .name = "a", .type_ = .int32, .optional = true }, nulls, null_schema));
+}
+
 test "a map array has no null key" {
     const columns = [_]ColumnDef{.{ .name = "m", .type_ = .int32, .is_map = true, .map_value_type = .boolean }};
     var keys = [_]i32{ 1, 2 };

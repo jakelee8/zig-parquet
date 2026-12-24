@@ -478,10 +478,10 @@ SDKs that want to isolate per-column failures should issue separate `zp_reader_r
 
 Row group writes are **not atomic** at the transport level. The writer emits column data incrementally — if a transport error occurs mid-write, the output stream contains a partial row group and is not a valid Parquet file.
 
-Data errors (encoding failure, type mismatch) are detected **before** writing to the output stream, because encoding happens in memory before the encoded bytes are emitted. This means:
+A data error (type mismatch, a null in a required column) can come after the bytes of earlier columns were emitted. The footer then has none of the batch's columns, and the emitted bytes stay in the file, unused. This means:
 
 - **Transport errors** (`ZP_ERROR_IO`): output stream is corrupted. Close the handle. Do not retry on the same stream.
-- **Data errors** (`ZP_ERROR_INVALID_DATA`, `ZP_ERROR_INVALID_ARGUMENT`): nothing was written. Handle is valid. Caller can fix the data and retry.
+- **Data errors** (`ZP_ERROR_INVALID_DATA`, `ZP_ERROR_INVALID_ARGUMENT`, `ZP_ERROR_SCHEMA`): the file holds nothing of the batch. Handle is valid. Caller can fix the data and retry.
 
 SDKs should document this distinction. A Python SDK might raise `ParquetIOError` (fatal, close writer) vs `ParquetDataError` (fixable, retry).
 
