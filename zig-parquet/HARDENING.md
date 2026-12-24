@@ -72,7 +72,7 @@ A V2 page whose uncompressed size is below its level sections returns `EndOfData
 
 A count from the file sizes an allocation only after a check against the data:
 
-- **Rows** (`src/core/dynamic_reader.zig`, `src/core/arrow_batch.zig`): the row block is allocated once a decoded column has the row group's row count, and batch lists grow with the rows decoded. In the row API, `readColumns` and batches with `read_ahead`, a column with another number of rows returns `InvalidRowCount`, also when the footer claims none.
+- **Rows** (`src/core/dynamic_reader.zig`, `src/core/arrow_batch/row_group.zig`, `src/core/arrow_batch/batch_reader.zig`): the row block is allocated once a decoded column has the row group's row count, and batch lists grow with the rows decoded. In the row API, `readColumns` and batches with `read_ahead`, a column with another number of rows returns `InvalidRowCount`, also when the footer claims none.
 - **Decoded entries** (`src/core/leaf_decoder.zig`): run-length levels and dictionary indices expand without bound, so `AllocationLimits.max_decoded_size` limits the decoded bytes held for a column and `max_row_values` the values (rows times columns, without the elements inside nested values) of a row read. Both return `AllocationLimitExceeded`. No limit covers the decoded bytes of all columns of a read together.
 - **Schema children** (`format.topLevelIndices`, `src/core/schema_tree.zig`, `src/core/schema.zig`): a child count above the elements left returns `InvalidSchema`, and each recursion has a depth limit.
 - **Page sizes** (`src/core/leaf_decoder.zig`): `max_page_size` limits every page, data or dictionary, compressed or not, before it is decompressed. A page stored uncompressed counts with its body when the header declares less.

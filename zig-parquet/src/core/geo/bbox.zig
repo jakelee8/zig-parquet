@@ -93,31 +93,6 @@ pub const BoundingBoxBuilder = struct {
     }
 };
 
-// =============================================================================
-// Tests
-// =============================================================================
-
-test "BoundingBoxBuilder single point" {
-    // WKB Point(10.0, 20.0)
-    const wkb_data = [_]u8{
-        0x01, // Little endian
-        0x01, 0x00, 0x00, 0x00, // Type = 1 (Point XY)
-    } ++ @as([8]u8, @bitCast(@as(f64, 10.0))) ++ @as([8]u8, @bitCast(@as(f64, 20.0)));
-
-    var builder = BoundingBoxBuilder.init();
-
-    builder.update(&wkb_data);
-
-    const bbox = builder.build();
-    try std.testing.expect(bbox != null);
-    try std.testing.expectApproxEqAbs(@as(f64, 10.0), bbox.?.xmin, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 10.0), bbox.?.xmax, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 20.0), bbox.?.ymin, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 20.0), bbox.?.ymax, 0.0001);
-    try std.testing.expect(bbox.?.zmin == null);
-    try std.testing.expect(bbox.?.zmax == null);
-}
-
 test "BoundingBoxBuilder multiple points" {
     var builder = BoundingBoxBuilder.init();
 
@@ -135,6 +110,9 @@ test "BoundingBoxBuilder multiple points" {
     try std.testing.expectApproxEqAbs(@as(f64, 100.0), bbox.?.xmax, 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 0.0), bbox.?.ymin, 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 50.0), bbox.?.ymax, 0.0001);
+    // XY points give no Z bounds.
+    try std.testing.expect(bbox.?.zmin == null);
+    try std.testing.expect(bbox.?.zmax == null);
 }
 
 test "BoundingBoxBuilder invalid WKB" {
