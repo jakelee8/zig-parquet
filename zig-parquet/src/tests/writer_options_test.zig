@@ -250,3 +250,70 @@ test "writer options: value_encoding applies to the leaves of list, struct and m
     for (chunks[0..3]) |chunk| try expectEncoding(chunk, .delta_binary_packed);
     for (chunks[3..]) |chunk| try expectEncoding(chunk, .rle_dictionary);
 }
+
+const Properties = parquet.internals.writer.ColumnProperties;
+
+test "writer options: the most specific properties decide whether there is a dictionary" {
+    const Case = struct { setting: format.Encoding = .plain, column: Properties = .{}, path: Properties = .{}, want: format.Encoding };
+    const cases = [_]Case{
+        .{ .setting = .rle_dictionary, .column = .{ .use_dictionary = false }, .want = .plain },
+        .{ .column = .{ .encoding = .rle_dictionary }, .path = .{ .use_dictionary = false }, .want = .plain },
+        .{ .column = .{ .encoding = .plain }, .path = .{ .use_dictionary = true }, .want = .rle_dictionary },
+        // Without a dictionary, the column's encoding still holds.
+        .{ .column = .{ .encoding = .delta_binary_packed }, .path = .{ .use_dictionary = false }, .want = .delta_binary_packed },
+        .{ .column = .{ .use_dictionary = true }, .path = .{ .encoding = .plain }, .want = .plain },
+        // Within one set of properties, the encoding decides.
+        .{ .column = .{ .encoding = .rle_dictionary, .use_dictionary = false }, .want = .rle_dictionary },
+        .{ .column = .{ .encoding = .plain, .use_dictionary = true }, .want = .plain },
+    };
+    const allocator = std.testing.allocator;
+    for (cases) |case| {
+        var writer = try parquet.createBufferDynamic(allocator);
+        defer writer.deinit();
+        try writer.setIntEncoding(case.setting);
+        try writer.addColumn("a", .int32, case.column);
+        try writer.setPathProperties("a", case.path);
+        try writer.begin();
+        try writer.setInt32(0, 1);
+        try writer.addRow();
+        try writer.close();
+        const bytes = try writer.toOwnedSlice();
+        defer allocator.free(bytes);
+        var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+        defer reader.deinit();
+        const chunk = reader.metadata.row_groups[0].columns[0];
+        try expectEncoding(chunk, case.want);
+        try std.testing.expectEqual(case.want == .rle_dictionary, chunk.meta_data.?.dictionary_page_offset != null);
+    }
+}
+
+test "writer options: a dictionary beyond its limit gives way to the int and float encodings" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.createBufferDynamic(allocator);
+    defer writer.deinit();
+    try writer.setIntEncoding(.delta_binary_packed);
+    try writer.setFloatEncoding(.byte_stream_split);
+    writer.setDictionarySizeLimit(8);
+    try writer.addColumn("int", .int32, .{});
+    try writer.addColumn("float", .float_, .{});
+    try writer.addColumnNested("nested_int", try writer.allocSchemaNode(.{ .int32 = .{} }), .{});
+    try writer.addColumnNested("nested_float", try writer.allocSchemaNode(.{ .float = .{} }), .{});
+    try writer.begin();
+    for (0..10) |i| {
+        const number: i32 = @intCast(i);
+        try writer.setInt32(0, number);
+        try writer.setFloat(1, @floatFromInt(i));
+        try writer.setValue(2, .{ .int32_val = number });
+        try writer.setValue(3, .{ .float_val = @floatFromInt(i) });
+        try writer.addRow();
+    }
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+    defer reader.deinit();
+    for (reader.metadata.row_groups[0].columns, 0..) |chunk, i| {
+        try expectEncoding(chunk, if (i % 2 == 0) .delta_binary_packed else .byte_stream_split);
+        try std.testing.expectEqual(null, chunk.meta_data.?.dictionary_page_offset);
+    }
+}

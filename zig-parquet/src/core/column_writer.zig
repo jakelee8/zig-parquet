@@ -216,19 +216,19 @@ pub const WrittenChunk = struct {
 };
 
 /// The footer's row group of `chunks`, which each have metadata. Its offset is that of its
-/// first chunk: chunks can be written in any order and after unused bytes.
+/// first chunk, and it has none without a chunk: chunks can be written in any order and after unused bytes.
 pub fn rowGroup(
     chunks: []format.ColumnChunk,
     num_rows: i64,
     ordinal: ?i16,
     sorting_columns: ?[]const format.SortingColumn,
 ) error{IntegerOverflow}!format.RowGroup {
-    var file_offset: i64 = std.math.maxInt(i64);
+    var file_offset: ?i64 = null;
     var uncompressed: i64 = 0;
     var compressed: i64 = 0;
     for (chunks) |chunk| {
         const metadata = chunk.meta_data.?;
-        file_offset = @min(file_offset, chunk.file_offset);
+        file_offset = @min(file_offset orelse chunk.file_offset, chunk.file_offset);
         uncompressed = std.math.add(i64, uncompressed, metadata.total_uncompressed_size) catch return error.IntegerOverflow;
         compressed = std.math.add(i64, compressed, metadata.total_compressed_size) catch return error.IntegerOverflow;
     }

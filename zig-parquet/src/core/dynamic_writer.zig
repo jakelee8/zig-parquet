@@ -139,6 +139,12 @@ pub const TypeInfo = struct {
 
 /// Per-column or per-leaf-path property overrides.
 /// Any non-null field overrides the global default.
+///
+/// `encoding` and `use_dictionary` both say whether values go into a dictionary:
+/// `.rle_dictionary` and `true` ask for one, every other encoding and `false` for none. The most
+/// specific of path, column and writer that says so decides, and `encoding` decides over
+/// `use_dictionary` of the same properties. Values without a dictionary take the most specific
+/// encoding other than `.rle_dictionary`.
 pub const ColumnProperties = struct {
     compression: ?format.CompressionCodec = null,
     encoding: ?format.Encoding = null,
@@ -295,6 +301,9 @@ pub const DynamicWriter = struct {
     write_page_index: bool = false,
 
     path_properties: std.StringHashMapUnmanaged(ColumnProperties) = .empty,
+    /// The physical types of the leaves of the added columns, by dot-joined path. Names with
+    /// dots can give several leaves one path.
+    leaf_types: std.StringHashMapUnmanaged(std.EnumSet(format.PhysicalType)) = .empty,
 
     /// The bytes and open frames of the current row and of the rows of the current row group.
     bytes_arena: std.heap.ArenaAllocator,
@@ -333,31 +342,23 @@ pub const DynamicWriter = struct {
         return std.mem.join(arena, ".", leaf.path);
     }
 
+    /// A leaf of a column that is being added: its dot-joined path and type.
+    const PendingLeaf = struct { path: []const u8, physical: format.PhysicalType };
+
     /// The leaf columns that `column` will have, in `arena`.
-    fn pendingLeaves(arena: Allocator, column: PendingColumn) DynamicWriterError![]const leaf_table.Leaf {
+    fn pendingLeaves(arena: Allocator, column: PendingColumn) DynamicWriterError![]const PendingLeaf {
+        if (column.col_type.toPhysicalType()) |physical| {
+            return arena.dupe(PendingLeaf, &.{.{ .path = column.name, .physical = physical }}) catch return error.OutOfMemory;
+        }
         const schema = try buildSchema(arena, &.{column});
-        const leaves = leaf_table.build(arena, schema) catch |e| switch (e) {
+        const table = leaf_table.build(arena, schema) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            // `addColumn` and `addColumnNested` refuse such columns.
+            // `addColumnNested` refuses such schemas.
             error.InvalidSchema => return error.InvalidArgument,
         };
-        return leaves[0];
-    }
-
-    /// Refuses a column whose encoding, or whose encoding of a path that is already set, does
-    /// not fit a leaf that it is for.
-    fn checkColumnEncodings(self: *DynamicWriter, column: PendingColumn) DynamicWriterError!void {
-        if (column.props.encoding == null and self.path_properties.count() == 0) return;
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        for (try pendingLeaves(arena.allocator(), column)) |leaf| {
-            const path = try dottedPath(arena.allocator(), leaf);
-            const of_path = if (self.path_properties.get(path)) |props| props.encoding else null;
-            for ([_]?format.Encoding{ column.props.encoding, of_path }) |requested| {
-                const encoding = requested orelse continue;
-                if (!page_writer.fits(encoding, leaf.info.element.type_.?)) return error.UnsupportedEncoding;
-            }
-        }
+        const leaves = arena.alloc(PendingLeaf, table[0].len) catch return error.OutOfMemory;
+        for (leaves, table[0]) |*leaf, from| leaf.* = .{ .path = try dottedPath(arena, from), .physical = from.info.element.type_.? };
+        return leaves;
     }
 
     /// Adds a column. A fixed-length column needs a `type_length` from 1 on.
@@ -385,14 +386,36 @@ pub const DynamicWriter = struct {
         });
     }
 
-    /// Adds `column` with a copy of its name, which the caller still owns.
+    /// Adds `column` with a copy of its name, which the caller still owns. Refuses a column
+    /// whose encoding, or whose encoding of a path that is already set, does not fit a leaf
+    /// that it is for.
     fn addPending(self: *DynamicWriter, column: PendingColumn) DynamicWriterError!void {
-        try self.checkColumnEncodings(column);
-        const name = self.allocator.dupe(u8, column.name) catch return error.OutOfMemory;
-        errdefer self.allocator.free(name);
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const leaves = try pendingLeaves(arena.allocator(), column);
+        for (leaves) |leaf| {
+            const of_path = if (self.path_properties.get(leaf.path)) |props| props.encoding else null;
+            for ([_]?format.Encoding{ column.props.encoding, of_path }) |requested| {
+                const encoding = requested orelse continue;
+                if (!page_writer.fits(encoding, leaf.physical)) return error.UnsupportedEncoding;
+            }
+        }
+
+        const count = std.math.cast(u32, leaves.len) orelse return error.InvalidArgument;
+        self.leaf_types.ensureUnusedCapacity(self.allocator, count) catch return error.OutOfMemory;
+        const paths = arena.allocator().alloc([]const u8, leaves.len) catch return error.OutOfMemory;
+        for (paths, leaves) |*path, leaf| path.* = self.schema_arena.allocator().dupe(u8, leaf.path) catch return error.OutOfMemory;
+        self.pending_columns.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
         var owned = column;
-        owned.name = name;
-        self.pending_columns.append(self.allocator, owned) catch return error.OutOfMemory;
+        owned.name = self.allocator.dupe(u8, column.name) catch return error.OutOfMemory;
+
+        // Nothing below fails.
+        self.pending_columns.appendAssumeCapacity(owned);
+        for (paths, leaves) |path, leaf| {
+            const entry = self.leaf_types.getOrPutAssumeCapacity(path);
+            if (!entry.found_existing) entry.value_ptr.* = .empty;
+            entry.value_ptr.insert(leaf.physical);
+        }
     }
 
     /// Adds a nested column. `node`, the nodes under it and their strings (field names, CRS)
@@ -499,14 +522,9 @@ pub const DynamicWriter = struct {
             if (page_writer.fits(encoding, physical)) break;
         } else return error.UnsupportedEncoding;
 
-        var arena: std.heap.ArenaAllocator = .init(self.allocator);
-        defer arena.deinit();
-        for (self.pending_columns.items) |column| {
-            for (try pendingLeaves(arena.allocator(), column)) |leaf| {
-                const leaf_path = try dottedPath(arena.allocator(), leaf);
-                if (!std.mem.eql(u8, leaf_path, path)) continue;
-                if (!page_writer.fits(encoding, leaf.info.element.type_.?)) return error.UnsupportedEncoding;
-            }
+        var types_at_path = (self.leaf_types.get(path) orelse return).iterator();
+        while (types_at_path.next()) |physical| {
+            if (!page_writer.fits(encoding, physical)) return error.UnsupportedEncoding;
         }
     }
 
@@ -518,27 +536,32 @@ pub const DynamicWriter = struct {
     };
 
     /// The options of a leaf column, the most specific first: the properties of its
-    /// dot-joined path, those of its column, the writer's settings.
+    /// dot-joined path, those of its column, the writer's settings. `ColumnProperties` says how
+    /// they ask for a dictionary.
     fn resolveOpts(self: *const DynamicWriter, column: *const Column, index: usize) LeafOptions {
         const cp = column.props;
         const pp: ColumnProperties = self.path_properties.get(column.paths[index]) orelse .{};
+        const levels = [_]ColumnProperties{ pp, cp };
         const physical = column.leaves[index].info.element.type_.?; // a leaf element has a type
 
-        const plain_encoding = switch (physical) {
+        const setting = switch (physical) {
             .int32, .int64 => self.int_encoding,
             .float, .double => self.float_encoding,
             else => .plain,
         };
-        var values: ValueEncoding = .of(pp.encoding orelse cp.encoding orelse
-            if ((pp.use_dictionary orelse cp.use_dictionary orelse self.use_dictionary) and page_writer.hasDictionary(physical))
-                .rle_dictionary
-            else
-                plain_encoding);
-        if (values == .dictionary) values.dictionary = .{
-            .fallback = if (plain_encoding == .rle_dictionary) .plain else plain_encoding,
+        const without_dictionary: format.Encoding = if (setting == .rle_dictionary) .plain else setting;
+        const dictionary = for (levels) |level| {
+            if (level.encoding) |encoding| break encoding == .rle_dictionary;
+            if (level.use_dictionary) |use| break use;
+        } else setting == .rle_dictionary or self.use_dictionary;
+
+        const values: ValueEncoding = if (dictionary and page_writer.hasDictionary(physical)) .{ .dictionary = .{
+            .fallback = without_dictionary,
             .size_limit = pp.dictionary_size_limit orelse cp.dictionary_size_limit orelse self.dictionary_size_limit,
             .cardinality_threshold = self.dictionary_cardinality_threshold,
-        };
+        } } else .{ .direct = for (levels) |level| {
+            if (level.encoding) |encoding| if (encoding != .rle_dictionary) break encoding;
+        } else without_dictionary };
 
         return .{
             .codec = pp.compression orelse column.codec,
@@ -1194,6 +1217,7 @@ pub const DynamicWriter = struct {
             .defining, .closed => {},
         }
         self.path_properties.deinit(allocator);
+        self.leaf_types.deinit(allocator);
 
         self.bytes_arena.deinit();
         self.schema_arena.deinit();

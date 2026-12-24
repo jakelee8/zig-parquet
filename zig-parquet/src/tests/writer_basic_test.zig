@@ -749,3 +749,15 @@ test "a row group has the uncompressed size of its chunks and the offset of its 
     defer allocator.free(dynamic_bytes);
     try expectRowGroupMetadata(dynamic_bytes, 2);
 }
+
+test "a row group without columns has no offset" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.writeToBuffer(allocator, &.{});
+    defer writer.deinit();
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(?i64, null), reader.metadata.row_groups[0].file_offset);
+}
