@@ -703,37 +703,42 @@ pub const DynamicWriter = struct {
             .null_val, .bool_val, .int32_val, .int64_val, .float_val, .double_val => return value,
             .bytes_val => |bytes| return .{ .bytes_val = try arena.dupe(u8, bytes) },
             .fixed_bytes_val => |bytes| return .{ .fixed_bytes_val = try arena.dupe(u8, bytes) },
-            .list_val, .map_val, .struct_val => {},
-        }
-        // Bounds the recursion.
-        if (depth == nested_mod.max_nesting_depth) return error.InvalidData;
-        switch (value) {
             .list_val => |items| {
+                const inner = try depthInside(depth);
                 const copy = try arena.alloc(Value, items.len);
-                for (copy, items) |*out, item| out.* = try copyValue(arena, item, depth + 1);
+                for (copy, items) |*out, item| out.* = try copyValue(arena, item, inner);
                 return .{ .list_val = copy };
             },
             .map_val => |entries| {
+                const inner = try depthInside(depth);
                 const copy = try arena.alloc(Value.MapEntryValue, entries.len);
                 for (copy, entries) |*out, entry| out.* = .{
-                    .key = try copyValue(arena, entry.key, depth + 1),
-                    .value = try copyValue(arena, entry.value, depth + 1),
+                    .key = try copyValue(arena, entry.key, inner),
+                    .value = try copyValue(arena, entry.value, inner),
                 };
                 return .{ .map_val = copy };
             },
             .struct_val => |fields| {
+                const inner = try depthInside(depth);
                 const copy = try arena.alloc(Value.FieldValue, fields.len);
                 for (copy, fields) |*out, field| out.* = .{
                     .name = try arena.dupe(u8, field.name),
-                    .value = try copyValue(arena, field.value, depth + 1),
+                    .value = try copyValue(arena, field.value, inner),
                 };
                 return .{ .struct_val = copy };
             },
-            else => unreachable, // returned above
         }
     }
 
-    /// Sets the current row's value of a column. The writer copies it, at any depth.
+    /// The depth of the values of a list, map or struct at `depth`. Bounds the recursion of
+    /// `copyValue`.
+    fn depthInside(depth: u32) error{InvalidData}!u32 {
+        if (depth == nested_mod.max_nesting_depth) return error.InvalidData;
+        return depth + 1;
+    }
+
+    /// Sets the current row's value of a column. The writer copies it, at any depth, and
+    /// returns `error.InvalidData` for more nesting than a schema can have.
     pub fn setValue(self: *DynamicWriter, col: usize, val: Value) DynamicWriterError!void {
         const column = try self.columnAt(col);
         // `addRow` checks nested columns, whose values can also come from the builders, as it
@@ -852,6 +857,7 @@ pub const DynamicWriter = struct {
     }
 
     /// Sets field `field_idx` of the open struct to a copy of `val`. The last value set counts.
+    /// Returns `error.InvalidData` for more nesting than a schema can have.
     pub fn setStructField(self: *DynamicWriter, col: usize, field_idx: usize, val: Value) DynamicWriterError!void {
         const frame = try topFrame(try self.columnAt(col));
         if (frame.* != .struct_) return error.InvalidState;
@@ -891,6 +897,7 @@ pub const DynamicWriter = struct {
     }
 
     /// Adds a copy of `val` to the open list, or to the open map entry as its key or value.
+    /// Returns `error.InvalidData` for more nesting than a schema can have.
     pub fn appendNestedValue(self: *DynamicWriter, col: usize, val: Value) DynamicWriterError!void {
         const frame = try topFrame(try self.columnAt(col));
         try frame.append(self.bytes_arena.allocator(), try self.own(val));

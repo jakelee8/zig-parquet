@@ -323,3 +323,39 @@ test "writer options: a dictionary beyond its limit gives way to the int and flo
     try expectEncoding(chunks[4], .delta_binary_packed);
     for (chunks) |chunk| try std.testing.expectEqual(null, chunk.meta_data.?.dictionary_page_offset);
 }
+
+test "writer options: a null in a required column is refused in every encoding, and the column can be written again" {
+    const allocator = std.testing.allocator;
+    const Encodings = []const format.Encoding;
+    const int_encodings: Encodings = &.{ .plain, .rle_dictionary, .delta_binary_packed, .byte_stream_split };
+    const bytes_encodings: Encodings = &.{ .plain, .rle_dictionary, .delta_length_byte_array, .delta_byte_array };
+
+    for (int_encodings, bytes_encodings) |int_encoding, bytes_encoding| {
+        var writer = try parquet.writeToBuffer(allocator, &.{
+            .{ .name = "int", .type_ = .int32, .value_encoding = int_encoding },
+            .{ .name = "bytes", .type_ = .byte_array, .value_encoding = bytes_encoding },
+        });
+        defer writer.deinit();
+        const refused = error.NullInRequiredColumn;
+        try std.testing.expectError(refused, writer.writeColumnOptional(i32, 0, &.{ .{ .value = 1 }, .null_value, .{ .value = 2 } }));
+        try std.testing.expectError(refused, writer.writeColumnOptional([]const u8, 1, &.{ .{ .value = "a" }, .null_value, .{ .value = "b" } }));
+        try writer.writeColumn(i32, 0, &.{ 1, 2, 1 });
+        try writer.writeColumn([]const u8, 1, &.{ "a", "b", "a" });
+        try writer.close();
+        const bytes = try writer.toOwnedSlice();
+        defer allocator.free(bytes);
+
+        var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+        defer reader.deinit();
+        const rows = try reader.readAllRows(0);
+        defer {
+            for (rows) |row| row.deinit();
+            allocator.free(rows);
+        }
+        try std.testing.expectEqual(3, rows.len);
+        for (rows, [_]i32{ 1, 2, 1 }, [_][]const u8{ "a", "b", "a" }) |row, int, text| {
+            try std.testing.expectEqual(int, row.values[0].asInt32().?);
+            try std.testing.expectEqualStrings(text, row.values[1].asBytes().?);
+        }
+    }
+}

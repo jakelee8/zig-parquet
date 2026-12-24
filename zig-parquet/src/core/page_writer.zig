@@ -177,6 +177,25 @@ pub fn encodeValues(
 // Data pages of flat columns
 // =============================================================================
 
+/// The definition levels of a page of the flat column values `values`, with their length
+/// prefix; empty for a required column, which takes no null. Every flat page has these before
+/// its values.
+pub fn flatDefLevels(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    values: []const Optional(T),
+    is_optional: bool,
+) PageWriteError![]u8 {
+    if (!is_optional) {
+        for (values) |v| if (v == .null_value) return error.NullInRequiredColumn;
+        return allocator.alloc(u8, 0);
+    }
+    const is_defined = try allocator.alloc(bool, values.len);
+    defer allocator.free(is_defined);
+    for (values, is_defined) |v, *defined| defined.* = v != .null_value;
+    return rle_encoder.encodeDefLevelsWithLength(allocator, is_defined);
+}
+
 /// The data page of `values`: definition levels for an optional column, then the non-null
 /// values in `encoding`. `fixed_len` is as for `encodeValues`.
 pub fn writeDataPage(
@@ -187,54 +206,23 @@ pub fn writeDataPage(
     is_optional: bool,
     encoding: format.Encoding,
 ) PageWriteError!DataPageResult {
+    const def_levels = try flatDefLevels(Elem(physical), allocator, values, is_optional);
+    defer allocator.free(def_levels);
+
     var non_null_values: std.ArrayList(Elem(physical)) = try .initCapacity(allocator, values.len);
     defer non_null_values.deinit(allocator);
-    const is_defined = try allocator.alloc(bool, values.len);
-    defer allocator.free(is_defined);
-
-    for (values, is_defined) |v, *defined| {
-        defined.* = v != .null_value;
-        if (!defined.*) continue;
+    for (values) |v| {
+        if (v == .null_value) continue;
         if (physical == .fixed_len_byte_array and v.value.len != fixed_len) return error.InvalidFixedLength;
         non_null_values.appendAssumeCapacity(v.value);
     }
 
-    if (!is_optional and non_null_values.items.len != values.len) return error.NullInRequiredColumn;
-
     const encoded_values = try encodeValues(physical, allocator, non_null_values.items, fixed_len, encoding);
-    if (!is_optional) return .{ .data = encoded_values, .num_values = values.len, .num_non_null = values.len };
     defer allocator.free(encoded_values);
-    return combineDefLevelsAndValues(allocator, is_defined, encoded_values, values.len);
-}
-
-/// Combine definition levels and values into a data page
-fn combineDefLevelsAndValues(
-    allocator: std.mem.Allocator,
-    is_defined: []const bool,
-    encoded_values: []const u8,
-    total_values: usize,
-) PageWriteError!DataPageResult {
-    // Encode definition levels with length prefix
-    const def_level_data = try rle_encoder.encodeDefLevelsWithLength(allocator, is_defined);
-    defer allocator.free(def_level_data);
-
-    // Count non-null values
-    var num_non_null: usize = 0;
-    for (is_defined) |d| {
-        if (d) num_non_null += 1;
-    }
-
-    // Combine: def levels + values
-    const total_size = def_level_data.len + encoded_values.len;
-    const result = try allocator.alloc(u8, total_size);
-
-    @memcpy(result[0..def_level_data.len], def_level_data);
-    @memcpy(result[def_level_data.len..], encoded_values);
-
     return .{
-        .data = result,
-        .num_values = total_values,
-        .num_non_null = num_non_null,
+        .data = try std.mem.concat(allocator, u8, &.{ def_levels, encoded_values }),
+        .num_values = values.len,
+        .num_non_null = non_null_values.items.len,
     };
 }
 
@@ -320,35 +308,20 @@ pub fn writeDataPageInt96Optional(
     values: []const Optional(i64),
     is_optional: bool,
 ) PageWriteError!DataPageResult {
-    // Separate into non-null values and definition mask
-    var non_null_values: std.ArrayList(i64) = .empty;
+    const def_levels = try flatDefLevels(i64, allocator, values, is_optional);
+    defer allocator.free(def_levels);
+
+    var non_null_values: std.ArrayList(i64) = try .initCapacity(allocator, values.len);
     defer non_null_values.deinit(allocator);
-
-    var is_defined: std.ArrayList(bool) = .empty;
-    defer is_defined.deinit(allocator);
-
-    for (values) |v| {
-        const defined = v != .null_value;
-        try is_defined.append(allocator, defined);
-        if (defined) {
-            try non_null_values.append(allocator, v.value);
-        }
-    }
-
-    if (!is_optional and non_null_values.items.len != values.len) return error.NullInRequiredColumn;
+    for (values) |v| if (v != .null_value) non_null_values.appendAssumeCapacity(v.value);
 
     // Encode the non-null values as INT96
     const encoded_values = try encodeInt96Values(allocator, non_null_values.items);
     defer allocator.free(encoded_values);
-
-    if (!is_optional) {
-        const result = try allocator.dupe(u8, encoded_values);
-        return .{
-            .data = result,
-            .num_values = values.len,
-            .num_non_null = non_null_values.items.len,
-        };
-    }
-    return combineDefLevelsAndValues(allocator, is_defined.items, encoded_values, values.len);
+    return .{
+        .data = try std.mem.concat(allocator, u8, &.{ def_levels, encoded_values }),
+        .num_values = values.len,
+        .num_non_null = non_null_values.items.len,
+    };
 }
 

@@ -612,14 +612,8 @@ fn writeDictionaryChunk(
         const rle_data = rle_encoder.encode(allocator, page_indices, bit_width) catch return error.OutOfMemory;
         defer allocator.free(rle_data);
 
-        // Optional columns always need definition levels, even when all values are non-null
-        const def_level_data: []const u8 = if (is_optional) blk: {
-            const page_def_levels = try allocator.alloc(bool, page_values.len);
-            defer allocator.free(page_def_levels);
-            for (page_values, page_def_levels) |v, *defined| defined.* = v != .null_value;
-            break :blk try rle_encoder.encodeDefLevelsWithLength(allocator, page_def_levels);
-        } else &.{};
-        defer if (is_optional) allocator.free(def_level_data);
+        const def_level_data = try page_writer.flatDefLevels(T, allocator, page_values, is_optional);
+        defer allocator.free(def_level_data);
 
         const data_page_uncompressed = try std.mem.concat(allocator, u8, &.{ def_level_data, &.{bit_width}, rle_data });
         defer allocator.free(data_page_uncompressed);
