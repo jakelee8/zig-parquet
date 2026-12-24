@@ -4,8 +4,8 @@
 //! to verify correctness.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
+const helpers = @import("write_helpers.zig");
 const build_options = @import("build_options");
 
 test "compression codec in ColumnDef" {
@@ -29,679 +29,89 @@ test "compression codec in ColumnDef" {
     try std.testing.expectEqual(parquet.format.CompressionCodec.uncompressed, string_col.codec);
 }
 
+/// Writes `data` to `columns`, expects each column chunk to name the codec of its column, and
+/// reads the data back.
+fn expectRoundTrip(columns: []const parquet.ColumnDef, data: anytype) !void {
+    var tmp = try helpers.TmpFile.create();
+    defer tmp.deinit();
+    try tmp.writeColumns(columns, data);
+
+    var reader = try tmp.openReader();
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(i64, @intCast(data[0].len)), reader.metadata.num_rows);
+    for (columns, reader.metadata.row_groups[0].columns) |column, chunk| {
+        try std.testing.expectEqual(column.codec, chunk.meta_data.?.codec);
+    }
+    try helpers.expectColumns(&reader, data);
+}
+
+fn expectInt64RoundTrip(codec: parquet.format.CompressionCodec) !void {
+    try expectRoundTrip(
+        &.{.{ .name = "id", .type_ = .int64, .optional = false, .codec = codec }},
+        .{&[_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 }},
+    );
+}
+
+fn expectStringRoundTrip(codec: parquet.format.CompressionCodec) !void {
+    var column = parquet.ColumnDef.string("name", false);
+    column.codec = codec;
+    try expectRoundTrip(&.{column}, .{&[_][]const u8{ "hello", "world", "test", "compression", "parquet" }});
+}
+
 test "round-trip with zstd compression" {
     if (!build_options.supports_zstd) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_zstd.parquet";
-
-    // Write with zstd compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        const columns = [_]parquet.ColumnDef{
-            .{ .name = "id", .type_ = .int64, .optional = false, .codec = .zstd },
-        };
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        try writer.writeColumn(i64, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        // Verify metadata
-        try std.testing.expectEqual(@as(i64, 10), reader.metadata.num_rows);
-
-        // Verify compression codec in metadata
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.zstd, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 10), rows.len);
-
-        // Verify values
-        const expected = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqual(expected[i], val.asInt64().?);
-        }
-    }
+    try expectInt64RoundTrip(.zstd);
 }
 
 test "round-trip zstd compression with byte arrays" {
     if (!build_options.supports_zstd) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_zstd_strings.parquet";
-
-    // Write with zstd compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        // Create a STRING column with zstd compression
-        var col = parquet.ColumnDef.string("name", false);
-        col.codec = .zstd;
-
-        const columns = [_]parquet.ColumnDef{col};
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        try writer.writeColumn([]const u8, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
-
-        // Verify compression
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.zstd, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 5), rows.len);
-
-        const expected = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqualStrings(expected[i], val.asBytes().?);
-        }
-    }
+    try expectStringRoundTrip(.zstd);
 }
 
 test "round-trip mixed compression (zstd and uncompressed)" {
     if (!build_options.supports_zstd) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_mixed_compression.parquet";
-
-    // Write with mixed compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        const columns = [_]parquet.ColumnDef{
-            .{ .name = "compressed_col", .type_ = .int64, .optional = false, .codec = .zstd },
-            .{ .name = "uncompressed_col", .type_ = .int32, .optional = false, .codec = .uncompressed },
-        };
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const i64_values = [_]i64{ 100, 200, 300 };
-        try writer.writeColumn(i64, 0, &i64_values);
-
-        const i32_values = [_]i32{ 1, 2, 3 };
-        try writer.writeColumn(i32, 1, &i32_values);
-
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        try std.testing.expectEqual(@as(i64, 3), reader.metadata.num_rows);
-
-        // Verify compression codecs
-        const row_group = reader.metadata.row_groups[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.zstd, row_group.columns[0].meta_data.?.codec);
-        try std.testing.expectEqual(parquet.format.CompressionCodec.uncompressed, row_group.columns[1].meta_data.?.codec);
-
-        // Read rows (both columns at once)
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 3), rows.len);
-
-        // Verify first column (zstd, i64)
-        const val0 = rows[0].getColumn(0).?;
-        if (val0.isNull()) return error.UnexpectedNull;
-        try std.testing.expectEqual(@as(i64, 100), val0.asInt64().?);
-
-        // Verify second column (uncompressed, i32)
-        const val1 = rows[0].getColumn(1).?;
-        if (val1.isNull()) return error.UnexpectedNull;
-        try std.testing.expectEqual(@as(i32, 1), val1.asInt32().?);
-    }
+    try expectRoundTrip(&.{
+        .{ .name = "compressed_col", .type_ = .int64, .optional = false, .codec = .zstd },
+        .{ .name = "uncompressed_col", .type_ = .int32, .optional = false, .codec = .uncompressed },
+    }, .{ &[_]i64{ 100, 200, 300 }, &[_]i32{ 1, 2, 3 } });
 }
 
 test "round-trip with gzip compression" {
     if (!build_options.supports_gzip) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_gzip.parquet";
-
-    // Write with gzip compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        const columns = [_]parquet.ColumnDef{
-            .{ .name = "id", .type_ = .int64, .optional = false, .codec = .gzip },
-        };
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        try writer.writeColumn(i64, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        // Verify metadata
-        try std.testing.expectEqual(@as(i64, 10), reader.metadata.num_rows);
-
-        // Verify compression codec in metadata
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.gzip, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 10), rows.len);
-
-        // Verify values
-        const expected = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqual(expected[i], val.asInt64().?);
-        }
-    }
+    try expectInt64RoundTrip(.gzip);
 }
 
 test "round-trip gzip compression with byte arrays" {
     if (!build_options.supports_gzip) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_gzip_strings.parquet";
-
-    // Write with gzip compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        // Create a STRING column with gzip compression
-        var col = parquet.ColumnDef.string("name", false);
-        col.codec = .gzip;
-
-        const columns = [_]parquet.ColumnDef{col};
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        try writer.writeColumn([]const u8, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
-
-        // Verify compression
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.gzip, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 5), rows.len);
-
-        const expected = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqualStrings(expected[i], val.asBytes().?);
-        }
-    }
+    try expectStringRoundTrip(.gzip);
 }
 
 test "round-trip with snappy compression" {
     if (!build_options.supports_snappy) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_snappy.parquet";
-
-    // Write with snappy compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        const columns = [_]parquet.ColumnDef{
-            .{ .name = "id", .type_ = .int64, .optional = false, .codec = .snappy },
-        };
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        try writer.writeColumn(i64, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        // Verify metadata
-        try std.testing.expectEqual(@as(i64, 10), reader.metadata.num_rows);
-
-        // Verify compression codec in metadata
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.snappy, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 10), rows.len);
-
-        // Verify values
-        const expected_i64 = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqual(expected_i64[i], val.asInt64().?);
-        }
-    }
+    try expectInt64RoundTrip(.snappy);
 }
 
 test "round-trip snappy compression with byte arrays" {
     if (!build_options.supports_snappy) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_snappy_strings.parquet";
-
-    // Write with snappy compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        // Create a STRING column with snappy compression
-        var col_def = parquet.ColumnDef.string("name", false);
-        col_def.codec = .snappy;
-
-        const columns = [_]parquet.ColumnDef{col_def};
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        try writer.writeColumn([]const u8, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
-
-        // Verify compression
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.snappy, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 5), rows.len);
-
-        const expected_strs = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqualStrings(expected_strs[i], val.asBytes().?);
-        }
-    }
+    try expectStringRoundTrip(.snappy);
 }
 
 test "round-trip with lz4_raw compression" {
     if (!build_options.supports_lz4) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_lz4.parquet";
-
-    // Write with lz4_raw compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        const columns = [_]parquet.ColumnDef{
-            .{ .name = "id", .type_ = .int64, .optional = false, .codec = .lz4_raw },
-        };
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        try writer.writeColumn(i64, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        // Verify metadata
-        try std.testing.expectEqual(@as(i64, 10), reader.metadata.num_rows);
-
-        // Verify compression codec in metadata
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.lz4_raw, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 10), rows.len);
-
-        // Verify values
-        const expected_i64 = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqual(expected_i64[i], val.asInt64().?);
-        }
-    }
+    try expectInt64RoundTrip(.lz4_raw);
 }
 
 test "round-trip lz4_raw compression with byte arrays" {
     if (!build_options.supports_lz4) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_lz4_strings.parquet";
-
-    // Write with lz4_raw compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        // Create a STRING column with lz4_raw compression
-        var col_def = parquet.ColumnDef.string("name", false);
-        col_def.codec = .lz4_raw;
-
-        const columns = [_]parquet.ColumnDef{col_def};
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        try writer.writeColumn([]const u8, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
-
-        // Verify compression
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.lz4_raw, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 5), rows.len);
-
-        const expected_lz4_strs = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqualStrings(expected_lz4_strs[i], val.asBytes().?);
-        }
-    }
+    try expectStringRoundTrip(.lz4_raw);
 }
 
 test "round-trip with brotli compression" {
     if (!build_options.supports_brotli) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_brotli.parquet";
-
-    // Write with brotli compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        const columns = [_]parquet.ColumnDef{
-            .{ .name = "id", .type_ = .int64, .optional = false, .codec = .brotli },
-        };
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        try writer.writeColumn(i64, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        // Verify metadata
-        try std.testing.expectEqual(@as(i64, 10), reader.metadata.num_rows);
-
-        // Verify compression codec in metadata
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.brotli, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 10), rows.len);
-
-        // Verify values
-        const expected_i64 = [_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqual(expected_i64[i], val.asInt64().?);
-        }
-    }
+    try expectInt64RoundTrip(.brotli);
 }
 
 test "round-trip brotli compression with byte arrays" {
     if (!build_options.supports_brotli) return;
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file_path = "roundtrip_brotli_strings.parquet";
-
-    // Write with brotli compression
-    {
-        const file = try tmp_dir.dir.createFile(io, file_path, .{});
-        defer file.close(io);
-
-        // Create a STRING column with brotli compression
-        var col_def = parquet.ColumnDef.string("name", false);
-        col_def.codec = .brotli;
-
-        const columns = [_]parquet.ColumnDef{col_def};
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        const values = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        try writer.writeColumn([]const u8, 0, &values);
-        try writer.close();
-    }
-
-    // Read back and verify
-    {
-        const file = try tmp_dir.dir.openFile(io, file_path, .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
-
-        // Verify compression
-        const row_group = reader.metadata.row_groups[0];
-        const col_chunk = row_group.columns[0];
-        try std.testing.expectEqual(parquet.format.CompressionCodec.brotli, col_chunk.meta_data.?.codec);
-
-        // Read rows
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
-
-        try std.testing.expectEqual(@as(usize, 5), rows.len);
-
-        const expected_brotli_strs = [_][]const u8{ "hello", "world", "test", "compression", "parquet" };
-        for (rows, 0..) |row, i| {
-            const val = row.getColumn(0).?;
-            if (val.isNull()) return error.UnexpectedNull;
-            try std.testing.expectEqualStrings(expected_brotli_strs[i], val.asBytes().?);
-        }
-    }
+    try expectStringRoundTrip(.brotli);
 }
