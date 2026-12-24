@@ -700,3 +700,64 @@ test "sorting_columns defaults to null" {
         try std.testing.expectEqual(@as(?[]const format.SortingColumn, null), reader.metadata.row_groups[0].sorting_columns);
     }
 }
+
+/// Checks the sizes and the offset of every row group of `bytes` against its column chunks.
+fn expectRowGroupMetadata(bytes: []const u8, row_groups: usize) !void {
+    var reader = try parquet.openBufferDynamic(std.testing.allocator, bytes, .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(row_groups, reader.metadata.row_groups.len);
+    for (reader.metadata.row_groups) |row_group| {
+        var uncompressed: i64 = 0;
+        var compressed: i64 = 0;
+        var first_page: i64 = std.math.maxInt(i64);
+        for (row_group.columns) |chunk| {
+            const metadata = chunk.meta_data.?;
+            uncompressed += metadata.total_uncompressed_size;
+            compressed += metadata.total_compressed_size;
+            first_page = @min(first_page, metadata.dictionary_page_offset orelse metadata.data_page_offset);
+        }
+        try std.testing.expectEqual(uncompressed, row_group.total_byte_size);
+        try std.testing.expectEqual(@as(?i64, compressed), row_group.total_compressed_size);
+        try std.testing.expectEqual(@as(?i64, first_page), row_group.file_offset);
+    }
+}
+
+test "a row group has the uncompressed size of its chunks and the offset of its first page" {
+    const allocator = std.testing.allocator;
+    const codec: format.CompressionCodec = if (build_options.supports_zstd) .zstd else .uncompressed;
+    const values: [1000]i64 = @splat(7);
+
+    var typed = try parquet.writeToBuffer(allocator, &.{.{ .name = "a", .type_ = .int64, .codec = codec }});
+    defer typed.deinit();
+    try typed.writeColumn(i64, 0, &values);
+    try typed.close();
+    const typed_bytes = try typed.toOwnedSlice();
+    defer allocator.free(typed_bytes);
+    try expectRowGroupMetadata(typed_bytes, 1);
+
+    var dynamic = try parquet.createBufferDynamic(allocator);
+    defer dynamic.deinit();
+    try dynamic.addColumn("a", .int64, .{ .compression = codec });
+    try dynamic.begin();
+    dynamic.setRowGroupSize(500);
+    for (values) |value| {
+        try dynamic.setInt64(0, value);
+        try dynamic.addRow();
+    }
+    try dynamic.close();
+    const dynamic_bytes = try dynamic.toOwnedSlice();
+    defer allocator.free(dynamic_bytes);
+    try expectRowGroupMetadata(dynamic_bytes, 2);
+}
+
+test "a row group without columns has no offset" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.writeToBuffer(allocator, &.{});
+    defer writer.deinit();
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(?i64, null), reader.metadata.row_groups[0].file_offset);
+}

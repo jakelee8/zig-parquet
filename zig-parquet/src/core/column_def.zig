@@ -30,9 +30,15 @@ pub const ColumnDef = struct {
     /// Only used when logical_type is null
     converted_type: ?i32 = null,
     codec: format.CompressionCodec = .uncompressed,
-    /// Value encoding for the column (defaults to PLAIN)
-    /// Supported encodings: .plain, .delta_binary_packed, .delta_length_byte_array,
-    /// .delta_byte_array, .byte_stream_split
+    /// The encoding of every leaf column's values (defaults to PLAIN). It must fit each leaf,
+    /// or `Writer.init` returns `error.UnsupportedEncoding`:
+    /// .plain: every type
+    /// .rle_dictionary (a dictionary, PLAIN beyond 1 MiB of it): INT32, INT64, FLOAT, DOUBLE,
+    /// BYTE_ARRAY
+    /// .byte_stream_split: INT32, INT64, FLOAT, DOUBLE, FIXED_LEN_BYTE_ARRAY
+    /// .delta_binary_packed: INT32, INT64
+    /// .delta_length_byte_array, .delta_byte_array: BYTE_ARRAY
+    /// .rle: BOOLEAN
     value_encoding: format.Encoding = .plain,
     /// For list columns: indicates this is a list type
     is_list: bool = false,

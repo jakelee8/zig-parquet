@@ -546,3 +546,23 @@ test "writer page index: write_page_index changed after writing starts returns I
         try std.testing.expectError(error.InvalidState, writer.close());
     }
 }
+
+test "a column whose pages get smaller values has descending bounds" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.writeToBuffer(allocator, &.{.{ .name = "a", .type_ = .int32 }});
+    defer writer.deinit();
+    writer.write_page_index = true;
+    writer.max_page_size = 8;
+    try writer.writeColumn(i32, 0, &.{ 9, 8, 7, 6, 5, 4 });
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+    defer reader.deinit();
+    var pages = parquet.PageIndexReader.init(allocator, reader.getSource());
+    var index = (try pages.readColumnIndex(&reader.metadata.row_groups[0].columns[0])).?;
+    defer index.deinit(allocator);
+    try std.testing.expectEqual(3, index.null_pages.len);
+    try std.testing.expectEqual(.descending, index.boundary_order);
+}
