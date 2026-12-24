@@ -37,7 +37,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     };
     defer reader.deinit();
 
-    var leaves = try helpers.Leaves.init(allocator, reader.getSchema());
+    var leaves = try helpers.Leaves.init(allocator, reader.getSchema(), &.{});
     defer leaves.deinit();
     const rows = try helpers.rowCount(reader.metadata.row_groups);
 

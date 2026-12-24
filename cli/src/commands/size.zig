@@ -48,7 +48,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     const header_size: u64 = 4; // PAR1 magic
 
     // Column compressed sizes summed across all row groups
-    var leaves = try helpers.Leaves.init(allocator, reader.getSchema());
+    var leaves = try helpers.Leaves.init(allocator, reader.getSchema(), &.{});
     defer leaves.deinit();
     const num_columns = leaves.columns.len;
     const file_size_f: f64 = @floatFromInt(file_size);

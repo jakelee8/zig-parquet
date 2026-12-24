@@ -488,15 +488,52 @@ test "the names of the leaves take no memory per leaf" {
     const buffer = try testing.allocator.alloc(u8, 4 * 1024 * 1024);
     defer testing.allocator.free(buffer);
     var fixed: std.heap.FixedBufferAllocator = .init(buffer);
-    var leaves = try helpers.Leaves.init(fixed.allocator(), &schema);
+    var leaves = try helpers.Leaves.init(fixed.allocator(), &schema, &.{});
     defer leaves.deinit();
 
     try testing.expect(leaves.path(999).eql(long ++ ".x"));
     try testing.expect(!leaves.path(999).eql("x"));
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
+    // The 1,000 paths may take 16 MiB together, so each is cut to its end.
     try out.writer.print("{f}", .{leaves.path(999)});
-    try testing.expectEqualStrings(long ++ ".x", out.written());
+    try testing.expectEqualStrings("…" ++ long[0 .. 16 * 1024 * 1024 / 1000 - 2] ++ ".x", out.written());
+}
+
+test "pqi does not repeat a long group name without bound" {
+    const allocator = testing.allocator;
+    // The paths of 200 leaves, and of the chunks of 200 row groups, take 60 MB.
+    const letters: [150_000][2]u8 = @splat("é".*);
+    const name: []const u8 = @ptrCast(&letters);
+    var schema: [202]parquet.format.SchemaElement = @splat(.{ .name = "x", .type_ = .int32, .repetition_type = .required });
+    schema[0] = .{ .name = "root", .num_children = 1 };
+    schema[1] = .{ .name = name, .num_children = 200, .repetition_type = .required };
+    var path_in_schema = [_][]const u8{"x"};
+    var chunk = [_]parquet.format.ColumnChunk{.{ .file_path = null, .file_offset = 0, .meta_data = .{
+        .type_ = .int32,
+        .encodings = &.{},
+        .path_in_schema = &path_in_schema,
+        .codec = .uncompressed,
+        .num_values = 0,
+        .total_uncompressed_size = 0,
+        .total_compressed_size = 0,
+        .data_page_offset = 4,
+    } }};
+    var row_groups: [200]parquet.format.RowGroup = @splat(.{ .columns = &chunk, .total_byte_size = 0, .num_rows = 0 });
+    const bytes = try footerOnlyFile(&.{ .version = 1, .schema = &schema, .row_groups = &row_groups });
+    defer allocator.free(bytes);
+    const path = try writeTemp("long_group_name.parquet", bytes);
+    defer allocator.free(path);
+    for ([_][]const u8{ "schema", "column", "size", "stats", "rowgroups", "page-index" }) |command| {
+        errdefer std.debug.print("{s}\n", .{command});
+        const out = try expectExit(&.{ command, path }, 0);
+        defer allocator.free(out);
+        try testing.expect(out.len < 17 * 1024 * 1024);
+        // The end of the path, cut between two characters.
+        try testing.expect(std.mem.find(u8, out, "…éé") != null);
+        try testing.expect(std.mem.find(u8, out, "éé.x") != null);
+        try testing.expect(std.mem.find(u8, out, "\\x") == null);
+    }
 }
 
 test "pqi page-index fails for a damaged index" {

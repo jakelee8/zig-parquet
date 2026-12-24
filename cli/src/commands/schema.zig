@@ -40,7 +40,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     try stdout.print("{f} ({} columns)\n", .{ helpers.text(root.name), root.num_children orelse 0 });
 
     // Print the leaf columns
-    var leaves = try helpers.Leaves.init(allocator, schema);
+    var leaves = try helpers.Leaves.init(allocator, schema, &.{});
     defer leaves.deinit();
     var logical_type_buf: [64]u8 = undefined;
     for (leaves.columns, 0..) |leaf, i| {

@@ -66,14 +66,55 @@ pub const Leaves = struct {
     schema: []const parquet.format.SchemaElement,
     columns: []const parquet.format.ColumnInfo,
     positions: parquet.internals.schema_utils.LeafPositions,
+    /// The most bytes of a path that are printed, before their escapes.
+    max_path_bytes: usize,
 
-    pub fn init(allocator: std.mem.Allocator, schema: []const parquet.format.SchemaElement) !Leaves {
+    /// A listing whose paths take at most this many bytes prints them whole. A group's name is
+    /// in the path of each of its leaves, so a footer of 1 MB can stand for gigabytes of paths.
+    const max_listing_bytes = 16 * 1024 * 1024;
+    /// A path of at most this length is printed whole in every listing.
+    const min_path_bytes = 256;
+
+    /// `row_groups` are those whose column chunks the command lists; a command that lists the
+    /// leaves only gives none.
+    pub fn init(allocator: std.mem.Allocator, schema: []const parquet.format.SchemaElement, row_groups: []const parquet.format.RowGroup) !Leaves {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
         const columns = try parquet.format.leafColumns(a, schema);
         const positions = try parquet.internals.schema_utils.leafPositions(a, schema);
-        return .{ .arena = arena, .schema = schema, .columns = columns, .positions = positions };
+        return .{
+            .arena = arena,
+            .schema = schema,
+            .columns = columns,
+            .positions = positions,
+            .max_path_bytes = try maxPathBytes(a, schema, positions, row_groups),
+        };
+    }
+
+    fn maxPathBytes(
+        arena: std.mem.Allocator,
+        schema: []const parquet.format.SchemaElement,
+        positions: parquet.internals.schema_utils.LeafPositions,
+        row_groups: []const parquet.format.RowGroup,
+    ) !usize {
+        // The path length of each element. A parent stands before its children.
+        const lengths = try arena.alloc(u64, schema.len);
+        for (schema, positions.parents, lengths) |element, parent, *length| {
+            length.* = element.name.len;
+            if (parent != 0) length.* += lengths[parent] + 1;
+        }
+        var leaf_bytes: u64 = 0;
+        for (positions.leaves) |leaf| leaf_bytes += lengths[leaf];
+        var chunk_bytes: u64 = 0;
+        var chunks: usize = 0;
+        for (row_groups) |rg| {
+            const named = @min(rg.columns.len, positions.leaves.len);
+            chunks += named;
+            for (positions.leaves[0..named]) |leaf| chunk_bytes += lengths[leaf];
+        }
+        if (@max(leaf_bytes, chunk_bytes) <= max_listing_bytes) return std.math.maxInt(usize);
+        return @max(min_path_bytes, max_listing_bytes / @max(positions.leaves.len, chunks));
     }
 
     pub fn deinit(self: *Leaves) void {
@@ -96,21 +137,37 @@ pub const Leaves = struct {
         index: usize,
 
         /// Writes the path escaped as `text` does, or "?" for a chunk without a leaf: a row
-        /// group can hold more chunks than the schema has leaves.
+        /// group can hold more chunks than the schema has leaves. Of a path longer than
+        /// `max_path_bytes`, it writes "…" and the end.
         pub fn format(self: Path, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             if (self.index >= self.leaves.positions.leaves.len) return writer.writeAll("?");
             var chain: [parquet.internals.schema_utils.LeafPositions.max_path_len]usize = undefined;
             var len: usize = 0;
             var element = self.leaves.positions.leaves[self.index];
+            var room = self.leaves.max_path_bytes;
+            // The bytes left out at the start of the first name that is written.
+            var skipped: usize = 0;
             while (true) {
+                const name = self.leaves.schema[element].name;
                 chain[len] = element;
                 len += 1;
+                if (name.len > room) {
+                    skipped = name.len - room;
+                    // Not inside a UTF-8 character, which has at most three continuation bytes.
+                    for (0..3) |_| {
+                        if (skipped < name.len and name[skipped] & 0xc0 == 0x80) skipped += 1;
+                    }
+                    try writer.writeAll("…");
+                    break;
+                }
                 element = self.leaves.positions.parents[element];
                 if (element == 0) break;
+                room = (room - name.len) -| 1;
             }
             while (len > 0) {
                 len -= 1;
-                try text(self.leaves.schema[chain[len]].name).format(writer);
+                try text(self.leaves.schema[chain[len]].name[skipped..]).format(writer);
+                skipped = 0;
                 if (len > 0) try writer.writeAll(".");
             }
         }
