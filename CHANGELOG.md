@@ -13,6 +13,8 @@ All notable changes to this project will be documented in this file.
 - Both writers refuse a map key that is an optional node.
 - `DynamicWriter.beginList`, `beginStruct` and `beginMap` return `error.InvalidState` where the schema has no such container or the open map entry has its key and value. `setValue`, `setStructField` and `appendNestedValue` return `error.InvalidData` for a value nested deeper than 64 levels.
 - The Arrow write refuses a column or nested field whose type only shares the storage of the schema's type, with `error.TypeMismatch`; its values were reinterpreted. It still converts small integers into wider ones, unsigned into signed by value, seconds into milliseconds, date64 into days, 32-bit and 64-bit offsets, any time zone name into a UTC timestamp, and a decimal of the same scale and no higher precision.
+- `importSchemaFromArrow` and `zp_writer_set_schema` make a 16-byte fixed-size binary column a UUID only when its Arrow schema has the extension type `arrow.uuid`; they made every such column a UUID.
+- The Arrow schema of a UUID column carries the extension type `arrow.uuid`, as PyArrow's does, so PyArrow imports the column as `uuid` and not as `fixed_size_binary[16]`.
 - Dictionary-encoded Arrow arrays are refused with `error.UnsupportedType`; their indices were written as the data. `writeRowGroupFromArrow` returns `ArrowWriteError`.
 - `zp_writer_write_row_group` refuses a batch with a null row, and `zp_writer_close` without a schema returns `ZP_ERROR_INVALID_STATE` (C and WASM).
 - `pqi validate` ends with `Invalid` when the footer's row count differs from the sum of its row groups'. `pqi cat`, `head`, `count` and `stats` count the rows of the row groups.

@@ -8,6 +8,7 @@
 //! See: https://arrow.apache.org/docs/format/CDataInterface.html
 
 const std = @import("std");
+const builtin = @import("builtin");
 const safe = @import("safe.zig");
 
 // =============================================================================
@@ -118,6 +119,42 @@ pub const ArrowArrayStream = extern struct {
 pub const ARROW_FLAG_DICTIONARY_ORDERED: i64 = 1;
 pub const ARROW_FLAG_NULLABLE: i64 = 2;
 pub const ARROW_FLAG_MAP_KEYS_SORTED: i64 = 4;
+
+/// The canonical extension type of UUIDs, whose storage is 16 bytes ("w:16").
+pub const uuid_extension = "arrow.uuid";
+
+const extension_name_key = "ARROW:extension:name";
+
+/// `ArrowSchema.metadata` of `uuid_extension`: the number of pairs, then the length and the
+/// bytes of each key and value, with the numbers as native-endian `i32`.
+pub const uuid_metadata: [*:0]const u8 = @ptrCast(&(std.mem.toBytes(@as(i32, 1)) ++
+    std.mem.toBytes(@as(i32, extension_name_key.len)) ++ extension_name_key.* ++
+    std.mem.toBytes(@as(i32, uuid_extension.len)) ++ uuid_extension.* ++ [1]u8{0}));
+
+/// The extension type that `metadata` names, or null. The metadata does not say how long it
+/// is, so the caller answers for its lengths; a negative one is an error.
+pub fn extensionName(metadata: ?[*]const u8) error{InvalidSchema}!?[]const u8 {
+    var rest = metadata orelse return null;
+    for (0..try takeMetadataInt(&rest)) |_| {
+        const key = try takeMetadataBytes(&rest);
+        const value = try takeMetadataBytes(&rest);
+        if (std.mem.eql(u8, key, extension_name_key)) return value;
+    }
+    return null;
+}
+
+fn takeMetadataBytes(rest: *[*]const u8) error{InvalidSchema}![]const u8 {
+    const len = try takeMetadataInt(rest);
+    const bytes = rest.*[0..len];
+    rest.* += len;
+    return bytes;
+}
+
+fn takeMetadataInt(rest: *[*]const u8) error{InvalidSchema}!usize {
+    const value = std.mem.readInt(i32, rest.*[0..4], builtin.cpu.arch.endian());
+    rest.* += 4;
+    return safe.cast(value) catch error.InvalidSchema;
+}
 
 // =============================================================================
 // Zig-friendly Arrow Column
