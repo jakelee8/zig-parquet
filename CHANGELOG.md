@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Breaking changes
+- Both writers, and with them the C and WASM writers, split data pages at about 1 MiB by default; they wrote one page per column chunk. A null `max_page_size` still writes one page. `DynamicWriter.setMaxPageSize` takes `?usize`.
 - `max_page_size` (default 128 MiB) also limits uncompressed and dictionary pages on read. Files that the writers of 0.3.0 wrote uncompressed, with a column above that size in one row group, need a raised `max_page_size`; the C and WASM row readers have no option for it.
 - The row API returns an error for a row group that claims no rows while its columns hold some, or that lacks column chunks. It returned no rows.
 - An encoding that does not fit a column returns `error.UnsupportedEncoding` where it is set: `addColumn`, `addColumnNested`, `setPathProperties`, `setIntEncoding`, `setFloatEncoding`, and `Writer` init for `ColumnDef.value_encoding`. `.rle_dictionary` asks for a dictionary; BOOLEAN and FIXED_LEN_BYTE_ARRAY columns have none. `DynamicWriter` now accepts `.delta_length_byte_array` and `.delta_byte_array` for byte array columns and `.byte_stream_split` for fixed-length ones.

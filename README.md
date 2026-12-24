@@ -367,7 +367,7 @@ col_writer.max_page_size = 64 * 1024;
 // ... write*Column calls / close as usual
 ```
 
-`max_page_size` defaults to null, which writes each column chunk as one data page; `write_page_index` defaults to false. Set `write_page_index` before writing: changing it after the first column is written (`Writer`) or after `begin()` (`DynamicWriter`) returns `error.InvalidState` at the next write or at `close`. The page indexes are written after the last row group, before the footer. Each data page of a flat or nested column gets an index entry with its own min, max and null count. Pages of list, struct and map columns end only before a row, so a page can hold more than `max_page_size` bytes when one row does. Inspect what you wrote with `pqi page-index <file>`.
+`max_page_size` defaults to 1 MiB; a value or row larger than it gets a page of its own. Null writes each column chunk as one data page, and reading a page above 128 MiB needs a raised `max_page_size` read limit; no limit lets this library read a page of more than 64 Mi (67,108,864) entries. A page holds up to eight entries per byte of the size. `write_page_index` defaults to false. Set `write_page_index` before writing: changing it after the first column is written (`Writer`) or after `begin()` (`DynamicWriter`) returns `error.InvalidState` at the next write or at `close`. The page indexes are written after the last row group, before the footer. Each data page of a flat or nested column gets an index entry with its own min, max and null count. Pages of list, struct and map columns end only before a row, so a page can hold more than `max_page_size` bytes when one row does. Inspect what you wrote with `pqi page-index <file>`.
 
 ## Supported Types
 
@@ -472,7 +472,7 @@ Global defaults apply to any column/leaf without an explicit override:
 ```zig
 writer.setUseDictionary(false);        // disable dictionary encoding globally
 try writer.setIntEncoding(.delta_binary_packed);  // default for int columns
-writer.setMaxPageSize(1_048_576);      // 1MB page size limit
+writer.setMaxPageSize(64 * 1024);      // target page size
 ```
 
 ### Build Sizes
