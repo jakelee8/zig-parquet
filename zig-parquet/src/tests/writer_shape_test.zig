@@ -283,7 +283,14 @@ test "addRow adds nothing when an allocation fails, at each allocation in turn" 
         failing.resize_fail_index = failing.resize_index;
         var failed = false;
         for (0..row_count) |i| {
-            try setNestedRow(&writer, i, record);
+            // The setters copy, so they can fail too; setting a row again replaces it.
+            setNestedRow(&writer, i, record) catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                failed = true;
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                try setNestedRow(&writer, i, record);
+            };
             writer.addRow() catch |err| {
                 try testing.expectEqual(error.OutOfMemory, err);
                 failed = true;
