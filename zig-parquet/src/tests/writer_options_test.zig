@@ -298,6 +298,8 @@ test "writer options: a dictionary beyond its limit gives way to the int and flo
     try writer.addColumn("float", .float_, .{});
     try writer.addColumnNested("nested_int", try writer.allocSchemaNode(.{ .int32 = .{} }), .{});
     try writer.addColumnNested("nested_float", try writer.allocSchemaNode(.{ .float = .{} }), .{});
+    try writer.addColumn("own", .int64, .{ .encoding = .delta_binary_packed });
+    try writer.setPathProperties("own", .{ .use_dictionary = true });
     try writer.begin();
     for (0..10) |i| {
         const number: i32 = @intCast(i);
@@ -305,6 +307,7 @@ test "writer options: a dictionary beyond its limit gives way to the int and flo
         try writer.setFloat(1, @floatFromInt(i));
         try writer.setValue(2, .{ .int32_val = number });
         try writer.setValue(3, .{ .float_val = @floatFromInt(i) });
+        try writer.setInt64(4, number);
         try writer.addRow();
     }
     try writer.close();
@@ -312,8 +315,11 @@ test "writer options: a dictionary beyond its limit gives way to the int and flo
     defer allocator.free(bytes);
     var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
     defer reader.deinit();
-    for (reader.metadata.row_groups[0].columns, 0..) |chunk, i| {
+    const chunks = reader.metadata.row_groups[0].columns;
+    for (chunks[0..4], 0..) |chunk, i| {
         try expectEncoding(chunk, if (i % 2 == 0) .delta_binary_packed else .byte_stream_split);
-        try std.testing.expectEqual(null, chunk.meta_data.?.dictionary_page_offset);
     }
+    // A column's own encoding is also what its path's dictionary gives way to.
+    try expectEncoding(chunks[4], .delta_binary_packed);
+    for (chunks) |chunk| try std.testing.expectEqual(null, chunk.meta_data.?.dictionary_page_offset);
 }

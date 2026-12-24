@@ -549,7 +549,10 @@ pub const DynamicWriter = struct {
             .float, .double => self.float_encoding,
             else => .plain,
         };
-        const without_dictionary: format.Encoding = if (setting == .rle_dictionary) .plain else setting;
+        // Also what a dictionary beyond a limit gives way to.
+        const without_dictionary: format.Encoding = for (levels) |level| {
+            if (level.encoding) |encoding| if (encoding != .rle_dictionary) break encoding;
+        } else if (setting == .rle_dictionary) .plain else setting;
         const dictionary = for (levels) |level| {
             if (level.encoding) |encoding| break encoding == .rle_dictionary;
             if (level.use_dictionary) |use| break use;
@@ -559,9 +562,7 @@ pub const DynamicWriter = struct {
             .fallback = without_dictionary,
             .size_limit = pp.dictionary_size_limit orelse cp.dictionary_size_limit orelse self.dictionary_size_limit,
             .cardinality_threshold = self.dictionary_cardinality_threshold,
-        } } else .{ .direct = for (levels) |level| {
-            if (level.encoding) |encoding| if (encoding != .rle_dictionary) break encoding;
-        } else without_dictionary };
+        } } else .{ .direct = without_dictionary };
 
         return .{
             .codec = pp.compression orelse column.codec,

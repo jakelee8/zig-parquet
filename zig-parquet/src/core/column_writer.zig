@@ -216,7 +216,8 @@ pub const WrittenChunk = struct {
 };
 
 /// The footer's row group of `chunks`, which each have metadata. Its offset is that of its
-/// first chunk, and it has none without a chunk: chunks can be written in any order and after unused bytes.
+/// first chunk: chunks can be written in any order and after unused bytes. A row group without
+/// a chunk has no offset.
 pub fn rowGroup(
     chunks: []format.ColumnChunk,
     num_rows: i64,
