@@ -206,7 +206,8 @@ int zp_reader_get_schema(zp_reader_t handle,
  * above 64 MiB, a DELTA_BYTE_ARRAY page whose values take more than 256 MiB,
  * or a column that decodes to more than 4 GiB (1 GiB on 32-bit targets).
  * Read such a row group with a stream, whose options set the page and column
- * limits and the rows per batch.
+ * limits and the rows per batch. Only the row reader reads a larger
+ * dictionary: see zp_row_reader_set_limits().
  *
  * @param handle       Reader handle.
  * @param rg_index     Row group index (0-based).
