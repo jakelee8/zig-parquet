@@ -7,7 +7,7 @@
 const std = @import("std");
 const test_util = @import("../core/test_util.zig");
 const build_options = @import("build_options");
-const c_snappy = @import("../core/compress/c_snappy.zig");
+const c_snappy = if (build_options.enable_snappy) @import("../core/compress/c_snappy.zig") else struct {};
 const zig_snappy = @import("../core/compress/snappy.zig");
 
 const both_enabled = build_options.enable_snappy and build_options.enable_zig_snappy;

@@ -7,7 +7,7 @@
 const std = @import("std");
 const test_util = @import("../core/test_util.zig");
 const build_options = @import("build_options");
-const c_gzip = @import("../core/compress/c_gzip.zig");
+const c_gzip = if (build_options.enable_gzip) @import("../core/compress/c_gzip.zig") else struct {};
 const zig_gzip = @import("../core/compress/gzip.zig");
 
 const both_enabled = build_options.enable_gzip and build_options.enable_zig_gzip;

@@ -7,7 +7,7 @@
 const std = @import("std");
 const test_util = @import("../core/test_util.zig");
 const build_options = @import("build_options");
-const c_zstd = @import("../core/compress/c_zstd.zig");
+const c_zstd = if (build_options.enable_zstd) @import("../core/compress/c_zstd.zig") else struct {};
 const zig_zstd = @import("../core/compress/zstd.zig");
 
 const both_enabled = build_options.enable_zstd and build_options.enable_zig_zstd;
