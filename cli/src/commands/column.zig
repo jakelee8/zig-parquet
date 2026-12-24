@@ -54,26 +54,40 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
 /// The column that `name` names: the one with that dotted path, or else the one whose own name
 /// it is. Exits with an error when no column or several have it.
 fn selectLeaf(stderr: *std.Io.Writer, leaves: *const helpers.Leaves, name: []const u8) !usize {
-    const by_path = for (leaves.paths) |path| {
+    var matches: Matches = .{ .leaves = leaves, .name = name, .by_path = for (leaves.paths) |path| {
         if (std.mem.eql(u8, path, name)) break true;
-    } else false;
-    var found: ?usize = null;
-    var ambiguous = false;
-    for (leaves.columns, leaves.paths, 0..) |leaf, path, index| {
-        if (!std.mem.eql(u8, if (by_path) path else leaf.element.name, name)) continue;
-        if (found) |first| {
-            if (!ambiguous) try stderr.print("Error: Column name '{f}' is ambiguous. Columns with it:\n  {f}\n", .{ helpers.text(name), helpers.text(leaves.paths[first]) });
-            ambiguous = true;
-            try stderr.print("  {f}\n", .{helpers.text(path)});
-        } else found = index;
-    }
-    if (!ambiguous) {
-        if (found) |index| return index;
+    } else false };
+    if (matches.next()) |first| {
+        var other = matches.next() orelse return first;
+        try stderr.print("Error: Column name '{f}' is ambiguous. Columns with it:\n  {f}\n", .{ helpers.text(name), helpers.text(leaves.paths[first]) });
+        while (true) {
+            try stderr.print("  {f}\n", .{helpers.text(leaves.paths[other])});
+            other = matches.next() orelse break;
+        }
+    } else {
         try stderr.print("Error: Column '{f}' not found\n", .{helpers.text(name)});
     }
     try stderr.flush();
     std.process.exit(1);
 }
+
+/// The indices of the columns whose dotted path, or else whose own name, is `name`.
+const Matches = struct {
+    leaves: *const helpers.Leaves,
+    name: []const u8,
+    by_path: bool,
+    index: usize = 0,
+
+    fn next(self: *Matches) ?usize {
+        while (self.index < self.leaves.columns.len) {
+            const index = self.index;
+            self.index += 1;
+            const own = if (self.by_path) self.leaves.paths[index] else self.leaves.columns[index].element.name;
+            if (std.mem.eql(u8, own, self.name)) return index;
+        }
+        return null;
+    }
+};
 
 fn printAllColumnsSummary(
     stdout: *std.Io.Writer,

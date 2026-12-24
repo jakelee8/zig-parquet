@@ -39,11 +39,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
 
     var leaves = try helpers.Leaves.init(allocator, reader.getSchema());
     defer leaves.deinit();
-    const rows = helpers.rowCount(reader.metadata.row_groups) catch |err| {
-        try stderr.print("Error: Cannot count the rows: {}\n", .{err});
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    const rows = try helpers.rowCount(reader.metadata.row_groups);
 
     // Determine compression codec(s) used
     var compression_set = std.AutoHashMap(parquet.format.CompressionCodec, void).init(allocator);

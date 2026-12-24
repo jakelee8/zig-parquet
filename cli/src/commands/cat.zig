@@ -39,6 +39,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
 
     var most_rows: u128 = 0;
     if (json_mode) {
+        // A negative count is an error of the read.
         for (reader.metadata.row_groups) |rg| most_rows = @max(most_rows, std.math.cast(u64, rg.num_rows) orelse 0);
     } else {
         most_rows = try helpers.rowCount(reader.metadata.row_groups);
@@ -57,11 +58,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
     printed catch |err| switch (err) {
         error.AllocationLimitExceeded => {
             try stdout.flush();
-            try stderr.writeAll("Error: ");
-            try helpers.writeLimitMet(stderr, allocator, &reader, reader.metadata.row_groups);
-            try stderr.writeAll("\n");
-            try stderr.flush();
-            std.process.exit(1);
+            try helpers.exitAtLimit(stderr, allocator, &reader);
         },
         else => return err,
     };

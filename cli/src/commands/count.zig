@@ -27,11 +27,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
-    const rows = helpers.rowCount(reader.metadata.row_groups) catch |err| {
-        try stderr.print("Error: Cannot count the rows: {}\n", .{err});
-        try stderr.flush();
-        std.process.exit(1);
-    };
-    try stdout.print("{}\n", .{rows});
+    try stdout.print("{}\n", .{try helpers.rowCount(reader.metadata.row_groups)});
     try stdout.flush();
 }

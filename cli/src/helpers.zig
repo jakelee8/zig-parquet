@@ -129,6 +129,15 @@ pub fn rowCount(row_groups: []const parquet.format.RowGroup) error{InvalidRowCou
     return total;
 }
 
+/// Ends the command after a read of the file met one of the reader's limits.
+pub fn exitAtLimit(stderr: *std.Io.Writer, allocator: std.mem.Allocator, reader: *parquet.DynamicReader) !noreturn {
+    try stderr.writeAll("Error: ");
+    try writeLimitMet(stderr, allocator, reader, reader.metadata.row_groups);
+    try stderr.writeAll("\n");
+    try stderr.flush();
+    std.process.exit(1);
+}
+
 /// Says which of the reader's limits an `error.AllocationLimitExceeded` from a read of
 /// `row_groups` met. The page headers show whether a page or a dictionary is too large;
 /// otherwise it is the values of one read or the bytes of a decoded column.

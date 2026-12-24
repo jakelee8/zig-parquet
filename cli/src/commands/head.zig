@@ -32,13 +32,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, num_
     defer columns.deinit(allocator);
 
     cat.printTable(allocator, &reader, columns, num_rows, stdout) catch |err| switch (err) {
-        error.AllocationLimitExceeded => {
-            try stderr.writeAll("Error: ");
-            try helpers.writeLimitMet(stderr, allocator, &reader, reader.metadata.row_groups);
-            try stderr.writeAll("\n");
-            try stderr.flush();
-            std.process.exit(1);
-        },
+        error.AllocationLimitExceeded => try helpers.exitAtLimit(stderr, allocator, &reader),
         else => return err,
     };
     try stdout.flush();
