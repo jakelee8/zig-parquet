@@ -45,59 +45,31 @@ test "Arrow arrays match PyArrow on the test files with nested columns" {
         std.debug.print("cannot read ../test-files-arrow/nested_reference.json ({s}); regenerate the test files: cd test-files-arrow && uv run python generate.py\n", .{@errorName(err)});
         return err;
     };
-    const reference = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_text, .{});
-
-    const totals = try compareAllFiles(reference.object, null, false, null, 0);
-    std.debug.print("\nPyArrow comparison: {d} files ({d} more unreadable by PyArrow), {d} columns: {d} equal, {d} differ, {d} read errors\n", .{
-        totals.files, totals.pyarrow_errors, totals.columns, totals.equal, totals.differ, totals.read_errors,
-    });
-    try std.testing.expectEqual(@as(usize, 0), totals.differ);
-    try std.testing.expectEqual(@as(usize, 0), totals.read_errors);
-}
-
-test "Arrow batches match PyArrow on the test files with nested columns" {
-    const io = std.testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const json_text = try std.Io.Dir.cwd().readFileAlloc(io, "../test-files-arrow/nested_reference.json", arena, .limited(1 << 30));
-    const reference = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_text, .{});
-
-    // 7 rows per batch cuts inside pages; 1000 cuts mostly at or near page ends. The second
-    // pass reads byte arrays with i64 offsets.
-    for ([_]usize{ 7, 1000 }, [_]bool{ false, true }) |batch_rows, large| {
-        const totals = try compareAllFiles(reference.object, batch_rows, large, null, 0);
-        std.debug.print("\nPyArrow comparison, {d} rows per batch{s}: {d} files, {d} columns: {d} equal, {d} differ, {d} read errors\n", .{
-            batch_rows, if (large) ", i64 offsets" else "", totals.files, totals.columns, totals.equal, totals.differ, totals.read_errors,
-        });
-        try std.testing.expectEqual(@as(usize, 0), totals.differ);
-        try std.testing.expectEqual(@as(usize, 0), totals.read_errors);
-    }
-}
-
-test "Arrow arrays and batches match PyArrow when leaves are decoded on 4 threads" {
-    const io = std.testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const json_text = try std.Io.Dir.cwd().readFileAlloc(io, "../test-files-arrow/nested_reference.json", arena, .limited(1 << 30));
-    const reference = try std.json.parseFromSliceLeaky(std.json.Value, arena, json_text, .{});
+    const reference = try splitReference(arena, json_text);
 
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{ .async_limit = .limited(3) });
     defer threaded.deinit();
 
-    // Whole row groups, then batches of 7 rows; each without and with read-ahead (one row
-    // group per read here, so the batches take rows from the one decoded row group).
-    for ([_]?usize{ null, 7 }) |batch_rows| for ([_]usize{ 0, 1 }) |read_ahead| {
-        const totals = try compareAllFiles(reference.object, batch_rows, false, threaded.io(), read_ahead);
-        std.debug.print("\nPyArrow comparison, 4 threads, {s}{s}: {d} files, {d} columns: {d} equal, {d} differ, {d} read errors\n", .{
-            if (batch_rows == null) "row groups" else "7 rows per batch", if (read_ahead > 0) ", read-ahead" else "", totals.files, totals.columns, totals.equal, totals.differ, totals.read_errors,
+    // Whole row groups, then batches of 7 rows, which cut inside pages; each decoded on 4
+    // threads, without and with read-ahead (one row group per read here, so the batches take
+    // rows from the one decoded row group). Batches of 1000 rows cut mostly at or near page
+    // ends; they read byte arrays with i64 offsets, on the calling thread.
+    const Pass = struct { batch_rows: ?usize, large: bool = false, io: ?std.Io, read_ahead: usize = 0 };
+    const passes = [_]Pass{
+        .{ .batch_rows = null, .io = threaded.io() },
+        .{ .batch_rows = null, .io = threaded.io(), .read_ahead = 1 },
+        .{ .batch_rows = 7, .io = threaded.io() },
+        .{ .batch_rows = 7, .io = threaded.io(), .read_ahead = 1 },
+        .{ .batch_rows = 1000, .large = true, .io = null },
+    };
+    for (passes) |pass| {
+        const totals = try compareAllFiles(reference, pass.batch_rows, pass.large, pass.io, pass.read_ahead);
+        std.debug.print("\nPyArrow comparison, batch_rows {?d}, read-ahead {d}: {d} files ({d} more unreadable by PyArrow), {d} columns: {d} equal, {d} differ, {d} read errors\n", .{
+            pass.batch_rows, pass.read_ahead, totals.files, totals.pyarrow_errors, totals.columns, totals.equal, totals.differ, totals.read_errors,
         });
         try std.testing.expectEqual(@as(usize, 0), totals.differ);
         try std.testing.expectEqual(@as(usize, 0), totals.read_errors);
-    };
+    }
 }
 
 test "Arrow batches spanning row groups equal row group reads on the test files" {
@@ -423,15 +395,35 @@ fn canonColumn(
     }
 }
 
+/// One file of the reference: its path and the JSON text of what PyArrow read from it.
+const ReferenceFile = struct { path: []const u8, json: []const u8 };
+
+/// The files of the reference, unparsed: each comparison parses its own and frees it, so the
+/// parsed trees of all files are not held at once.
+fn splitReference(arena: Allocator, json_text: []const u8) ![]ReferenceFile {
+    var scanner = std.json.Scanner.initCompleteInput(arena, json_text);
+    if (try scanner.next() != .object_begin) return error.UnexpectedToken;
+    var files: std.ArrayList(ReferenceFile) = .empty;
+    while (try scanner.peekNextTokenType() != .object_end) {
+        const path = switch (try scanner.nextAlloc(arena, .alloc_if_needed)) {
+            .string, .allocated_string => |s| s,
+            else => return error.UnexpectedToken,
+        };
+        _ = try scanner.peekNextTokenType(); // moves the cursor to the value
+        const start = scanner.cursor;
+        try scanner.skipValue();
+        try files.append(arena, .{ .path = path, .json = json_text[start..scanner.cursor] });
+    }
+    return files.items;
+}
+
 /// Compares every file of `reference` with PyArrow's reading of it (`compareFileWithReference`).
-/// The files are compared as tasks of `std.testing.io`, so several at a time; leaks fail the
-/// comparison of the file that leaked.
-fn compareAllFiles(reference: std.json.ObjectMap, batch_rows: ?usize, large: bool, decode_io: ?std.Io, read_ahead: usize) !NestedTotals {
+/// The files are compared as tasks, so several at a time; leaks fail the comparison of the file
+/// that leaked.
+fn compareAllFiles(reference: []const ReferenceFile, batch_rows: ?usize, large: bool, decode_io: ?std.Io, read_ahead: usize) !NestedTotals {
     const allocator = std.testing.allocator;
-    const io = std.testing.io;
     const FileJob = struct {
-        path: []const u8,
-        columns: std.json.ObjectMap,
+        file: ReferenceFile,
         totals: NestedTotals = .{},
         err: ?anyerror = null,
 
@@ -441,7 +433,7 @@ fn compareAllFiles(reference: std.json.ObjectMap, batch_rows: ?usize, large: boo
         /// take about 90 s for each of the largest files.
         fn run(job: *@This(), rows: ?usize, large_offsets: bool, dio: ?std.Io, ahead: usize) void {
             var gpa: test_util.LeakCheckAllocator = .init;
-            compareFileWithReference(gpa.allocator(), job.path, job.columns, &job.totals, rows, large_offsets, dio, ahead) catch |e| {
+            compareFileWithReference(gpa.allocator(), job.file, &job.totals, rows, large_offsets, dio, ahead) catch |e| {
                 job.err = e;
             };
             if (gpa.deinit() == .leak and job.err == null) job.err = error.MemoryLeak;
@@ -451,22 +443,19 @@ fn compareAllFiles(reference: std.json.ObjectMap, batch_rows: ?usize, large: boo
     var totals: NestedTotals = .{};
     var jobs: std.ArrayList(FileJob) = .empty;
     defer jobs.deinit(allocator);
-    var it = reference.iterator();
-    while (it.next()) |entry| {
-        const columns = entry.value_ptr.*.object;
-        if (columns.get("error") != null) {
-            totals.pyarrow_errors += 1;
-            continue;
-        }
-        try jobs.append(allocator, .{ .path = entry.key_ptr.*, .columns = columns });
-    }
+    for (reference) |file| try jobs.append(allocator, .{ .file = file });
+    // Few files at a time: the decoded columns of each are held while it is compared.
+    var files_io: std.Io.Threaded = .init(allocator, .{ .async_limit = .limited(3) });
+    defer files_io.deinit();
+    const io = files_io.io();
     var group: std.Io.Group = .init;
     for (jobs.items) |*job| group.async(io, FileJob.run, .{ job, batch_rows, large, decode_io, read_ahead });
     try group.await(io);
 
-    totals.files = jobs.items.len;
     for (jobs.items) |job| {
         if (job.err) |e| return e;
+        totals.files += job.totals.files;
+        totals.pyarrow_errors += job.totals.pyarrow_errors;
         totals.columns += job.totals.columns;
         totals.equal += job.totals.equal;
         totals.differ += job.totals.differ;
@@ -475,13 +464,21 @@ fn compareAllFiles(reference: std.json.ObjectMap, batch_rows: ?usize, large: boo
     return totals;
 }
 
-fn compareFileWithReference(allocator: Allocator, path: []const u8, reference: std.json.ObjectMap, totals: *NestedTotals, batch_rows: ?usize, large: bool, decode_io: ?std.Io, read_ahead: usize) !void {
+fn compareFileWithReference(allocator: Allocator, reference_file: ReferenceFile, totals: *NestedTotals, batch_rows: ?usize, large: bool, decode_io: ?std.Io, read_ahead: usize) !void {
     const io = std.testing.io;
     // The reader and the Arrow read use `allocator`, which fails the file's job on a leak; the
     // arena holds the test's own text.
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+
+    const path = reference_file.path;
+    const reference = (try std.json.parseFromSliceLeaky(std.json.Value, arena, reference_file.json, .{})).object;
+    if (reference.get("error") != null) {
+        totals.pyarrow_errors += 1;
+        return;
+    }
+    totals.files += 1;
 
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);

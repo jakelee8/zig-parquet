@@ -26,102 +26,37 @@ const max_arrow_depth = @import("import.zig").max_arrow_depth;
 const ArrowFormatInfo = @import("import.zig").ArrowFormatInfo;
 const arrowDecimalAt = @import("write_values.zig").arrowDecimalAt;
 const canonEntry = @import("compare_test.zig").canonEntry;
-const column_def_mod = @import("../column_def.zig");
-const MapEntry = @import("../map_encoder.zig").MapEntry;
 
-test "schema conversion - flat types" {
+test "a flat schema is exported as Arrow formats and imported back" {
     const allocator = std.testing.allocator;
 
-    // Build a simple Parquet schema: root → col1(int32), col2(string)
-    const schema_elems = [_]format.SchemaElement{
-        .{ .name = "root", .num_children = 2 },
-        .{ .name = "id", .type_ = .int32, .repetition_type = .required },
+    var schema_elems = [_]format.SchemaElement{
+        .{ .name = "root", .num_children = 4 },
+        .{ .name = "id", .type_ = .int64, .repetition_type = .required },
         .{ .name = "name", .type_ = .byte_array, .repetition_type = .optional, .logical_type = .string },
-    };
-
-    const metadata = format.FileMetaData{
-        .version = 2,
-        .schema = @constCast(&schema_elems),
-        .num_rows = 0,
-        .row_groups = &.{},
-    };
-
-    var arrow_schema = try exportSchemaAsArrow(allocator, metadata);
-    defer arrow_schema.doRelease();
-
-    // Verify root is struct
-    try std.testing.expectEqualStrings("+s", std.mem.sliceTo(arrow_schema.format, 0));
-    try std.testing.expectEqual(@as(i64, 2), arrow_schema.n_children);
-
-    // Verify children
-    const children: [*]*ArrowSchema = arrow_schema.children.?;
-
-    // col1: int32, required
-    const col1 = children[0];
-    try std.testing.expectEqualStrings("i", std.mem.sliceTo(col1.format, 0));
-    try std.testing.expectEqualStrings("id", std.mem.sliceTo(col1.name.?, 0));
-    try std.testing.expectEqual(@as(i64, 0), col1.flags & arrow.ARROW_FLAG_NULLABLE);
-
-    // col2: string, optional
-    const col2 = children[1];
-    try std.testing.expectEqualStrings("u", std.mem.sliceTo(col2.format, 0));
-    try std.testing.expectEqualStrings("name", std.mem.sliceTo(col2.name.?, 0));
-    try std.testing.expect((col2.flags & arrow.ARROW_FLAG_NULLABLE) != 0);
-}
-
-test "schema conversion - temporal types" {
-    const allocator = std.testing.allocator;
-
-    const schema_elems = [_]format.SchemaElement{
-        .{ .name = "root", .num_children = 2 },
         .{ .name = "created", .type_ = .int32, .repetition_type = .optional, .logical_type = .date },
         .{ .name = "ts", .type_ = .int64, .repetition_type = .optional, .logical_type = .{ .timestamp = .{ .is_adjusted_to_utc = true, .unit = .micros } } },
     };
-
-    const metadata = format.FileMetaData{
-        .version = 2,
-        .schema = @constCast(&schema_elems),
-        .num_rows = 0,
-        .row_groups = &.{},
-    };
-
-    var arrow_schema = try exportSchemaAsArrow(allocator, metadata);
+    var arrow_schema = try exportSchemaAsArrow(allocator, .{ .version = 2, .schema = &schema_elems, .num_rows = 0, .row_groups = &.{} });
     defer arrow_schema.doRelease();
+    try std.testing.expectEqualStrings("+s", std.mem.span(arrow_schema.format));
 
-    const children: [*]*ArrowSchema = arrow_schema.children.?;
-    try std.testing.expectEqualStrings("tdD", std.mem.sliceTo(children[0].format, 0));
-    try std.testing.expectEqualStrings("tsu:UTC", std.mem.sliceTo(children[1].format, 0));
-}
-
-test "import schema from arrow - flat types" {
-    const allocator = std.testing.allocator;
-
-    // Build an Arrow schema manually
-    const schema_elems = [_]format.SchemaElement{
-        .{ .name = "root", .num_children = 2 },
-        .{ .name = "id", .type_ = .int32, .repetition_type = .required },
-        .{ .name = "name", .type_ = .byte_array, .repetition_type = .optional, .logical_type = .string },
-    };
-
-    const metadata = format.FileMetaData{
-        .version = 2,
-        .schema = @constCast(&schema_elems),
-        .num_rows = 0,
-        .row_groups = &.{},
-    };
-
-    var arrow_schema = try exportSchemaAsArrow(allocator, metadata);
-    defer arrow_schema.doRelease();
-
-    // Import back to ColumnDef
     const col_defs = try importSchemaFromArrow(allocator, &arrow_schema);
     defer freeImportedColumnDefs(allocator, col_defs);
 
-    try std.testing.expectEqual(@as(usize, 2), col_defs.len);
-    try std.testing.expectEqual(format.PhysicalType.int32, col_defs[0].type_);
-    try std.testing.expectEqual(false, col_defs[0].optional);
-    try std.testing.expectEqual(format.PhysicalType.byte_array, col_defs[1].type_);
-    try std.testing.expectEqual(true, col_defs[1].optional);
+    const names = [_][]const u8{ "id", "name", "created", "ts" };
+    const formats = [_][]const u8{ "l", "u", "tdD", "tsu:UTC" };
+    const physical = [_]format.PhysicalType{ .int64, .byte_array, .int32, .int64 };
+    try std.testing.expectEqual(names.len, col_defs.len);
+    for (names, formats, physical, col_defs, 0..) |name, fmt, type_, def, i| {
+        const child = arrow_schema.children.?[i];
+        try std.testing.expectEqualStrings(name, std.mem.span(child.name.?));
+        try std.testing.expectEqualStrings(fmt, std.mem.span(child.format));
+        try std.testing.expectEqual(type_, def.type_);
+        // Only `id` is required.
+        try std.testing.expectEqual(i != 0, def.optional);
+        try std.testing.expectEqual(i != 0, child.flags & arrow.ARROW_FLAG_NULLABLE != 0);
+    }
 }
 
 // ============================================================================
@@ -130,66 +65,6 @@ test "import schema from arrow - flat types" {
 
 const api_writer_mod = @import("../../api/zig/writer.zig");
 const api_reader_mod = @import("../../api/zig/reader.zig");
-
-test "round-trip: write parquet, read as arrow - int32 + string" {
-    const allocator = std.testing.allocator;
-
-    // Write a Parquet file to buffer
-    var writer = try api_writer_mod.writeToBuffer(allocator, &.{
-        .{ .name = "id", .type_ = .int32, .optional = true },
-        .{ .name = "name", .type_ = .byte_array, .optional = true, .logical_type = .string },
-    });
-
-    try writer.writeColumnOptional(i32, 0, &.{
-        .{ .value = 1 }, .{ .value = 2 }, .null_value, .{ .value = 4 },
-    });
-    try writer.writeColumnOptional([]const u8, 1, &.{
-        .{ .value = "alice" }, .null_value, .{ .value = "charlie" }, .{ .value = "diana" },
-    });
-
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    // Verify INT32 column
-    try std.testing.expectEqual(@as(usize, 2), result.arrays.len);
-    const int_arr = &result.arrays[0];
-    try std.testing.expectEqual(@as(i64, 4), int_arr.length);
-    try std.testing.expectEqual(@as(i64, 1), int_arr.null_count);
-
-    const int_data: [*]const i32 = @ptrCast(@alignCast(int_arr.buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 1), int_data[0]);
-    try std.testing.expectEqual(@as(i32, 2), int_data[1]);
-    try std.testing.expectEqual(@as(i32, 4), int_data[3]);
-
-    const int_validity: [*]const u8 = @ptrCast(@alignCast(int_arr.buffers[0].?));
-    try std.testing.expect(arrow.getBit(int_validity[0..1], 0));
-    try std.testing.expect(arrow.getBit(int_validity[0..1], 1));
-    try std.testing.expect(!arrow.getBit(int_validity[0..1], 2));
-    try std.testing.expect(arrow.getBit(int_validity[0..1], 3));
-
-    // Verify string column
-    const str_arr = &result.arrays[1];
-    try std.testing.expectEqual(@as(i64, 4), str_arr.length);
-    try std.testing.expectEqual(@as(i64, 1), str_arr.null_count);
-    try std.testing.expectEqual(@as(i64, 3), str_arr.n_buffers);
-
-    const str_offsets: [*]const i32 = @ptrCast(@alignCast(str_arr.buffers[1].?));
-    const str_data: [*]const u8 = @ptrCast(@alignCast(str_arr.buffers[2].?));
-    const s0_start: usize = @intCast(str_offsets[0]);
-    const s0_end: usize = @intCast(str_offsets[1]);
-    try std.testing.expectEqualStrings("alice", str_data[s0_start..s0_end]);
-
-    const str_validity: [*]const u8 = @ptrCast(@alignCast(str_arr.buffers[0].?));
-    try std.testing.expect(!arrow.getBit(str_validity[0..1], 1));
-}
 
 test "projected read returns a schema of the selected columns" {
     const allocator = std.testing.allocator;
@@ -340,561 +215,95 @@ test "batches span row groups" {
     try std.testing.expect((try whole.next()) == null);
 }
 
-test "round-trip: arrow write then arrow read - int64 + float64" {
+test "flat Arrow arrays are written in the unit and width of their column" {
     const allocator = std.testing.allocator;
 
-    // Step 1: Build Arrow arrays manually
-    const n: usize = 3;
-    const bitmap_len = 1;
+    // Row 1 is null in every column.
+    var validity = [_]u8{0b101};
+    var i8s = [_]i8{ -128, 0, 127 };
+    var u8s = [_]u8{ 0, 0, 255 };
+    var u32s = [_]u32{ 2147483648, 0, 4294967295 };
+    var i64s = [_]i64{ 100, 0, -300 };
+    var f64s = [_]f64{ 1.5, 0, 3.25 };
+    var date64 = [_]i64{ 1705363200000, 0, 0 };
+    var seconds32 = [_]i32{ 3600, 0, 7200 };
+    var millis32 = [_]i32{ 3600000, 0, 7200000 };
+    var seconds = [_]i64{ 1705312200, 0, 86400 };
+    var millis = [_]i64{ 1705312200000, 0, 86400000 };
+    var micros = [_]i64{ 1705312200000000, 0, 1 };
+    var days = [_]i32{ 19738, 0, -1 };
+    var bools = [_]u8{0b001};
+    var offsets = [_]i64{ 0, 5, 5, 10 };
+    const chars = "helloworld";
 
-    // INT64 column
-    const i64_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(i64_validity);
-    @memset(i64_validity, 0xFF);
-
-    const i64_data = try allocator.alloc(u8, n * 8);
-    defer allocator.free(i64_data);
-    const i64_typed: [*]i64 = @ptrCast(@alignCast(i64_data.ptr));
-    i64_typed[0] = 100;
-    i64_typed[1] = 200;
-    i64_typed[2] = 300;
-
-    var i64_buffers = [_]?*anyopaque{ @ptrCast(i64_validity.ptr), @ptrCast(i64_data.ptr) };
-    const i64_arr = ArrowArray{
-        .length = 3,
-        .null_count = 0,
-        .offset = 0,
-        .n_buffers = 2,
-        .n_children = 0,
-        .buffers = &i64_buffers,
-        .children = null,
-        .dictionary = null,
-        .release = null,
-        .private_data = null,
+    // Each column: the Arrow format and values, and the Parquet type and values read back.
+    const Column = struct { format: [*:0]const u8, name: [:0]const u8, values: *anyopaque, def: ColumnDef, expected: []const i64 };
+    const columns = [_]Column{
+        .{ .format = "c", .name = "i8", .values = &i8s, .def = .{ .name = "i8", .type_ = .int32 }, .expected = &.{ -128, 127 } },
+        .{ .format = "C", .name = "u8", .values = &u8s, .def = .{ .name = "u8", .type_ = .int32 }, .expected = &.{ 0, 255 } },
+        .{ .format = "I", .name = "u32", .values = &u32s, .def = .{ .name = "u32", .type_ = .int64 }, .expected = &.{ 2147483648, 4294967295 } },
+        .{ .format = "l", .name = "i64", .values = &i64s, .def = .{ .name = "i64", .type_ = .int64 }, .expected = &.{ 100, -300 } },
+        .{ .format = "g", .name = "f64", .values = &f64s, .def = .{ .name = "f64", .type_ = .double }, .expected = &.{ @bitCast(@as(f64, 1.5)), @bitCast(@as(f64, 3.25)) } },
+        .{ .format = "tdm", .name = "date64", .values = &date64, .def = .{ .name = "date64", .type_ = .int32, .logical_type = .date }, .expected = &.{ 19738, 0 } },
+        .{ .format = "tts", .name = "time_s", .values = &seconds32, .def = .{ .name = "time_s", .type_ = .int32, .logical_type = .{ .time = .{ .is_adjusted_to_utc = false, .unit = .millis } } }, .expected = &.{ 3600000, 7200000 } },
+        .{ .format = "ttm", .name = "time_ms", .values = &millis32, .def = .{ .name = "time_ms", .type_ = .int32, .logical_type = .{ .time = .{ .is_adjusted_to_utc = false, .unit = .millis } } }, .expected = &.{ 3600000, 7200000 } },
+        .{ .format = "tss:UTC", .name = "ts_s", .values = &seconds, .def = .{ .name = "ts_s", .type_ = .int64, .logical_type = .{ .timestamp = .{ .is_adjusted_to_utc = true, .unit = .millis } } }, .expected = &.{ 1705312200000, 86400000 } },
+        .{ .format = "tsm:UTC", .name = "ts_ms", .values = &millis, .def = .{ .name = "ts_ms", .type_ = .int64, .logical_type = .{ .timestamp = .{ .is_adjusted_to_utc = true, .unit = .millis } } }, .expected = &.{ 1705312200000, 86400000 } },
+        .{ .format = "tsu:UTC", .name = "ts_us", .values = &micros, .def = .{ .name = "ts_us", .type_ = .int64, .logical_type = .{ .timestamp = .{ .is_adjusted_to_utc = true, .unit = .micros } } }, .expected = &.{ 1705312200000000, 1 } },
+        .{ .format = "tdD", .name = "date", .values = &days, .def = .{ .name = "date", .type_ = .int32, .logical_type = .date }, .expected = &.{ 19738, -1 } },
+        .{ .format = "b", .name = "flag", .values = &bools, .def = .{ .name = "flag", .type_ = .boolean }, .expected = &.{ 1, 0 } },
+        // Large strings have i64 offsets; they are read back with i32 ones.
+        .{ .format = "U", .name = "text", .values = &offsets, .def = .{ .name = "text", .type_ = .byte_array, .logical_type = .string }, .expected = &.{} },
     };
 
-    // FLOAT64 column
-    const f64_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(f64_validity);
-    @memset(f64_validity, 0xFF);
-    arrow.clearBit(f64_validity, 1);
+    var defs: [columns.len]ColumnDef = undefined;
+    var buffers: [columns.len][3]?*anyopaque = undefined;
+    var arrays: [columns.len]ArrowArray = undefined;
+    var schemas: [columns.len]ArrowSchema = undefined;
+    for (columns, &defs, &buffers, &arrays, &schemas) |column, *def, *bufs, *arr, *sch| {
+        def.* = column.def;
+        def.optional = true;
+        const strings = column.def.type_ == .byte_array;
+        bufs.* = .{ &validity, column.values, if (strings) @constCast(chars.ptr) else null };
+        arr.* = .{ .length = 3, .null_count = 1, .offset = 0, .n_buffers = if (strings) 3 else 2, .n_children = 0, .buffers = bufs, .children = null, .dictionary = null, .release = null, .private_data = null };
+        sch.* = testLeafSchema(column.format, column.name);
+    }
 
-    const f64_data = try allocator.alloc(u8, n * 8);
-    defer allocator.free(f64_data);
-    const f64_typed: [*]f64 = @ptrCast(@alignCast(f64_data.ptr));
-    f64_typed[0] = 1.5;
-    f64_typed[1] = 0;
-    f64_typed[2] = 3.14;
-
-    var f64_buffers = [_]?*anyopaque{ @ptrCast(f64_validity.ptr), @ptrCast(f64_data.ptr) };
-    const f64_arr = ArrowArray{
-        .length = 3,
-        .null_count = 1,
-        .offset = 0,
-        .n_buffers = 2,
-        .n_children = 0,
-        .buffers = &f64_buffers,
-        .children = null,
-        .dictionary = null,
-        .release = null,
-        .private_data = null,
-    };
-
-    // Create matching schemas
-    const i64_schema = ArrowSchema{
-        .format = "l",
-        .name = "amount",
-        .metadata = null,
-        .flags = 0,
-        .n_children = 0,
-        .children = null,
-        .dictionary = null,
-        .release = null,
-        .private_data = null,
-    };
-    const f64_schema = ArrowSchema{
-        .format = "g",
-        .name = "score",
-        .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE,
-        .n_children = 0,
-        .children = null,
-        .dictionary = null,
-        .release = null,
-        .private_data = null,
-    };
-
-    // Step 2: Write to Parquet buffer
-    const col_defs = [_]ColumnDef{
-        .{ .name = "amount", .type_ = .int64, .optional = false },
-        .{ .name = "score", .type_ = .double, .optional = true },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-    const arrays = [_]ArrowArray{ i64_arr, f64_arr };
-    const schemas = [_]ArrowSchema{ i64_schema, f64_schema };
+    var writer = try api_writer_mod.writeToBuffer(allocator, &defs);
+    defer writer.deinit();
     try writeRowGroupFromArrow(&writer, allocator, &arrays, &schemas);
     try writer.close();
     const buf = try writer.toOwnedSlice();
     defer allocator.free(buf);
-    writer.deinit();
 
-    // Step 3: Read back as Arrow
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    // Verify INT64 column
-    const read_i64: [*]const i64 = @ptrCast(@alignCast(result.arrays[0].buffers[1].?));
-    try std.testing.expectEqual(@as(i64, 100), read_i64[0]);
-    try std.testing.expectEqual(@as(i64, 200), read_i64[1]);
-    try std.testing.expectEqual(@as(i64, 300), read_i64[2]);
-
-    // Verify FLOAT64 column
-    const read_f64: [*]const f64 = @ptrCast(@alignCast(result.arrays[1].buffers[1].?));
-    try std.testing.expectApproxEqAbs(@as(f64, 1.5), read_f64[0], 0.001);
-    try std.testing.expectApproxEqAbs(@as(f64, 3.14), read_f64[2], 0.001);
-
-    // Check null in float64 column
-    try std.testing.expectEqual(@as(i64, 1), result.arrays[1].null_count);
-    const read_f64_validity: [*]const u8 = @ptrCast(@alignCast(result.arrays[1].buffers[0].?));
-    try std.testing.expect(!arrow.getBit(read_f64_validity[0..1], 1));
-}
-
-test "schema round-trip: export then import" {
-    const allocator = std.testing.allocator;
-
-    const schema_elems = [_]format.SchemaElement{
-        .{ .name = "root", .num_children = 3 },
-        .{ .name = "id", .type_ = .int64, .repetition_type = .required },
-        .{ .name = "name", .type_ = .byte_array, .repetition_type = .optional, .logical_type = .string },
-        .{ .name = "score", .type_ = .double, .repetition_type = .optional },
-    };
-
-    const metadata = format.FileMetaData{
-        .version = 2,
-        .schema = @constCast(&schema_elems),
-        .num_rows = 0,
-        .row_groups = &.{},
-    };
-
-    var arrow_schema = try exportSchemaAsArrow(allocator, metadata);
-    defer arrow_schema.doRelease();
-
-    const col_defs = try importSchemaFromArrow(allocator, &arrow_schema);
-    defer freeImportedColumnDefs(allocator, col_defs);
-
-    try std.testing.expectEqual(@as(usize, 3), col_defs.len);
-
-    try std.testing.expectEqual(format.PhysicalType.int64, col_defs[0].type_);
-    try std.testing.expectEqual(false, col_defs[0].optional);
-
-    try std.testing.expectEqual(format.PhysicalType.byte_array, col_defs[1].type_);
-    try std.testing.expectEqual(true, col_defs[1].optional);
-
-    try std.testing.expectEqual(format.PhysicalType.double, col_defs[2].type_);
-    try std.testing.expectEqual(true, col_defs[2].optional);
-}
-
-// ============================================================================
-// Nested Arrow Round-Trip Tests
-// ============================================================================
-
-test "round-trip: LIST of int32" {
-    const allocator = std.testing.allocator;
-
-    const col_defs = [_]ColumnDef{
-        .{ .name = "tags", .type_ = .int32, .optional = true, .is_list = true, .element_optional = true },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-
-    try writer.writeListColumn(i32, 0, &.{
-        .{ .value = &.{ .{ .value = 1 }, .{ .value = 2 }, .{ .value = 3 } } },
-        .null_value,
-        .{ .value = &.{} },
-        .{ .value = &.{ .{ .value = 10 }, .null_value, .{ .value = 30 } } },
-    });
-
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), result.arrays.len);
-    const list_arr = &result.arrays[0];
-    try std.testing.expectEqual(@as(i64, 4), list_arr.length);
-    try std.testing.expectEqual(@as(i64, 1), list_arr.null_count);
-
-    // Check offsets
-    const list_offsets: [*]const i32 = @ptrCast(@alignCast(list_arr.buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 0), list_offsets[0]);
-    try std.testing.expectEqual(@as(i32, 3), list_offsets[1]);
-    try std.testing.expectEqual(@as(i32, 3), list_offsets[2]); // null list
-    try std.testing.expectEqual(@as(i32, 3), list_offsets[3]); // empty list
-
-    // Check parent validity
-    const list_validity: [*]const u8 = @ptrCast(@alignCast(list_arr.buffers[0].?));
-    try std.testing.expect(arrow.getBit(list_validity[0..1], 0));
-    try std.testing.expect(!arrow.getBit(list_validity[0..1], 1)); // null
-    try std.testing.expect(arrow.getBit(list_validity[0..1], 2));
-    try std.testing.expect(arrow.getBit(list_validity[0..1], 3));
-
-    // Check child array
-    try std.testing.expectEqual(@as(i64, 1), list_arr.n_children);
-    const children: [*]*ArrowArray = list_arr.children.?;
-    const child = children[0];
-    try std.testing.expectEqual(@as(i64, 6), child.length);
-
-    const child_data: [*]const i32 = @ptrCast(@alignCast(child.buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 1), child_data[0]);
-    try std.testing.expectEqual(@as(i32, 2), child_data[1]);
-    try std.testing.expectEqual(@as(i32, 3), child_data[2]);
-    try std.testing.expectEqual(@as(i32, 10), child_data[3]);
-    try std.testing.expectEqual(@as(i32, 30), child_data[5]);
-
-    // Check child validity (element at index 4 should be null)
-    try std.testing.expectEqual(@as(i64, 1), child.null_count);
-    const child_validity: [*]const u8 = @ptrCast(@alignCast(child.buffers[0].?));
-    try std.testing.expect(!arrow.getBit(child_validity[0..1], 4));
-}
-
-test "round-trip: LIST of strings" {
-    const allocator = std.testing.allocator;
-
-    const col_defs = [_]ColumnDef{
-        .{ .name = "names", .type_ = .byte_array, .optional = true, .is_list = true, .element_optional = true, .logical_type = .string },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-
-    try writer.writeListColumn([]const u8, 0, &.{
-        .{ .value = &.{ .{ .value = "alice" }, .{ .value = "bob" } } },
-        .null_value,
-        .{ .value = &.{ .{ .value = "charlie" } } },
-    });
-
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), result.arrays.len);
-    const list_arr = &result.arrays[0];
-    try std.testing.expectEqual(@as(i64, 3), list_arr.length);
-    try std.testing.expectEqual(@as(i64, 1), list_arr.null_count);
-
-    // Check child array contains string data
-    const children: [*]*ArrowArray = list_arr.children.?;
-    const child = children[0];
-    try std.testing.expectEqual(@as(i64, 3), child.length);
-    try std.testing.expectEqual(@as(i64, 3), child.n_buffers);
-
-    // Verify string data
-    const str_offsets: [*]const i32 = @ptrCast(@alignCast(child.buffers[1].?));
-    const str_data: [*]const u8 = @ptrCast(@alignCast(child.buffers[2].?));
-    const s0_start: usize = @intCast(str_offsets[0]);
-    const s0_end: usize = @intCast(str_offsets[1]);
-    try std.testing.expectEqualStrings("alice", str_data[s0_start..s0_end]);
-
-    const s1_start: usize = @intCast(str_offsets[1]);
-    const s1_end: usize = @intCast(str_offsets[2]);
-    try std.testing.expectEqualStrings("bob", str_data[s1_start..s1_end]);
-
-    const s2_start: usize = @intCast(str_offsets[2]);
-    const s2_end: usize = @intCast(str_offsets[3]);
-    try std.testing.expectEqualStrings("charlie", str_data[s2_start..s2_end]);
-}
-
-test "round-trip: STRUCT with mixed fields" {
-    const allocator = std.testing.allocator;
-
-    const struct_fields = [_]column_def_mod.StructField{
-        .{ .name = "x", .type_ = .int32 },
-        .{ .name = "label", .type_ = .byte_array },
-    };
-
-    const col_defs = [_]ColumnDef{
-        .{ .name = "point", .type_ = .int32, .optional = true, .is_struct = true, .struct_fields = &struct_fields },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-
-    try writer.writeStructField(i32, 0, 0, &.{ 10, 20, null }, &.{ false, false, true });
-    try writer.writeStructField([]const u8, 0, 1, &.{ "hello", null, null }, &.{ false, false, true });
-
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), result.arrays.len);
-    const struct_arr = &result.arrays[0];
-    try std.testing.expectEqual(@as(i64, 3), struct_arr.length);
-    try std.testing.expectEqual(@as(i64, 2), struct_arr.n_children);
-
-    // Check int32 child
-    const children: [*]*ArrowArray = struct_arr.children.?;
-    const x_arr = children[0];
-    try std.testing.expectEqual(@as(i64, 3), x_arr.length);
-    const x_data: [*]const i32 = @ptrCast(@alignCast(x_arr.buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 10), x_data[0]);
-    try std.testing.expectEqual(@as(i32, 20), x_data[1]);
-
-    // Check string child
-    const label_arr = children[1];
-    try std.testing.expectEqual(@as(i64, 3), label_arr.length);
-    const label_offsets: [*]const i32 = @ptrCast(@alignCast(label_arr.buffers[1].?));
-    const label_data: [*]const u8 = @ptrCast(@alignCast(label_arr.buffers[2].?));
-    const l0_s: usize = @intCast(label_offsets[0]);
-    const l0_e: usize = @intCast(label_offsets[1]);
-    try std.testing.expectEqualStrings("hello", label_data[l0_s..l0_e]);
-}
-
-test "round-trip: MAP(string->int32)" {
-    const allocator = std.testing.allocator;
-
-    const col_defs = [_]ColumnDef{
-        .{ .name = "attrs", .type_ = .byte_array, .optional = true, .is_map = true, .map_value_type = .int32, .map_value_optional = true, .logical_type = .string },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-
-    const MapEntryType = MapEntry([]const u8, i32);
-    try writer.writeMapColumn([]const u8, i32, 0, &.{
-        .{ .value = &.{
-            MapEntryType{ .key = "a", .value = .{ .value = 1 } },
-            MapEntryType{ .key = "b", .value = .{ .value = 2 } },
-        } },
-        .null_value,
-        .{ .value = &.{
-            MapEntryType{ .key = "c", .value = .{ .value = 3 } },
-        } },
-    });
-
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), result.arrays.len);
-    const map_arr = &result.arrays[0];
-    try std.testing.expectEqual(@as(i64, 3), map_arr.length);
-    try std.testing.expectEqual(@as(i64, 1), map_arr.null_count);
-
-    // Check map offsets
-    const map_offsets: [*]const i32 = @ptrCast(@alignCast(map_arr.buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 0), map_offsets[0]);
-    try std.testing.expectEqual(@as(i32, 2), map_offsets[1]); // 2 entries
-    try std.testing.expectEqual(@as(i32, 2), map_offsets[2]); // null map
-    try std.testing.expectEqual(@as(i32, 3), map_offsets[3]); // 1 entry
-
-    // Check entries struct child
-    const map_children: [*]*ArrowArray = map_arr.children.?;
-    const entries = map_children[0];
-    try std.testing.expectEqual(@as(i64, 3), entries.length); // total entries
-    try std.testing.expectEqual(@as(i64, 2), entries.n_children); // key + value
-
-    // Check key array (strings)
-    const kv_children: [*]*ArrowArray = entries.children.?;
-    const key_arr = kv_children[0];
-    try std.testing.expectEqual(@as(i64, 3), key_arr.length);
-
-    const key_offsets: [*]const i32 = @ptrCast(@alignCast(key_arr.buffers[1].?));
-    const key_data: [*]const u8 = @ptrCast(@alignCast(key_arr.buffers[2].?));
-    const k0_s: usize = @intCast(key_offsets[0]);
-    const k0_e: usize = @intCast(key_offsets[1]);
-    try std.testing.expectEqualStrings("a", key_data[k0_s..k0_e]);
-
-    // Check value array (int32)
-    const val_arr = kv_children[1];
-    try std.testing.expectEqual(@as(i64, 3), val_arr.length);
-    const val_data: [*]const i32 = @ptrCast(@alignCast(val_arr.buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 1), val_data[0]);
-    try std.testing.expectEqual(@as(i32, 2), val_data[1]);
-    try std.testing.expectEqual(@as(i32, 3), val_data[2]);
-}
-
-// ============================================================================
-// Arrow write round-trip tests: temporal types
-// ============================================================================
-
-test "round-trip: arrow write then read - timestamps and date32" {
-    const allocator = std.testing.allocator;
-    const n: usize = 3;
-    const bitmap_len = 1;
-
-    // Timestamp seconds (tss:UTC)
-    const tss_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(tss_validity);
-    @memset(tss_validity, 0xFF);
-    arrow.clearBit(tss_validity, 2);
-
-    const tss_data = try allocator.alloc(u8, n * 8);
-    defer allocator.free(tss_data);
-    const tss_typed: [*]i64 = @ptrCast(@alignCast(tss_data.ptr));
-    tss_typed[0] = 1705312200; // 2024-01-15 10:30:00 UTC
-    tss_typed[1] = 0; // epoch
-    tss_typed[2] = 0; // null
-
-    var tss_buffers = [_]?*anyopaque{ @ptrCast(tss_validity.ptr), @ptrCast(tss_data.ptr) };
-    const tss_arr = ArrowArray{
-        .length = 3, .null_count = 1, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &tss_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const tss_sch = ArrowSchema{
-        .format = "tss:UTC", .name = "ts_sec", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    // Timestamp millis (tsm:UTC)
-    const tsm_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(tsm_validity);
-    @memset(tsm_validity, 0xFF);
-
-    const tsm_data = try allocator.alloc(u8, n * 8);
-    defer allocator.free(tsm_data);
-    const tsm_typed: [*]i64 = @ptrCast(@alignCast(tsm_data.ptr));
-    tsm_typed[0] = 1705312200000;
-    tsm_typed[1] = 0;
-    tsm_typed[2] = 86400000;
-
-    var tsm_buffers = [_]?*anyopaque{ @ptrCast(tsm_validity.ptr), @ptrCast(tsm_data.ptr) };
-    const tsm_arr = ArrowArray{
-        .length = 3, .null_count = 0, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &tsm_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const tsm_sch = ArrowSchema{
-        .format = "tsm:UTC", .name = "ts_ms", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    // Timestamp micros (tsu:UTC)
-    const tsu_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(tsu_validity);
-    @memset(tsu_validity, 0xFF);
-
-    const tsu_data = try allocator.alloc(u8, n * 8);
-    defer allocator.free(tsu_data);
-    const tsu_typed: [*]i64 = @ptrCast(@alignCast(tsu_data.ptr));
-    tsu_typed[0] = 1705312200000000;
-    tsu_typed[1] = 0;
-    tsu_typed[2] = 86400000000;
-
-    var tsu_buffers = [_]?*anyopaque{ @ptrCast(tsu_validity.ptr), @ptrCast(tsu_data.ptr) };
-    const tsu_arr = ArrowArray{
-        .length = 3, .null_count = 0, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &tsu_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const tsu_sch = ArrowSchema{
-        .format = "tsu:UTC", .name = "ts_us", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    // Date32 (tdD)
-    const d32_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(d32_validity);
-    @memset(d32_validity, 0xFF);
-    arrow.clearBit(d32_validity, 1);
-
-    const d32_data = try allocator.alloc(u8, n * 4);
-    defer allocator.free(d32_data);
-    const d32_typed: [*]i32 = @ptrCast(@alignCast(d32_data.ptr));
-    d32_typed[0] = 19738; // 2024-01-15
-    d32_typed[1] = 0; // null
-    d32_typed[2] = 0; // epoch
-
-    var d32_buffers = [_]?*anyopaque{ @ptrCast(d32_validity.ptr), @ptrCast(d32_data.ptr) };
-    const d32_arr = ArrowArray{
-        .length = 3, .null_count = 1, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &d32_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const d32_sch = ArrowSchema{
-        .format = "tdD", .name = "date_col", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    // Write to Parquet
-    const col_defs = [_]ColumnDef{
-        .{ .name = "ts_sec", .type_ = .int64, .optional = true, .logical_type = .{ .timestamp = .{ .is_adjusted_to_utc = true, .unit = .millis } } },
-        .{ .name = "ts_ms", .type_ = .int64, .optional = true, .logical_type = .{ .timestamp = .{ .is_adjusted_to_utc = true, .unit = .millis } } },
-        .{ .name = "ts_us", .type_ = .int64, .optional = true, .logical_type = .{ .timestamp = .{ .is_adjusted_to_utc = true, .unit = .micros } } },
-        .{ .name = "date_col", .type_ = .int32, .optional = true, .logical_type = .date },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-    const arrays = [_]ArrowArray{ tss_arr, tsm_arr, tsu_arr, d32_arr };
-    const schemas = [_]ArrowSchema{ tss_sch, tsm_sch, tsu_sch, d32_sch };
-    try writeRowGroupFromArrow(&writer, allocator, &arrays, &schemas);
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    // Read back
     var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
     defer dr.deinit();
     var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
     defer result.deinit();
 
-    try std.testing.expectEqual(@as(usize, 4), result.arrays.len);
-
-    // Timestamp seconds should be converted to millis (* 1000)
-    const read_tss: [*]const i64 = @ptrCast(@alignCast(result.arrays[0].buffers[1].?));
-    try std.testing.expectEqual(@as(i64, 1705312200000), read_tss[0]);
-    try std.testing.expectEqual(@as(i64, 0), read_tss[1]);
-    try std.testing.expectEqual(@as(i64, 1), result.arrays[0].null_count);
-
-    // Timestamp millis passthrough
-    const read_tsm: [*]const i64 = @ptrCast(@alignCast(result.arrays[1].buffers[1].?));
-    try std.testing.expectEqual(@as(i64, 1705312200000), read_tsm[0]);
-    try std.testing.expectEqual(@as(i64, 0), read_tsm[1]);
-    try std.testing.expectEqual(@as(i64, 86400000), read_tsm[2]);
-
-    // Timestamp micros passthrough
-    const read_tsu: [*]const i64 = @ptrCast(@alignCast(result.arrays[2].buffers[1].?));
-    try std.testing.expectEqual(@as(i64, 1705312200000000), read_tsu[0]);
-    try std.testing.expectEqual(@as(i64, 0), read_tsu[1]);
-
-    // Date32 passthrough
-    const read_d32: [*]const i32 = @ptrCast(@alignCast(result.arrays[3].buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 19738), read_d32[0]);
-    try std.testing.expectEqual(@as(i32, 0), read_d32[2]);
-    try std.testing.expectEqual(@as(i64, 1), result.arrays[3].null_count);
+    for (columns, result.arrays) |column, arr| {
+        errdefer std.debug.print("column {s}\n", .{column.name});
+        try std.testing.expectEqual(@as(i64, 3), arr.length);
+        try std.testing.expectEqual(@as(i64, 1), arr.null_count);
+        const valid: [*]const u8 = @ptrCast(arr.buffers[0].?);
+        try std.testing.expectEqual(0b101, valid[0] & 0b111);
+        const data: [*]const u8 = @ptrCast(arr.buffers[1].?);
+        if (column.def.type_ == .byte_array) {
+            const read_offsets: [*]const i32 = @ptrCast(@alignCast(data));
+            const read_chars: [*]const u8 = @ptrCast(arr.buffers[2].?);
+            try std.testing.expectEqualSlices(i32, &.{ 0, 5, 5, 10 }, read_offsets[0..4]);
+            try std.testing.expectEqualStrings(chars, read_chars[0..10]);
+            continue;
+        }
+        for ([_]usize{ 0, 2 }, column.expected) |row, expected| {
+            const got: i64 = switch (column.def.type_) {
+                .boolean => @intFromBool(arrow.getBit(data[0..1], row)),
+                .int32 => std.mem.bytesToValue(i32, data[row * 4 ..][0..4]),
+                else => std.mem.bytesToValue(i64, data[row * 8 ..][0..8]),
+            };
+            try std.testing.expectEqual(expected, got);
+        }
+    }
 }
 
 // ============================================================================
@@ -1108,123 +517,6 @@ test "round-trip: arrow write STRUCT with timestamp seconds field" {
     try std.testing.expectEqual(@as(i64, 10000000), read_ts[1]);
 }
 
-// ============================================================================
-// Arrow write round-trip tests: type widening
-// ============================================================================
-
-test "round-trip: arrow write then read - widened integer types" {
-    const allocator = std.testing.allocator;
-    const n: usize = 3;
-    const bitmap_len = 1;
-
-    // i8 column (c -> i32)
-    const i8_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(i8_validity);
-    @memset(i8_validity, 0xFF);
-
-    const i8_data = try allocator.alloc(u8, n);
-    defer allocator.free(i8_data);
-    const i8_typed: [*]i8 = @ptrCast(i8_data.ptr);
-    i8_typed[0] = -128;
-    i8_typed[1] = 0;
-    i8_typed[2] = 127;
-
-    var i8_buffers = [_]?*anyopaque{ @ptrCast(i8_validity.ptr), @ptrCast(i8_data.ptr) };
-    const i8_arr = ArrowArray{
-        .length = 3, .null_count = 0, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &i8_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const i8_sch = ArrowSchema{
-        .format = "c", .name = "i8_col", .metadata = null,
-        .flags = 0, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    // u8 column (C -> i32)
-    const u8_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(u8_validity);
-    @memset(u8_validity, 0xFF);
-
-    const u8_data = try allocator.alloc(u8, n);
-    defer allocator.free(u8_data);
-    u8_data[0] = 0;
-    u8_data[1] = 128;
-    u8_data[2] = 255;
-
-    var u8_buffers = [_]?*anyopaque{ @ptrCast(u8_validity.ptr), @ptrCast(u8_data.ptr) };
-    const u8_arr = ArrowArray{
-        .length = 3, .null_count = 0, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &u8_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const u8_sch = ArrowSchema{
-        .format = "C", .name = "u8_col", .metadata = null,
-        .flags = 0, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    // u32 column (I -> i64)
-    const u32_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(u32_validity);
-    @memset(u32_validity, 0xFF);
-
-    const u32_data = try allocator.alloc(u8, n * 4);
-    defer allocator.free(u32_data);
-    const u32_typed: [*]u32 = @ptrCast(@alignCast(u32_data.ptr));
-    u32_typed[0] = 0;
-    u32_typed[1] = 2147483648; // exceeds i32 max
-    u32_typed[2] = 4294967295; // u32 max
-
-    var u32_buffers = [_]?*anyopaque{ @ptrCast(u32_validity.ptr), @ptrCast(u32_data.ptr) };
-    const u32_arr = ArrowArray{
-        .length = 3, .null_count = 0, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &u32_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const u32_sch = ArrowSchema{
-        .format = "I", .name = "u32_col", .metadata = null,
-        .flags = 0, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    // Write
-    const col_defs = [_]ColumnDef{
-        .{ .name = "i8_col", .type_ = .int32, .optional = false, .logical_type = .{ .int = .{ .bit_width = 8, .is_signed = true } } },
-        .{ .name = "u8_col", .type_ = .int32, .optional = false, .logical_type = .{ .int = .{ .bit_width = 8, .is_signed = false } } },
-        .{ .name = "u32_col", .type_ = .int64, .optional = false, .logical_type = .{ .int = .{ .bit_width = 32, .is_signed = false } } },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-    const arrays = [_]ArrowArray{ i8_arr, u8_arr, u32_arr };
-    const schemas = [_]ArrowSchema{ i8_sch, u8_sch, u32_sch };
-    try writeRowGroupFromArrow(&writer, allocator, &arrays, &schemas);
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    // Read back
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 3), result.arrays.len);
-
-    // i8 and u8 are stored as INT32 and read back in their own width
-    const read_i8: [*]const i8 = @ptrCast(result.arrays[0].buffers[1].?);
-    try std.testing.expectEqualSlices(i8, &.{ -128, 0, 127 }, read_i8[0..3]);
-    const read_u8: [*]const u8 = @ptrCast(result.arrays[1].buffers[1].?);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 128, 255 }, read_u8[0..3]);
-
-    // u32 -> stored as i64
-    const read_u32: [*]const i64 = @ptrCast(@alignCast(result.arrays[2].buffers[1].?));
-    try std.testing.expectEqual(@as(i64, 0), read_u32[0]);
-    try std.testing.expectEqual(@as(i64, 2147483648), read_u32[1]);
-    try std.testing.expectEqual(@as(i64, 4294967295), read_u32[2]);
-}
-
 test "8-bit and 16-bit integers are exported in the width of their format" {
     const allocator = std.testing.allocator;
     const values = [_]i32{ -128, 127, 0, 5, -1 };
@@ -1310,145 +602,6 @@ test "8-bit and 16-bit integers are exported in the width of their format" {
         try std.testing.expectEqual(v, rows[r].values[2].list_val[1].int32_val);
     }
     for (rows[2].values) |v| try std.testing.expect(v.isNull());
-}
-
-// ============================================================================
-// Arrow write round-trip tests: boolean
-// ============================================================================
-
-test "round-trip: arrow write then read - boolean" {
-    const allocator = std.testing.allocator;
-    const bitmap_len: usize = 1;
-
-    const validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(validity);
-    @memset(validity, 0xFF);
-    arrow.clearBit(validity, 2);
-
-    const bool_data = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(bool_data);
-    @memset(bool_data, 0);
-    arrow.setBit(bool_data, 0);
-    // index 1 = false
-    // index 2 = null
-    arrow.setBit(bool_data, 3);
-
-    var buffers = [_]?*anyopaque{ @ptrCast(validity.ptr), @ptrCast(bool_data.ptr) };
-    const bool_arr = ArrowArray{
-        .length = 4, .null_count = 1, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const bool_sch = ArrowSchema{
-        .format = "b", .name = "flag", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    const col_defs = [_]ColumnDef{
-        .{ .name = "flag", .type_ = .boolean, .optional = true },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-    const arrays = [_]ArrowArray{bool_arr};
-    const schemas = [_]ArrowSchema{bool_sch};
-    try writeRowGroupFromArrow(&writer, allocator, &arrays, &schemas);
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), result.arrays.len);
-    const read_arr = &result.arrays[0];
-    try std.testing.expectEqual(@as(i64, 4), read_arr.length);
-    try std.testing.expectEqual(@as(i64, 1), read_arr.null_count);
-
-    const read_data: [*]const u8 = @ptrCast(@alignCast(read_arr.buffers[1].?));
-    try std.testing.expect(arrow.getBit(read_data[0..1], 0)); // true
-    try std.testing.expect(!arrow.getBit(read_data[0..1], 1)); // false
-    try std.testing.expect(arrow.getBit(read_data[0..1], 3)); // true
-
-    const read_validity: [*]const u8 = @ptrCast(@alignCast(read_arr.buffers[0].?));
-    try std.testing.expect(!arrow.getBit(read_validity[0..1], 2)); // null
-}
-
-// ============================================================================
-// Arrow write round-trip tests: large string/binary
-// ============================================================================
-
-test "round-trip: arrow write then read - large utf8" {
-    const allocator = std.testing.allocator;
-    const n: usize = 3;
-    const bitmap_len: usize = 1;
-
-    const validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(validity);
-    @memset(validity, 0xFF);
-    arrow.clearBit(validity, 1);
-
-    // Large string uses i64 offsets
-    const offsets_mem = try allocator.alloc(u8, (n + 1) * 8);
-    defer allocator.free(offsets_mem);
-    const offsets: [*]i64 = @ptrCast(@alignCast(offsets_mem.ptr));
-    offsets[0] = 0;
-    offsets[1] = 5; // "hello"
-    offsets[2] = 5; // null
-    offsets[3] = 10; // "world"
-
-    const str_data = "helloworld";
-
-    var buffers = [_]?*anyopaque{ @ptrCast(validity.ptr), @ptrCast(offsets_mem.ptr), @ptrCast(@constCast(str_data.ptr)) };
-    const large_str_arr = ArrowArray{
-        .length = 3, .null_count = 1, .offset = 0, .n_buffers = 3,
-        .n_children = 0, .buffers = &buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const large_str_sch = ArrowSchema{
-        .format = "U", .name = "text", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    const col_defs = [_]ColumnDef{
-        .{ .name = "text", .type_ = .byte_array, .optional = true, .logical_type = .string },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-    const arrays = [_]ArrowArray{large_str_arr};
-    const schemas = [_]ArrowSchema{large_str_sch};
-    try writeRowGroupFromArrow(&writer, allocator, &arrays, &schemas);
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), result.arrays.len);
-    const read_arr = &result.arrays[0];
-    try std.testing.expectEqual(@as(i64, 3), read_arr.length);
-    try std.testing.expectEqual(@as(i64, 1), read_arr.null_count);
-
-    const read_offsets: [*]const i32 = @ptrCast(@alignCast(read_arr.buffers[1].?));
-    const read_data: [*]const u8 = @ptrCast(@alignCast(read_arr.buffers[2].?));
-    const s0 = @as(usize, @intCast(read_offsets[0]));
-    const e0 = @as(usize, @intCast(read_offsets[1]));
-    try std.testing.expectEqualStrings("hello", read_data[s0..e0]);
-
-    const s2 = @as(usize, @intCast(read_offsets[2]));
-    const e2 = @as(usize, @intCast(read_offsets[3]));
-    try std.testing.expectEqualStrings("world", read_data[s2..e2]);
-
-    const read_validity: [*]const u8 = @ptrCast(@alignCast(read_arr.buffers[0].?));
-    try std.testing.expect(!arrow.getBit(read_validity[0..1], 1));
 }
 
 // ============================================================================
@@ -1938,159 +1091,6 @@ test "decimal files read as Arrow decimal128" {
             };
         }
     }
-}
-
-// ============================================================================
-// Arrow write round-trip tests: date64
-// ============================================================================
-
-test "round-trip: arrow write then read - date64" {
-    const allocator = std.testing.allocator;
-    const n: usize = 3;
-    const bitmap_len: usize = 1;
-
-    const validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(validity);
-    @memset(validity, 0xFF);
-    arrow.clearBit(validity, 1);
-
-    const data_mem = try allocator.alloc(u8, n * 8);
-    defer allocator.free(data_mem);
-    const typed: [*]i64 = @ptrCast(@alignCast(data_mem.ptr));
-    typed[0] = 1705363200000; // 2024-01-15 in millis = day 19738
-    typed[1] = 0; // null
-    typed[2] = 0; // epoch = day 0
-
-    var buffers = [_]?*anyopaque{ @ptrCast(validity.ptr), @ptrCast(data_mem.ptr) };
-    const d64_arr = ArrowArray{
-        .length = 3, .null_count = 1, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const d64_sch = ArrowSchema{
-        .format = "tdm", .name = "date_col", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    const col_defs = [_]ColumnDef{
-        .{ .name = "date_col", .type_ = .int32, .optional = true, .logical_type = .date },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-    const arrays = [_]ArrowArray{d64_arr};
-    const schemas = [_]ArrowSchema{d64_sch};
-    try writeRowGroupFromArrow(&writer, allocator, &arrays, &schemas);
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), result.arrays.len);
-    const read_arr = &result.arrays[0];
-    try std.testing.expectEqual(@as(i64, 3), read_arr.length);
-    try std.testing.expectEqual(@as(i64, 1), read_arr.null_count);
-
-    const read_data: [*]const i32 = @ptrCast(@alignCast(read_arr.buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 19738), read_data[0]); // 1705276800000 / 86400000
-    try std.testing.expectEqual(@as(i32, 0), read_data[2]); // epoch
-}
-
-// ============================================================================
-// Arrow write round-trip tests: time32
-// ============================================================================
-
-test "round-trip: arrow write then read - time32 seconds and millis" {
-    const allocator = std.testing.allocator;
-    const n: usize = 3;
-    const bitmap_len: usize = 1;
-
-    // Time32 seconds (tts -> stored as millis)
-    const tts_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(tts_validity);
-    @memset(tts_validity, 0xFF);
-
-    const tts_data = try allocator.alloc(u8, n * 4);
-    defer allocator.free(tts_data);
-    const tts_typed: [*]i32 = @ptrCast(@alignCast(tts_data.ptr));
-    tts_typed[0] = 3600; // 1 hour in seconds
-    tts_typed[1] = 0; // midnight
-    tts_typed[2] = 43200; // noon
-
-    var tts_buffers = [_]?*anyopaque{ @ptrCast(tts_validity.ptr), @ptrCast(tts_data.ptr) };
-    const tts_arr = ArrowArray{
-        .length = 3, .null_count = 0, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &tts_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const tts_sch = ArrowSchema{
-        .format = "tts", .name = "time_sec", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    // Time32 millis (ttm -> passthrough)
-    const ttm_validity = try allocator.alloc(u8, bitmap_len);
-    defer allocator.free(ttm_validity);
-    @memset(ttm_validity, 0xFF);
-    arrow.clearBit(ttm_validity, 2);
-
-    const ttm_data = try allocator.alloc(u8, n * 4);
-    defer allocator.free(ttm_data);
-    const ttm_typed: [*]i32 = @ptrCast(@alignCast(ttm_data.ptr));
-    ttm_typed[0] = 3600000; // 1 hour in millis
-    ttm_typed[1] = 0; // midnight
-    ttm_typed[2] = 0; // null
-
-    var ttm_buffers = [_]?*anyopaque{ @ptrCast(ttm_validity.ptr), @ptrCast(ttm_data.ptr) };
-    const ttm_arr = ArrowArray{
-        .length = 3, .null_count = 1, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &ttm_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-    const ttm_sch = ArrowSchema{
-        .format = "ttm", .name = "time_ms", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
-    };
-
-    const col_defs = [_]ColumnDef{
-        .{ .name = "time_sec", .type_ = .int32, .optional = true, .logical_type = .{ .time = .{ .is_adjusted_to_utc = false, .unit = .millis } } },
-        .{ .name = "time_ms", .type_ = .int32, .optional = true, .logical_type = .{ .time = .{ .is_adjusted_to_utc = false, .unit = .millis } } },
-    };
-
-    var writer = try api_writer_mod.writeToBuffer(allocator, &col_defs);
-    const arrays = [_]ArrowArray{ tts_arr, ttm_arr };
-    const schemas = [_]ArrowSchema{ tts_sch, ttm_sch };
-    try writeRowGroupFromArrow(&writer, allocator, &arrays, &schemas);
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-    writer.deinit();
-
-    var dr = try api_reader_mod.openBufferDynamic(allocator, buf, .{});
-    defer dr.deinit();
-    var result = try readColumns(allocator, dr.getSource(), dr.metadata, 0, .{});
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 2), result.arrays.len);
-
-    // Time32 seconds -> millis (* 1000)
-    const read_tts: [*]const i32 = @ptrCast(@alignCast(result.arrays[0].buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 3600000), read_tts[0]); // 3600 * 1000
-    try std.testing.expectEqual(@as(i32, 0), read_tts[1]);
-    try std.testing.expectEqual(@as(i32, 43200000), read_tts[2]); // 43200 * 1000
-
-    // Time32 millis passthrough
-    const read_ttm: [*]const i32 = @ptrCast(@alignCast(result.arrays[1].buffers[1].?));
-    try std.testing.expectEqual(@as(i32, 3600000), read_ttm[0]);
-    try std.testing.expectEqual(@as(i32, 0), read_ttm[1]);
-    try std.testing.expectEqual(@as(i64, 1), result.arrays[1].null_count);
 }
 
 test "checkedArray refuses offsets and lengths outside the array" {

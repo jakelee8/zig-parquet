@@ -531,236 +531,34 @@ pub const SchemaNode = union(enum) {
     }
 };
 
-// =============================================================================
-// Tests
-// =============================================================================
-
-test "SchemaNode primitive levels" {
+test "SchemaNode levels and leaf columns of nested types" {
     const int_node = SchemaNode{ .int32 = .{} };
-    const levels = try int_node.computeLevels();
-    try std.testing.expectEqual(@as(u8, 0), levels.max_def);
-    try std.testing.expectEqual(@as(u8, 0), levels.max_rep);
-}
-
-test "SchemaNode optional primitive levels" {
-    const int_node = SchemaNode{ .int32 = .{} };
-    const opt_node = SchemaNode{ .optional = &int_node };
-    const levels = try opt_node.computeLevels();
-    try std.testing.expectEqual(@as(u8, 1), levels.max_def);
-    try std.testing.expectEqual(@as(u8, 0), levels.max_rep);
-}
-
-test "SchemaNode list levels" {
-    const int_node = SchemaNode{ .int32 = .{} };
-    const list_node = SchemaNode{ .list = &int_node };
-    const levels = try list_node.computeLevels();
-    try std.testing.expectEqual(@as(u8, 1), levels.max_def);
-    try std.testing.expectEqual(@as(u8, 1), levels.max_rep);
-}
-
-test "SchemaNode optional list with optional elements" {
-    // optional<list<optional<int32>>>
-    // def levels: optional(1) + list(1) + optional(1) = 3
-    // rep levels: list(1) = 1
-    const int_node = SchemaNode{ .int32 = .{} };
+    const bytes_node = SchemaNode{ .byte_array = .{} };
     const opt_int = SchemaNode{ .optional = &int_node };
     const list_node = SchemaNode{ .list = &opt_int };
     const opt_list = SchemaNode{ .optional = &list_node };
+    const map_node = SchemaNode{ .map = .{ .key = &bytes_node, .value = &opt_int } };
+    const opt_map = SchemaNode{ .optional = &map_node };
+    const struct_node = SchemaNode{ .struct_ = .{ .fields = &.{
+        .{ .name = "id", .node = &int_node },
+        .{ .name = "name", .node = &bytes_node },
+    } } };
+    const list_of_struct = SchemaNode{ .list = &struct_node };
 
-    const levels = try opt_list.computeLevels();
-    try std.testing.expectEqual(@as(u8, 3), levels.max_def);
-    try std.testing.expectEqual(@as(u8, 1), levels.max_rep);
-}
-
-test "SchemaNode map levels" {
-    const key_node = SchemaNode{ .byte_array = .{} };
-    const value_node = SchemaNode{ .int32 = .{} };
-    const opt_value = SchemaNode{ .optional = &value_node };
-    const bare_map = SchemaNode{ .map = .{ .key = &key_node, .value = &opt_value } };
-    const map_node = SchemaNode{ .optional = &bare_map };
-
-    const levels = try map_node.computeLevels();
-    // optional(+1), map(+1 def, +1 rep), optional value(+1)
-    try std.testing.expectEqual(@as(u8, 3), levels.max_def);
-    try std.testing.expectEqual(@as(u8, 1), levels.max_rep);
-}
-
-test "SchemaNode struct levels" {
-    const id_node = SchemaNode{ .int64 = .{} };
-    const name_node = SchemaNode{ .byte_array = .{} };
-    const struct_node = SchemaNode{ .struct_ = .{
-        .fields = &[_]SchemaNode.Field{
-            .{ .name = "id", .node = &id_node },
-            .{ .name = "name", .node = &name_node },
-        },
-    } };
-
-    const levels = try struct_node.computeLevels();
-    try std.testing.expectEqual(@as(u8, 0), levels.max_def);
-    try std.testing.expectEqual(@as(u8, 0), levels.max_rep);
-}
-
-test "SchemaNode list of struct levels" {
-    // list<struct<id: int64, name: optional<string>>>
-    const id_node = SchemaNode{ .int64 = .{} };
-    const name_node = SchemaNode{ .byte_array = .{} };
-    const opt_name = SchemaNode{ .optional = &name_node };
-    const struct_node = SchemaNode{ .struct_ = .{
-        .fields = &[_]SchemaNode.Field{
-            .{ .name = "id", .node = &id_node },
-            .{ .name = "name", .node = &opt_name },
-        },
-    } };
-    const list_node = SchemaNode{ .list = &struct_node };
-
-    const levels = try list_node.computeLevels();
-    // list adds def=1, rep=1; optional name adds def=1
-    try std.testing.expectEqual(@as(u8, 2), levels.max_def);
-    try std.testing.expectEqual(@as(u8, 1), levels.max_rep);
-}
-
-test "SchemaNode countLeafColumns primitive" {
-    const int_node = SchemaNode{ .int32 = .{} };
-    try std.testing.expectEqual(@as(usize, 1), int_node.countLeafColumns());
-}
-
-test "SchemaNode countLeafColumns struct" {
-    const id_node = SchemaNode{ .int64 = .{} };
-    const name_node = SchemaNode{ .byte_array = .{} };
-    const struct_node = SchemaNode{ .struct_ = .{
-        .fields = &[_]SchemaNode.Field{
-            .{ .name = "id", .node = &id_node },
-            .{ .name = "name", .node = &name_node },
-        },
-    } };
-    try std.testing.expectEqual(@as(usize, 2), struct_node.countLeafColumns());
-}
-
-test "SchemaNode countLeafColumns map" {
-    const key_node = SchemaNode{ .byte_array = .{} };
-    const value_node = SchemaNode{ .int32 = .{} };
-    const bare_map = SchemaNode{ .map = .{ .key = &key_node, .value = &value_node } };
-    const map_node = SchemaNode{ .optional = &bare_map };
-    try std.testing.expectEqual(@as(usize, 2), map_node.countLeafColumns());
-}
-
-test "SchemaNode countLeafColumns list of struct" {
-    const id_node = SchemaNode{ .int64 = .{} };
-    const name_node = SchemaNode{ .byte_array = .{} };
-    const struct_node = SchemaNode{ .struct_ = .{
-        .fields = &[_]SchemaNode.Field{
-            .{ .name = "id", .node = &id_node },
-            .{ .name = "name", .node = &name_node },
-        },
-    } };
-    const list_node = SchemaNode{ .list = &struct_node };
-    try std.testing.expectEqual(@as(usize, 2), list_node.countLeafColumns());
-}
-
-// =============================================================================
-// buildFromElements tests
-// =============================================================================
-
-test "buildFromElements: required int32 leaf" {
-    // Schema: [root(1 child), col(INT32, REQUIRED)]
-    const elements = [_]format.SchemaElement{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "col", .type_ = .int32, .repetition_type = .required },
+    const cases = [_]struct { node: *const SchemaNode, def: u8, rep: u8, leaves: usize }{
+        .{ .node = &int_node, .def = 0, .rep = 0, .leaves = 1 },
+        // optional(1) + list(1) + optional(1)
+        .{ .node = &opt_list, .def = 3, .rep = 1, .leaves = 1 },
+        // optional(1) + map(1) + optional value(1)
+        .{ .node = &opt_map, .def = 3, .rep = 1, .leaves = 2 },
+        .{ .node = &struct_node, .def = 0, .rep = 0, .leaves = 2 },
+        .{ .node = &list_of_struct, .def = 1, .rep = 1, .leaves = 2 },
     };
-    const allocator = std.testing.allocator;
-    const result = try SchemaNode.buildFromElements(allocator, &elements, 0);
-    defer freeSchemaNode(allocator, result.node);
-    try std.testing.expectEqual(@as(usize, 2), result.next_idx);
-
-    // Root is a struct with 1 field
-    switch (result.node.*) {
-        .struct_ => |s| {
-            try std.testing.expectEqual(@as(usize, 1), s.fields.len);
-            try std.testing.expectEqualStrings("col", s.fields[0].name);
-            try std.testing.expect(s.fields[0].node.* == .int32);
-        },
-        else => return error.TestUnexpectedResult,
-    }
-}
-
-test "buildFromElements: optional int64 leaf" {
-    const elements = [_]format.SchemaElement{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "val", .type_ = .int64, .repetition_type = .optional },
-    };
-    const allocator = std.testing.allocator;
-    const result = try SchemaNode.buildFromElements(allocator, &elements, 0);
-    defer freeSchemaNode(allocator, result.node);
-
-    switch (result.node.*) {
-        .struct_ => |s| {
-            try std.testing.expectEqual(@as(usize, 1), s.fields.len);
-            // Optional leaf should be wrapped
-            switch (s.fields[0].node.*) {
-                .optional => |inner| try std.testing.expect(inner.* == .int64),
-                else => return error.TestUnexpectedResult,
-            }
-        },
-        else => return error.TestUnexpectedResult,
-    }
-}
-
-test "buildFromElements: list<int32>" {
-    // Parquet LIST encoding: container(LIST,1 child) -> list(REPEATED,1 child) -> element(INT32)
-    const elements = [_]format.SchemaElement{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "scores", .num_children = 1, .repetition_type = .optional, .converted_type = format.ConvertedType.LIST },
-        .{ .name = "list", .num_children = 1, .repetition_type = .repeated },
-        .{ .name = "element", .type_ = .int32, .repetition_type = .required },
-    };
-    const allocator = std.testing.allocator;
-    const result = try SchemaNode.buildFromElements(allocator, &elements, 0);
-    defer freeSchemaNode(allocator, result.node);
-    try std.testing.expectEqual(@as(usize, 4), result.next_idx);
-
-    switch (result.node.*) {
-        .struct_ => |s| {
-            try std.testing.expectEqual(@as(usize, 1), s.fields.len);
-            // optional<list<int32>>
-            switch (s.fields[0].node.*) {
-                .optional => |inner| switch (inner.*) {
-                    .list => |elem| try std.testing.expect(elem.* == .int32),
-                    else => return error.TestUnexpectedResult,
-                },
-                else => return error.TestUnexpectedResult,
-            }
-        },
-        else => return error.TestUnexpectedResult,
-    }
-}
-
-test "buildFromElements: struct{x: int32, y: float}" {
-    const elements = [_]format.SchemaElement{
-        .{ .name = "schema", .num_children = 1 },
-        .{ .name = "point", .num_children = 2, .repetition_type = .required },
-        .{ .name = "x", .type_ = .int32, .repetition_type = .required },
-        .{ .name = "y", .type_ = .float, .repetition_type = .required },
-    };
-    const allocator = std.testing.allocator;
-    const result = try SchemaNode.buildFromElements(allocator, &elements, 0);
-    defer freeSchemaNode(allocator, result.node);
-    try std.testing.expectEqual(@as(usize, 4), result.next_idx);
-
-    switch (result.node.*) {
-        .struct_ => |root| {
-            try std.testing.expectEqual(@as(usize, 1), root.fields.len);
-            switch (root.fields[0].node.*) {
-                .struct_ => |s| {
-                    try std.testing.expectEqual(@as(usize, 2), s.fields.len);
-                    try std.testing.expectEqualStrings("x", s.fields[0].name);
-                    try std.testing.expect(s.fields[0].node.* == .int32);
-                    try std.testing.expectEqualStrings("y", s.fields[1].name);
-                    try std.testing.expect(s.fields[1].node.* == .float);
-                },
-                else => return error.TestUnexpectedResult,
-            }
-        },
-        else => return error.TestUnexpectedResult,
+    for (cases) |case| {
+        const levels = try case.node.computeLevels();
+        try std.testing.expectEqual(case.def, levels.max_def);
+        try std.testing.expectEqual(case.rep, levels.max_rep);
+        try std.testing.expectEqual(case.leaves, case.node.countLeafColumns());
     }
 }
 

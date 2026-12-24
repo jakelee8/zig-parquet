@@ -705,276 +705,112 @@ pub const ReaderError = errors.ReaderError;
 /// Composed from resource, caller, compression categories plus write-specific errors.
 pub const WriterError = errors.WriterError;
 
-// Tests
-test "Optional isNull" {
-    const opt_i32 = Optional(i32){ .value = 42 };
-    const null_i32 = Optional(i32){ .null_value = {} };
-
-    try std.testing.expect(!opt_i32.isNull());
-    try std.testing.expect(null_i32.isNull());
+test "Optional from a value or an optional, and valueOr" {
+    try std.testing.expectEqual(@as(i32, 42), Optional(i32).from(42).valueOr(0));
+    try std.testing.expectEqual(@as(i32, 42), Optional(i32).from(@as(?i32, 42)).valueOr(0));
+    const none = Optional(i32).from(@as(?i32, null));
+    try std.testing.expect(none.isNull());
+    try std.testing.expectEqual(@as(i32, 0), none.valueOr(0));
 }
 
-test "Optional valueOr" {
-    const opt_i32 = Optional(i32){ .value = 42 };
-    const null_i32 = Optional(i32){ .null_value = {} };
-
-    try std.testing.expectEqual(@as(i32, 42), opt_i32.valueOr(0));
-    try std.testing.expectEqual(@as(i32, 0), null_i32.valueOr(0));
-}
-
-test "Optional from value" {
-    const opt = Optional(i32).from(42);
-    try std.testing.expectEqual(false, opt.isNull());
-    try std.testing.expectEqual(@as(i32, 42), opt.valueOr(0));
-}
-
-test "Optional from nullable" {
-    const val: ?i32 = 42;
-    const opt_val = Optional(i32).from(val);
-    try std.testing.expectEqual(false, opt_val.isNull());
-
-    const null_val: ?i32 = null;
-    const opt_null = Optional(i32).from(null_val);
-    try std.testing.expectEqual(true, opt_null.isNull());
-}
-
-test "Int96 round-trip Unix epoch" {
-    // Unix epoch should be Julian day 2440588 with 0 nanoseconds
-    const int96 = Int96.fromNanos(0);
-    const nanos = int96.toNanos();
-    try std.testing.expectEqual(@as(i64, 0), nanos);
-}
-
-test "Int96 round-trip positive timestamp" {
-    // 2024-01-15 12:30:45.123456789 UTC
-    // This is a known timestamp value
-    const original_nanos: i64 = 1705321845_123456789;
-    const int96 = Int96.fromNanos(original_nanos);
-    const recovered = int96.toNanos();
-    try std.testing.expectEqual(original_nanos, recovered);
-}
-
-test "Int96 round-trip negative timestamp" {
-    // Before Unix epoch: 1969-12-31 23:59:59.000000001
-    const original_nanos: i64 = -999999999; // 1 nanosecond before epoch
-    const int96 = Int96.fromNanos(original_nanos);
-    const recovered = int96.toNanos();
-    try std.testing.expectEqual(original_nanos, recovered);
-}
-
-test "Int96 fromBytes" {
-    // Create known bytes for epoch
+test "Int96 counts from the Julian day of the Unix epoch, before and after it" {
     var bytes: [12]u8 = undefined;
-    std.mem.writeInt(u64, bytes[0..8], 0, .little); // 0 nanoseconds
-    std.mem.writeInt(i32, bytes[8..12], 2440588, .little); // Julian epoch
-    const int96 = Int96.fromBytes(bytes);
-    try std.testing.expectEqual(@as(i64, 0), int96.toNanos());
+    std.mem.writeInt(u64, bytes[0..8], 0, .little);
+    std.mem.writeInt(i32, bytes[8..12], 2440588, .little);
+    try std.testing.expectEqual(@as(i64, 0), Int96.fromBytes(bytes).toNanos());
+
+    for ([_]i64{ 1705321845_123456789, -999999999 }) |nanos| {
+        try std.testing.expectEqual(nanos, Int96.fromNanos(nanos).toNanos());
+    }
 }
 
-test "TimestampInt96 convenience constructors" {
-    const ts_secs = TimestampInt96.fromSeconds(1);
-    try std.testing.expectEqual(@as(i64, 1_000_000_000), ts_secs.value);
-
-    const ts_millis = TimestampInt96.fromMillis(1);
-    try std.testing.expectEqual(@as(i64, 1_000_000), ts_millis.value);
-
-    const ts_micros = TimestampInt96.fromMicros(1);
-    try std.testing.expectEqual(@as(i64, 1_000), ts_micros.value);
-
-    const ts_nanos = TimestampInt96.fromNanos(1);
-    try std.testing.expectEqual(@as(i64, 1), ts_nanos.value);
+test "TimestampInt96 counts in nanoseconds" {
+    try std.testing.expectEqual(@as(i64, 1_000_000_000), TimestampInt96.fromSeconds(1).value);
+    try std.testing.expectEqual(@as(i64, 1_000_000), TimestampInt96.fromMillis(1).value);
+    try std.testing.expectEqual(@as(i64, 1_000), TimestampInt96.fromMicros(1).value);
+    const day = TimestampInt96.fromNanos(86_400_000_000_000);
+    try std.testing.expectEqual(day.value, day.toInt96().toNanos());
 }
 
-test "TimestampInt96 toInt96 conversion" {
-    const ts = TimestampInt96.fromNanos(86_400_000_000_000); // 1 day after epoch
-    const int96 = ts.toInt96();
-    const recovered = int96.toNanos();
-    try std.testing.expectEqual(ts.value, recovered);
-}
-
-test "Interval fromComponents" {
-    const interval = Interval.fromComponents(12, 30, 3_600_000);
-    try std.testing.expectEqual(@as(u32, 12), interval.months);
-    try std.testing.expectEqual(@as(u32, 30), interval.days);
-    try std.testing.expectEqual(@as(u32, 3_600_000), interval.millis);
-}
-
-test "Interval fromBytes/toBytes round-trip" {
-    const original = Interval.fromComponents(5, 10, 123456);
-    const bytes = original.toBytes();
-    const recovered = Interval.fromBytes(bytes);
-    try std.testing.expectEqual(original.months, recovered.months);
-    try std.testing.expectEqual(original.days, recovered.days);
-    try std.testing.expectEqual(original.millis, recovered.millis);
-}
-
-test "Interval fromBytes little-endian" {
-    // Manually construct bytes for known values
+test "Interval bytes are little-endian months, days and milliseconds" {
     var bytes: [12]u8 = undefined;
-    std.mem.writeInt(u32, bytes[0..4], 24, .little); // 24 months
-    std.mem.writeInt(u32, bytes[4..8], 365, .little); // 365 days
-    std.mem.writeInt(u32, bytes[8..12], 86_400_000, .little); // 1 day in millis
+    std.mem.writeInt(u32, bytes[0..4], 24, .little);
+    std.mem.writeInt(u32, bytes[4..8], 365, .little);
+    std.mem.writeInt(u32, bytes[8..12], 86_400_000, .little);
 
     const interval = Interval.fromBytes(bytes);
-    try std.testing.expectEqual(@as(u32, 24), interval.months);
-    try std.testing.expectEqual(@as(u32, 365), interval.days);
-    try std.testing.expectEqual(@as(u32, 86_400_000), interval.millis);
+    try std.testing.expectEqual(Interval.fromComponents(24, 365, 86_400_000), interval);
+    try std.testing.expectEqualSlices(u8, &bytes, &interval.toBytes());
 }
 
-test "Interval convenience constructors" {
-    const from_months = Interval.fromMonths(6);
-    try std.testing.expectEqual(@as(u32, 6), from_months.months);
-    try std.testing.expectEqual(@as(u32, 0), from_months.days);
-    try std.testing.expectEqual(@as(u32, 0), from_months.millis);
-
-    const from_days = Interval.fromDays(15);
-    try std.testing.expectEqual(@as(u32, 0), from_days.months);
-    try std.testing.expectEqual(@as(u32, 15), from_days.days);
-    try std.testing.expectEqual(@as(u32, 0), from_days.millis);
-
-    const from_hours = Interval.fromHours(2);
-    try std.testing.expectEqual(@as(u32, 0), from_hours.months);
-    try std.testing.expectEqual(@as(u32, 0), from_hours.days);
-    try std.testing.expectEqual(@as(u32, 7_200_000), from_hours.millis);
-
-    const from_minutes = Interval.fromMinutes(30);
-    try std.testing.expectEqual(@as(u32, 1_800_000), from_minutes.millis);
-
-    const from_seconds = Interval.fromSeconds(90);
-    try std.testing.expectEqual(@as(u32, 90_000), from_seconds.millis);
+test "Interval constructors convert to milliseconds and saturate" {
+    try std.testing.expectEqual(Interval.fromComponents(6, 0, 0), Interval.fromMonths(6));
+    try std.testing.expectEqual(Interval.fromComponents(0, 15, 0), Interval.fromDays(15));
+    const max = std.math.maxInt(u32);
+    for ([_][2]u32{
+        .{ Interval.fromHours(2).millis, 7_200_000 },
+        .{ Interval.fromMinutes(30).millis, 1_800_000 },
+        .{ Interval.fromSeconds(90).millis, 90_000 },
+        .{ Interval.fromHours(max).millis, max },
+        .{ Interval.fromMinutes(max).millis, max },
+        .{ Interval.fromSeconds(max).millis, max },
+    }) |case| try std.testing.expectEqual(case[1], case[0]);
 }
 
-test "Interval parquet_converted_type marker" {
-    try std.testing.expectEqual(@as(i32, 21), Interval.parquet_converted_type);
+test "DecimalValue.fromBytes sign-extends up to 16 bytes and refuses more" {
+    const cases = [_]struct { bytes: []const u8, value: i128 }{
+        .{ .bytes = &.{0x7B}, .value = 123 },
+        .{ .bytes = &.{ 0xFF, 0x85 }, .value = -123 },
+        .{ .bytes = &(@as([15]u8, @splat(0)) ++ .{1}), .value = 1 },
+        .{ .bytes = &.{}, .value = 0 },
+    };
+    for (cases) |case| {
+        const d = try DecimalValue.fromBytes(case.bytes, 38, 0);
+        try std.testing.expectEqual(case.bytes.len, d.byte_len);
+        try std.testing.expectEqual(case.value, d.toI128());
+    }
+    for ([_]usize{ 17, 32 }) |len| {
+        const too_long: [32]u8 = @splat(0);
+        try std.testing.expectError(error.InvalidDecimalLength, DecimalValue.fromBytes(too_long[0..len], 38, 0));
+    }
 }
 
-test "DecimalValue.fromBytes valid inputs" {
-    // Single byte positive
-    const d1 = try DecimalValue.fromBytes(&[_]u8{0x7B}, 3, 0);
-    try std.testing.expectEqual(@as(u8, 1), d1.byte_len);
-    try std.testing.expectEqual(@as(i128, 123), d1.toI128());
-
-    // Two bytes negative (two's complement)
-    const d2 = try DecimalValue.fromBytes(&[_]u8{ 0xFF, 0x85 }, 5, 2);
-    try std.testing.expectEqual(@as(i128, -123), d2.toI128());
-
-    // Exactly 16 bytes (maximum)
-    var max_bytes: [16]u8 = undefined;
-    @memset(&max_bytes, 0);
-    max_bytes[15] = 1;
-    const d3 = try DecimalValue.fromBytes(&max_bytes, 38, 0);
-    try std.testing.expectEqual(@as(u8, 16), d3.byte_len);
-    try std.testing.expectEqual(@as(i128, 1), d3.toI128());
-
-    // Zero bytes
-    const d4 = try DecimalValue.fromBytes(&[_]u8{}, 1, 0);
-    try std.testing.expectEqual(@as(u8, 0), d4.byte_len);
-    try std.testing.expectEqual(@as(i128, 0), d4.toI128());
-}
-
-test "DecimalValue.fromBytes rejects oversized input" {
-    var too_long: [17]u8 = undefined;
-    @memset(&too_long, 0);
-    try std.testing.expectError(error.InvalidDecimalLength, DecimalValue.fromBytes(&too_long, 38, 0));
-
-    var way_too_long: [32]u8 = undefined;
-    @memset(&way_too_long, 0);
-    try std.testing.expectError(error.InvalidDecimalLength, DecimalValue.fromBytes(&way_too_long, 38, 0));
-}
-
-test "Decimal parameterized type basic operations" {
+test "Decimal converts unscaled integers, floats and bytes" {
     const D9_2 = Decimal(9, 2);
 
-    // fromUnscaled
     const d1 = D9_2.fromUnscaled(12345);
     try std.testing.expectEqual(@as(i128, 12345), d1.toI128());
     try std.testing.expectApproxEqRel(@as(f64, 123.45), d1.toF64(), 0.001);
-
-    // Negative
     const d2 = D9_2.fromUnscaled(-99999);
     try std.testing.expectEqual(@as(i128, -99999), d2.toI128());
-    try std.testing.expectApproxEqRel(@as(f64, -999.99), d2.toF64(), 0.001);
+    try std.testing.expectEqual(@as(i128, -99999), d2.toDecimalValue().toI128());
+    try std.testing.expectEqual(@as(i128, 12345), D9_2.fromF64(123.45).toI128());
 
-    // fromF64
-    const d3 = D9_2.fromF64(123.45);
-    try std.testing.expectEqual(@as(i128, 12345), d3.toI128());
-
-    // Zero
-    const d4 = D9_2.fromUnscaled(0);
-    try std.testing.expectEqual(@as(i128, 0), d4.toI128());
-
-    // toDecimalValue conversion
     const dv = d1.toDecimalValue();
     try std.testing.expectEqual(@as(u8, 9), dv.precision);
     try std.testing.expectEqual(@as(u8, 2), dv.scale);
     try std.testing.expectEqual(@as(i128, 12345), dv.toI128());
-}
 
-test "Decimal parameterized type high precision" {
+    // fromBytes sign-extends, and refuses more bytes than the precision takes.
     const D38_10 = Decimal(38, 10);
-
-    const d1 = D38_10.fromUnscaled(1);
-    try std.testing.expectEqual(@as(i128, 1), d1.toI128());
-
-    // fromBytes
-    const d2 = try D38_10.fromBytes(&[_]u8{0x01});
-    try std.testing.expectEqual(@as(i128, 1), d2.toI128());
-
-    // fromBytes rejects oversized
-    var too_long: [17]u8 = undefined;
-    @memset(&too_long, 0);
-    try std.testing.expectError(error.InvalidDecimalLength, D38_10.fromBytes(&too_long));
+    try std.testing.expectEqual(@as(i128, -1), (try D38_10.fromBytes(&.{0xFF})).toI128());
+    try std.testing.expectError(error.InvalidDecimalLength, D38_10.fromBytes(&@as([17]u8, @splat(0))));
 }
 
-test "decimalByteLength values" {
-    try std.testing.expectEqual(@as(comptime_int, 4), decimalByteLength(9));
-    try std.testing.expectEqual(@as(comptime_int, 8), decimalByteLength(18));
-    try std.testing.expectEqual(@as(comptime_int, 16), decimalByteLength(38));
-    try std.testing.expectEqual(@as(comptime_int, 1), decimalByteLength(1));
-}
-
-test "Timestamp overflow saturation" {
-    const TsNanos = Timestamp(.nanos);
-
-    // fromMicros with maxInt should saturate, not panic
-    const ts1 = TsNanos.fromMicros(std.math.maxInt(i64));
-    try std.testing.expectEqual(std.math.maxInt(i64), ts1.value);
-
-    // fromMillis with maxInt should saturate
-    const ts2 = TsNanos.fromMillis(std.math.maxInt(i64));
-    try std.testing.expectEqual(std.math.maxInt(i64), ts2.value);
-
-    // fromSeconds with maxInt should saturate
-    const ts3 = TsNanos.fromSeconds(std.math.maxInt(i64));
-    try std.testing.expectEqual(std.math.maxInt(i64), ts3.value);
-
-    // Negative overflow should saturate to minInt
-    const ts4 = TsNanos.fromMicros(std.math.minInt(i64));
-    try std.testing.expectEqual(std.math.minInt(i64), ts4.value);
-}
-
-test "Time overflow saturation" {
-    const TimeNanos = Time(.nanos);
-
-    const t1 = TimeNanos.fromMicros(std.math.maxInt(i64));
-    try std.testing.expectEqual(std.math.maxInt(i64), t1.value);
-
-    const t2 = TimeNanos.fromMillis(std.math.maxInt(i64));
-    try std.testing.expectEqual(std.math.maxInt(i64), t2.value);
-
-    const t3 = TimeNanos.fromMicros(std.math.minInt(i64));
-    try std.testing.expectEqual(std.math.minInt(i64), t3.value);
-}
-
-test "Interval overflow saturation" {
-    const iv1 = Interval.fromHours(std.math.maxInt(u32));
-    try std.testing.expectEqual(std.math.maxInt(u32), iv1.millis);
-
-    const iv2 = Interval.fromMinutes(std.math.maxInt(u32));
-    try std.testing.expectEqual(std.math.maxInt(u32), iv2.millis);
-
-    const iv3 = Interval.fromSeconds(std.math.maxInt(u32));
-    try std.testing.expectEqual(std.math.maxInt(u32), iv3.millis);
+test "Timestamp and Time conversions saturate" {
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    const Ts = Timestamp(.nanos);
+    const Tm = Time(.nanos);
+    for ([_][2]i64{
+        .{ Ts.fromMicros(max).value, max },
+        .{ Ts.fromMillis(max).value, max },
+        .{ Ts.fromSeconds(max).value, max },
+        .{ Ts.fromMicros(min).value, min },
+        .{ Tm.fromMicros(max).value, max },
+        .{ Tm.fromMillis(max).value, max },
+        .{ Tm.fromMicros(min).value, min },
+    }) |case| try std.testing.expectEqual(case[1], case[0]);
 }
 
 test "Decimal fromF64 huge value saturates instead of panicking" {

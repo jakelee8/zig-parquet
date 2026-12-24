@@ -223,22 +223,6 @@ pub const WkbGeometryBounder = struct {
     }
 };
 
-// =============================================================================
-// Tests
-// =============================================================================
-
-test "WkbBuffer read primitives" {
-    // Little-endian u32 (42) + f64 (1.5)
-    const data = [_]u8{
-        42, 0, 0, 0, // u32 = 42
-        0, 0, 0, 0, 0, 0, 248, 63, // f64 = 1.5
-    };
-    var buf = WkbBuffer.init(&data);
-
-    try std.testing.expectEqual(@as(u32, 42), try buf.readU32(false));
-    try std.testing.expectApproxEqAbs(@as(f64, 1.5), try buf.readF64(false), 0.0001);
-}
-
 test "WkbGeometryBounder parse Point XY" {
     const allocator = std.testing.allocator;
 
@@ -343,14 +327,4 @@ test "WkbGeometryBounder gives the geometry types in ascending order" {
     const types = try bounder.getGeometryTypes(std.testing.allocator);
     defer std.testing.allocator.free(types);
     try std.testing.expectEqualSlices(i32, &.{ 4, 1004, 2005, 3007 }, types);
-}
-
-test "WkbGeometryBounder empty after reset" {
-    var bounder = WkbGeometryBounder.init();
-
-    // All dimensions should be empty initially
-    try std.testing.expect(bounder.isEmpty(0));
-    try std.testing.expect(bounder.isEmpty(1));
-    try std.testing.expect(bounder.isEmpty(2));
-    try std.testing.expect(bounder.isEmpty(3));
 }

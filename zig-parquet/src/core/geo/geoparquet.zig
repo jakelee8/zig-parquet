@@ -119,14 +119,13 @@ fn parseTestMetadata(allocator: std.mem.Allocator, json_bytes: []const u8) !std.
     return std.json.parseFromSlice(GeoMetadata, allocator, json_bytes, .{});
 }
 
-test "generateMetadata single column" {
+test "generateMetadata describes each column by its geometry types, bbox and edges" {
     const allocator = std.testing.allocator;
 
     const columns = [_]GeoColumnInfo{
-        .{
-            .name = "geometry",
-            .geometry_types = &.{ 1, 3 },
-        },
+        .{ .name = "geometry", .geometry_types = &.{ 1, 3 } },
+        .{ .name = "geom", .bbox = .{ .xmin = -180, .xmax = 180, .ymin = -90, .ymax = 90 } },
+        .{ .name = "geo", .is_geography = true, .algorithm = .vincenty },
     };
 
     const json = try generateMetadata(allocator, &columns, null);
@@ -142,62 +141,14 @@ test "generateMetadata single column" {
     const col = meta.columns.map.get("geometry") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("WKB", col.encoding);
     try std.testing.expectEqualStrings("OGC:CRS84", col.crs);
-
     const types = col.geometry_types orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(usize, 2), types.len);
     try std.testing.expectEqualStrings("Point", types[0]);
     try std.testing.expectEqualStrings("Polygon", types[1]);
-}
 
-test "generateMetadata with bbox" {
-    const allocator = std.testing.allocator;
+    const geom = meta.columns.map.get("geom") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(f64, &.{ -180, -90, 180, 90 }, geom.bbox.?);
 
-    const columns = [_]GeoColumnInfo{
-        .{
-            .name = "geom",
-            .bbox = .{
-                .xmin = -180,
-                .xmax = 180,
-                .ymin = -90,
-                .ymax = 90,
-            },
-        },
-    };
-
-    const json = try generateMetadata(allocator, &columns, null);
-    defer allocator.free(json);
-
-    var parsed = try parseTestMetadata(allocator, json);
-    defer parsed.deinit();
-
-    const col = parsed.value.columns.map.get("geom") orelse return error.TestUnexpectedResult;
-    const bbox = col.bbox orelse return error.TestUnexpectedResult;
-
-    try std.testing.expectEqual(@as(usize, 4), bbox.len);
-    try std.testing.expectEqual(@as(f64, -180), bbox[0]);
-    try std.testing.expectEqual(@as(f64, -90), bbox[1]);
-    try std.testing.expectEqual(@as(f64, 180), bbox[2]);
-    try std.testing.expectEqual(@as(f64, 90), bbox[3]);
-}
-
-test "generateMetadata geography" {
-    const allocator = std.testing.allocator;
-
-    const columns = [_]GeoColumnInfo{
-        .{
-            .name = "geo",
-            .is_geography = true,
-            .algorithm = .vincenty,
-        },
-    };
-
-    const json = try generateMetadata(allocator, &columns, null);
-    defer allocator.free(json);
-
-    var parsed = try parseTestMetadata(allocator, json);
-    defer parsed.deinit();
-
-    const col = parsed.value.columns.map.get("geo") orelse return error.TestUnexpectedResult;
-    const edges = col.edges orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings("vincenty", edges);
+    const geography = meta.columns.map.get("geo") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("vincenty", geography.edges.?);
 }

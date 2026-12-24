@@ -345,154 +345,52 @@ pub fn arrowFormatString(comptime T: type) [*:0]const u8 {
     };
 }
 
-// =============================================================================
-// Tests
-// =============================================================================
-
-test "ArrowColumn basic operations" {
+test "ArrowColumn sets, clears and reads values, and ignores indices out of bounds" {
     const allocator = std.testing.allocator;
 
-    var col = try ArrowColumn(i64).init(allocator, 5, true);
+    var col = try ArrowColumn(i64).init(allocator, 3, true);
     defer col.deinit();
-
-    // Set some values
     col.set(0, 100);
-    col.set(1, 200);
-    col.set(2, null);
-    col.set(3, 400);
-    col.set(4, 500);
-
-    // Check values
+    col.set(1, null);
+    col.set(1, null);
+    col.set(2, 300);
     try std.testing.expectEqual(@as(?i64, 100), col.get(0));
-    try std.testing.expectEqual(@as(?i64, 200), col.get(1));
-    try std.testing.expectEqual(@as(?i64, null), col.get(2));
-    try std.testing.expectEqual(@as(?i64, 400), col.get(3));
-    try std.testing.expectEqual(@as(?i64, 500), col.get(4));
-
-    // Check null count
+    try std.testing.expectEqual(@as(?i64, null), col.get(1));
     try std.testing.expectEqual(@as(usize, 1), col.null_count);
+    col.setValid(1);
+    col.setValid(1);
+    try std.testing.expectEqual(@as(usize, 0), col.null_count);
 
-    // Check validity
-    try std.testing.expect(col.isValid(0));
-    try std.testing.expect(col.isValid(1));
-    try std.testing.expect(col.isNull(2));
-    try std.testing.expect(col.isValid(3));
-    try std.testing.expect(col.isValid(4));
-}
-
-test "ArrowColumn no nulls" {
-    const allocator = std.testing.allocator;
-
-    var col = try ArrowColumn(i32).init(allocator, 3, false);
-    defer col.deinit();
-
-    col.values[0] = 10;
-    col.values[1] = 20;
-    col.values[2] = 30;
-
-    // No validity bitmap, all values are valid
-    try std.testing.expect(col.validity == null);
-    try std.testing.expect(col.isValid(0));
-    try std.testing.expect(col.isValid(1));
-    try std.testing.expect(col.isValid(2));
-
-    try std.testing.expectEqual(@as(?i32, 10), col.get(0));
-    try std.testing.expectEqual(@as(?i32, 20), col.get(1));
-    try std.testing.expectEqual(@as(?i32, 30), col.get(2));
-}
-
-test "validity bitmap utilities" {
-    var bitmap = [_]u8{ 0xFF, 0xFF }; // All valid
-
-    // Clear bit 5
-    clearBit(&bitmap, 5);
-    try std.testing.expect(!getBit(&bitmap, 5));
-    try std.testing.expect(getBit(&bitmap, 4));
-    try std.testing.expect(getBit(&bitmap, 6));
-
-    // Set bit 5 again
-    setBit(&bitmap, 5);
-    try std.testing.expect(getBit(&bitmap, 5));
-
-    // Test across byte boundary
-    clearBit(&bitmap, 8);
-    try std.testing.expect(!getBit(&bitmap, 8));
-    try std.testing.expect(getBit(&bitmap, 7));
-    try std.testing.expect(getBit(&bitmap, 9));
-}
-
-test "arrow format strings" {
-    try std.testing.expectEqualStrings("b", std.mem.sliceTo(arrowFormatString(bool), 0));
-    try std.testing.expectEqualStrings("i", std.mem.sliceTo(arrowFormatString(i32), 0));
-    try std.testing.expectEqualStrings("l", std.mem.sliceTo(arrowFormatString(i64), 0));
-    try std.testing.expectEqualStrings("f", std.mem.sliceTo(arrowFormatString(f32), 0));
-    try std.testing.expectEqualStrings("g", std.mem.sliceTo(arrowFormatString(f64), 0));
-}
-
-test "ArrowColumn OOB returns safe defaults" {
-    const allocator = std.testing.allocator;
-    var col = try ArrowColumn(i32).init(allocator, 3, true);
-    defer col.deinit();
-
-    col.set(0, 10);
-    col.set(1, 20);
-    col.set(2, 30);
-
-    // OOB get returns null
-    try std.testing.expectEqual(@as(?i32, null), col.get(10));
-    try std.testing.expectEqual(@as(?i32, null), col.get(100));
-
-    // OOB isNull returns false (safe default)
+    try std.testing.expectEqual(@as(?i64, null), col.get(10));
     try std.testing.expect(!col.isNull(10));
-
-    // OOB set is a no-op (should not panic)
     col.set(10, 42);
     col.setNull(10);
     col.setValid(10);
+    try std.testing.expectEqual(@as(usize, 0), col.null_count);
 
-    // In-bounds still works correctly
-    try std.testing.expectEqual(@as(?i32, 10), col.get(0));
+    // Without a bitmap every value is valid and none can be null.
+    var dense = try ArrowColumn(i32).init(allocator, 1, false);
+    defer dense.deinit();
+    dense.set(0, 10);
+    dense.setNull(0);
+    try std.testing.expectEqual(@as(?i32, 10), dense.get(0));
 }
 
-test "bitmap OOB is no-op" {
+test "validity bitmap utilities" {
     var bitmap = [_]u8{ 0xFF, 0xFF };
 
-    // OOB getBit returns false
-    try std.testing.expect(!getBit(&bitmap, 100));
+    clearBit(&bitmap, 5);
+    clearBit(&bitmap, 8);
+    try std.testing.expectEqualSlices(u8, &.{ 0xDF, 0xFE }, &bitmap);
+    try std.testing.expect(!getBit(&bitmap, 5));
+    try std.testing.expect(getBit(&bitmap, 4));
+    setBit(&bitmap, 5);
+    try std.testing.expect(getBit(&bitmap, 5));
 
-    // OOB setBit and clearBit are no-ops (should not panic)
+    // Out of bounds: no bit is read or written, and the counts stop at the bitmap.
+    try std.testing.expect(!getBit(&bitmap, 100));
     setBit(&bitmap, 100);
     clearBit(&bitmap, 100);
-
-    // Existing bits unchanged
-    try std.testing.expect(getBit(&bitmap, 0));
-    try std.testing.expect(getBit(&bitmap, 15));
-
-    // countValidBits clamps to bitmap capacity
-    const count = countValidBits(&bitmap, 1000);
-    try std.testing.expectEqual(@as(usize, 16), count);
-
-    const null_count = countNullBits(&bitmap, 1000);
-    try std.testing.expectEqual(@as(usize, 0), null_count);
-}
-
-test "memory efficiency comparison" {
-    // This test documents the memory savings
-    // Optional(i64) = 16 bytes per value (8 tag + 8 value)
-    // ArrowColumn(i64) = 8.125 bytes per value (8 value + 1/8 validity bit)
-
-    const n = 1000;
-
-    // Optional would use: n * 16 = 16000 bytes
-    const optional_size = n * 16;
-
-    // Arrow uses: n * 8 + ceil(n/8) = 8000 + 125 = 8125 bytes
-    const arrow_size = n * 8 + (n + 7) / 8;
-
-    const savings = optional_size - arrow_size;
-    const savings_pct = @as(f64, @floatFromInt(savings)) / @as(f64, @floatFromInt(optional_size)) * 100;
-
-    // Should be approximately 49% savings
-    try std.testing.expect(savings_pct > 48);
-    try std.testing.expect(savings_pct < 51);
+    try std.testing.expectEqual(@as(usize, 15), countValidBits(&bitmap, 1000));
+    try std.testing.expectEqual(@as(usize, 1), countNullBits(&bitmap, 1000));
 }

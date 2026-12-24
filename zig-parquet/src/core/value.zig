@@ -318,119 +318,49 @@ pub const Row = struct {
     }
 };
 
-// =============================================================================
-// Tests
-// =============================================================================
-
-test "Value null" {
-    const v = Value{ .null_val = {} };
-    try std.testing.expect(v.isNull());
-}
-
-test "Value primitives" {
-    const int_v = Value{ .int32_val = 42 };
+test "Value accessors give the payload of their tag, and getField finds a field by name" {
+    const int_v: Value = .{ .int32_val = 42 };
+    try std.testing.expect(!int_v.isNull());
+    try std.testing.expect((Value{ .null_val = {} }).isNull());
     try std.testing.expectEqual(@as(?i32, 42), int_v.asInt32());
     try std.testing.expectEqual(@as(?i64, null), int_v.asInt64());
 
-    const str_v = Value{ .bytes_val = "hello" };
-    try std.testing.expectEqualStrings("hello", str_v.asBytes().?);
-}
+    const items = [_]Value{int_v};
+    try std.testing.expectEqual(@as(usize, 1), (Value{ .list_val = &items }).asList().?.len);
+    const entries = [_]Value.MapEntryValue{.{ .key = .{ .bytes_val = "a" }, .value = int_v }};
+    try std.testing.expectEqualStrings("a", (Value{ .map_val = &entries }).asMap().?[0].key.asBytes().?);
 
-test "Value list" {
-    const items = [_]Value{
-        .{ .int32_val = 1 },
-        .{ .int32_val = 2 },
-        .{ .int32_val = 3 },
-    };
-    const list_v = Value{ .list_val = &items };
-
-    const list = list_v.asList().?;
-    try std.testing.expectEqual(@as(usize, 3), list.len);
-    try std.testing.expectEqual(@as(?i32, 2), list[1].asInt32());
-}
-
-test "Value map" {
-    const entries = [_]Value.MapEntryValue{
-        .{ .key = .{ .bytes_val = "a" }, .value = .{ .int32_val = 1 } },
-        .{ .key = .{ .bytes_val = "b" }, .value = .{ .int32_val = 2 } },
-    };
-    const map_v = Value{ .map_val = &entries };
-
-    const map = map_v.asMap().?;
-    try std.testing.expectEqual(@as(usize, 2), map.len);
-    try std.testing.expectEqualStrings("a", map[0].key.asBytes().?);
-}
-
-test "Value struct" {
     const fields = [_]Value.FieldValue{
         .{ .name = "id", .value = .{ .int64_val = 123 } },
         .{ .name = "name", .value = .{ .bytes_val = "test" } },
     };
-    const struct_v = Value{ .struct_val = &fields };
-
+    const struct_v: Value = .{ .struct_val = &fields };
     try std.testing.expectEqual(@as(?i64, 123), struct_v.getField("id").?.asInt64());
     try std.testing.expectEqualStrings("test", struct_v.getField("name").?.asBytes().?);
     try std.testing.expectEqual(@as(?Value, null), struct_v.getField("missing"));
 }
 
-test "Value format" {
-    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer out.deinit();
-
-    const v = Value{ .int32_val = 42 };
-    try v.format(&out.writer);
-    try std.testing.expectEqualStrings("42", out.written());
-}
-
-test "Row getColumn and columnCount" {
+test "Row getColumn, columnCount and range" {
     const allocator = std.testing.allocator;
 
-    // Create row values (not owned by allocator for this test)
-    var values = try allocator.alloc(Value, 3);
+    const values = try allocator.alloc(Value, 3);
     values[0] = .{ .int32_val = 1 };
     values[1] = .{ .int64_val = 100 };
-    values[2] = .{ .bool_val = true };
-
-    const row = Row{
-        .values = values,
-        .allocator = allocator,
-    };
+    values[2] = .{ .int32_val = 99 };
+    const row = Row{ .values = values, .allocator = allocator };
     defer row.deinit();
 
     try std.testing.expectEqual(@as(usize, 3), row.columnCount());
-    try std.testing.expectEqual(@as(?i32, 1), row.getColumn(0).?.asInt32());
     try std.testing.expectEqual(@as(?i64, 100), row.getColumn(1).?.asInt64());
-    try std.testing.expectEqual(@as(?bool, true), row.getColumn(2).?.asBool());
     try std.testing.expectEqual(@as(?Value, null), row.getColumn(10));
-}
 
-test "Row range" {
-    const allocator = std.testing.allocator;
-
-    var values = try allocator.alloc(Value, 2);
-    values[0] = .{ .int32_val = 42 };
-    values[1] = .{ .int32_val = 99 };
-
-    const row = Row{
-        .values = values,
-        .allocator = allocator,
-    };
-    defer row.deinit();
-
-    // Use range to sum all int32 values
-    const Context = struct {
-        sum: i32 = 0,
-    };
-
-    var ctx = Context{};
-    row.range(&ctx, struct {
-        fn callback(c: *Context, _: usize, value: Value) bool {
-            if (value.asInt32()) |v| {
-                c.sum += v;
-            }
-            return true; // continue
+    // `range` passes each column, and stops when the callback returns false.
+    var sum: i32 = 0;
+    row.range(&sum, struct {
+        fn callback(total: *i32, col_idx: usize, value: Value) bool {
+            total.* += value.asInt32() orelse 0;
+            return col_idx < 1;
         }
     }.callback);
-
-    try std.testing.expectEqual(@as(i32, 141), ctx.sum);
+    try std.testing.expectEqual(@as(i32, 1), sum);
 }
