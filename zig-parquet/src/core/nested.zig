@@ -15,7 +15,7 @@ const Allocator = std.mem.Allocator;
 const Kind = values_writer.Kind;
 const LeafEntries = values_writer.LeafEntries;
 
-const max_nesting_depth: u32 = 64;
+pub const max_nesting_depth: u32 = 64;
 
 /// Whether the writers accept the schema: at most 64 levels of lists, maps, structs and
 /// optional nodes, at least one field in each struct, fields of different names in each struct

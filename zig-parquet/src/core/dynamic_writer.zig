@@ -277,6 +277,9 @@ pub const DynamicWriterError = error{
 /// had already written stays in the file as unused bytes. Only a write that the target refused
 /// is final: every later write and `close` then return the target's error again, also when
 /// that is `error.OutOfMemory` of a buffer that could not grow.
+///
+/// The setters and builders copy what a value points to, so the caller's memory is free for
+/// other use when the call returns.
 pub const DynamicWriter = struct {
     allocator: Allocator,
     target_writer: WriteTargetWriter,
@@ -685,10 +688,52 @@ pub const DynamicWriter = struct {
                 if (data.len != expected) return error.InvalidFixedLength;
             }
         }
-        const copy = self.bytes_arena.allocator().dupe(u8, data) catch return error.OutOfMemory;
-        column.cell = .{ .set = .{ .bytes_val = copy } };
+        column.cell = .{ .set = try self.own(.{ .bytes_val = data }) };
     }
 
+    /// A copy of `value` in the byte arena, with its byte arrays, the items and entries of its
+    /// lists, maps and structs, and the names of its fields. Every value of a caller enters a
+    /// row through it. Returns `error.InvalidData` for more nesting than a schema can have.
+    fn own(self: *DynamicWriter, value: Value) DynamicWriterError!Value {
+        return copyValue(self.bytes_arena.allocator(), value, 0);
+    }
+
+    fn copyValue(arena: Allocator, value: Value, depth: u32) DynamicWriterError!Value {
+        switch (value) {
+            .null_val, .bool_val, .int32_val, .int64_val, .float_val, .double_val => return value,
+            .bytes_val => |bytes| return .{ .bytes_val = try arena.dupe(u8, bytes) },
+            .fixed_bytes_val => |bytes| return .{ .fixed_bytes_val = try arena.dupe(u8, bytes) },
+            .list_val, .map_val, .struct_val => {},
+        }
+        // Bounds the recursion.
+        if (depth == nested_mod.max_nesting_depth) return error.InvalidData;
+        switch (value) {
+            .list_val => |items| {
+                const copy = try arena.alloc(Value, items.len);
+                for (copy, items) |*out, item| out.* = try copyValue(arena, item, depth + 1);
+                return .{ .list_val = copy };
+            },
+            .map_val => |entries| {
+                const copy = try arena.alloc(Value.MapEntryValue, entries.len);
+                for (copy, entries) |*out, entry| out.* = .{
+                    .key = try copyValue(arena, entry.key, depth + 1),
+                    .value = try copyValue(arena, entry.value, depth + 1),
+                };
+                return .{ .map_val = copy };
+            },
+            .struct_val => |fields| {
+                const copy = try arena.alloc(Value.FieldValue, fields.len);
+                for (copy, fields) |*out, field| out.* = .{
+                    .name = try arena.dupe(u8, field.name),
+                    .value = try copyValue(arena, field.value, depth + 1),
+                };
+                return .{ .struct_val = copy };
+            },
+            else => unreachable, // returned above
+        }
+    }
+
+    /// Sets the current row's value of a column. The writer copies it, at any depth.
     pub fn setValue(self: *DynamicWriter, col: usize, val: Value) DynamicWriterError!void {
         const column = try self.columnAt(col);
         // `addRow` checks nested columns, whose values can also come from the builders, as it
@@ -697,7 +742,7 @@ pub const DynamicWriter = struct {
             const fits = if (val == .null_val) !column.required else leafFits(physical, column.type_length, val);
             if (!fits) return error.InvalidArgument;
         }
-        column.cell = .{ .set = val };
+        column.cell = .{ .set = try self.own(val) };
     }
 
     /// Whether a non-null value can be written to a leaf column.
@@ -806,17 +851,16 @@ pub const DynamicWriter = struct {
         return self.beginContainer(col, .struct_);
     }
 
-    /// Sets field `field_idx` of the open struct. The last value set counts.
+    /// Sets field `field_idx` of the open struct to a copy of `val`. The last value set counts.
     pub fn setStructField(self: *DynamicWriter, col: usize, field_idx: usize, val: Value) DynamicWriterError!void {
         const frame = try topFrame(try self.columnAt(col));
         if (frame.* != .struct_) return error.InvalidState;
         if (field_idx >= frame.struct_.len) return error.InvalidArgument;
-        frame.struct_[field_idx].value = val;
+        frame.struct_[field_idx].value = try self.own(val);
     }
 
     pub fn setStructFieldBytes(self: *DynamicWriter, col: usize, field_idx: usize, data: []const u8) DynamicWriterError!void {
-        const copy = self.bytes_arena.allocator().dupe(u8, data) catch return error.OutOfMemory;
-        try self.setStructField(col, field_idx, .{ .bytes_val = copy });
+        try self.setStructField(col, field_idx, .{ .bytes_val = data });
     }
 
     pub fn endStruct(self: *DynamicWriter, col: usize) DynamicWriterError!void {
@@ -846,19 +890,18 @@ pub const DynamicWriter = struct {
         return self.endFrame(col, .map);
     }
 
+    /// Adds a copy of `val` to the open list, or to the open map entry as its key or value.
     pub fn appendNestedValue(self: *DynamicWriter, col: usize, val: Value) DynamicWriterError!void {
         const frame = try topFrame(try self.columnAt(col));
-        try frame.append(self.bytes_arena.allocator(), val);
+        try frame.append(self.bytes_arena.allocator(), try self.own(val));
     }
 
     pub fn appendNestedBytes(self: *DynamicWriter, col: usize, data: []const u8) DynamicWriterError!void {
-        const copy = self.bytes_arena.allocator().dupe(u8, data) catch return error.OutOfMemory;
-        try self.appendNestedValue(col, .{ .bytes_val = copy });
+        try self.appendNestedValue(col, .{ .bytes_val = data });
     }
 
     pub fn appendNestedFixedBytes(self: *DynamicWriter, col: usize, data: []const u8) DynamicWriterError!void {
-        const copy = self.bytes_arena.allocator().dupe(u8, data) catch return error.OutOfMemory;
-        try self.appendNestedValue(col, .{ .fixed_bytes_val = copy });
+        try self.appendNestedValue(col, .{ .fixed_bytes_val = data });
     }
 
     // -- Row finalization --

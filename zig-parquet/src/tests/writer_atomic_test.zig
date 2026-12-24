@@ -638,3 +638,115 @@ test "the builders refuse what has no place, and keep what is open" {
     // The key 10 has no value.
     try testing.expectEqualStrings("{10,void,20,21,30,31,40,41,}[5,]void,[7,]", out.written());
 }
+
+/// The memory of one value of the columns "v", "s" and "l" below, which the caller reuses
+/// after each call.
+const Buffers = struct {
+    text: [2]u8,
+    fixed: [2]u8,
+    names: [2][1]u8,
+    items: [1]Value,
+    entries: [1]Value.MapEntryValue,
+    fields: [2]Value.FieldValue,
+    records: [1]Value,
+
+    /// A list of one struct: a map from a string to a list of one string, and a fixed value.
+    fn fill(self: *Buffers, text: *const [2]u8) Value {
+        self.text = text.*;
+        self.fixed = text.*;
+        self.names = .{ "m".*, "f".* };
+        self.items = .{.{ .bytes_val = &self.text }};
+        self.entries = .{.{ .key = .{ .bytes_val = &self.text }, .value = .{ .list_val = &self.items } }};
+        self.fields = .{
+            .{ .name = &self.names[0], .value = .{ .map_val = &self.entries } },
+            .{ .name = &self.names[1], .value = .{ .fixed_bytes_val = &self.fixed } },
+        };
+        self.records = .{.{ .struct_val = &self.fields }};
+        return .{ .list_val = &self.records };
+    }
+
+    fn clear(self: *Buffers) void {
+        @memset(std.mem.asBytes(self), 0xaa);
+    }
+};
+
+test "a row holds no memory of the caller, and a copy that fails leaves it as it was" {
+    var failing = failingAt(std.math.maxInt(usize));
+    var writer = try parquet.createBufferDynamic(failing.allocator());
+    defer writer.deinit();
+
+    const string = try writer.allocSchemaNode(.{ .byte_array = .{} });
+    const strings = try writer.allocSchemaNode(.{ .list = string });
+    const map = try writer.allocSchemaNode(.{ .map = .{ .key = string, .value = strings } });
+    const fields = try writer.allocSchemaFields(2);
+    fields[0] = .{ .name = "m", .node = map };
+    fields[1] = .{ .name = "f", .node = try writer.allocSchemaNode(.{ .fixed_len_byte_array = .{ .len = 2 } }) };
+    const records = try writer.allocSchemaNode(.{ .list = try writer.allocSchemaNode(.{ .struct_ = .{ .fields = fields } }) });
+    const outer = try writer.allocSchemaFields(1);
+    outer[0] = .{ .name = "r", .node = records };
+    try writer.addColumn("flat", .string, .{});
+    const record = try writer.allocSchemaNode(.{ .struct_ = .{ .fields = outer } });
+    const nested = try writer.allocSchemaNode(.{ .list = records });
+    try writer.addColumnNested("v", try writer.allocSchemaNode(.{ .optional = records }), .{});
+    try writer.addColumnNested("s", try writer.allocSchemaNode(.{ .optional = record }), .{});
+    try writer.addColumnNested("l", try writer.allocSchemaNode(.{ .optional = nested }), .{});
+    try writer.begin();
+
+    var buffers: Buffers = undefined;
+    var flat: [2]u8 = undefined;
+    for ([_]*const [2]u8{ "ab", "cd" }) |text| {
+        flat = text.*;
+        try writer.setValue(0, .{ .bytes_val = &flat });
+        @memset(&flat, 0xaa);
+        try writer.setValue(1, buffers.fill(text));
+        buffers.clear();
+        try writer.beginStruct(2);
+        try writer.setStructField(2, 0, buffers.fill(text));
+        buffers.clear();
+        try writer.endStruct(2);
+        try writer.beginList(3);
+        try writer.appendNestedValue(3, buffers.fill(text));
+        buffers.clear();
+        try writer.endList(3);
+        try writer.addRow();
+    }
+
+    // A value too large for what the arena holds, so that its copy has to allocate.
+    const large: [1 << 16]u8 = @splat('z');
+    try writer.setValue(0, .{ .bytes_val = "ef" });
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try testing.expectError(error.OutOfMemory, writer.setValue(0, .{ .bytes_val = &large }));
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try writer.addRow();
+
+    // More nesting than any schema.
+    var deep: [66]Value = undefined;
+    deep[0] = .{ .int32_val = 1 };
+    for (deep[1..], deep[0 .. deep.len - 1]) |*node, *inner| node.* = .{ .list_val = inner[0..1] };
+    try testing.expectError(error.InvalidData, writer.setValue(1, deep[65]));
+    try writer.close();
+
+    const bytes = try writer.toOwnedSlice();
+    defer failing.allocator().free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(rows);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for (rows) |row| {
+        for (row.values) |value| try printValue(&out.writer, value);
+        try out.writer.writeAll(";");
+    }
+    // "ab" is 6162 and "cd" 6364: the record is a map and a fixed value.
+    const ab = "[({\"6162\",[\"6162\",]}\"6162\",)]";
+    const cd = "[({\"6364\",[\"6364\",]}\"6364\",)]";
+    try testing.expectEqualStrings(
+        "\"6162\"," ++ ab ++ "(" ++ ab ++ ")[" ++ ab ++ "];" ++
+            "\"6364\"," ++ cd ++ "(" ++ cd ++ ")[" ++ cd ++ "];" ++
+            "\"6566\",void,void,void,;",
+        out.written(),
+    );
+}
