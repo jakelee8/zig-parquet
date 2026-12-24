@@ -10,6 +10,21 @@ pub inline fn repeatString(comptime n: usize, comptime str: []const u8) []const 
     return @ptrCast(&buf);
 }
 
+/// Expects `codec` (a module with `compress` and `decompress`) to decompress `compressed` to
+/// `expected`.
+pub fn expectDecompress(comptime codec: type, expected: []const u8, compressed: []const u8) !void {
+    const out = try codec.decompress(std.testing.allocator, compressed, expected.len);
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualSlices(u8, expected, out);
+}
+
+/// Compresses `data` with the codec `from` and expects the codec `to` to return it.
+pub fn expectRoundTrip(comptime from: type, comptime to: type, data: []const u8) !void {
+    const compressed = try from.compress(std.testing.allocator, data);
+    defer std.testing.allocator.free(compressed);
+    try expectDecompress(to, data, compressed);
+}
+
 /// A thread-safe allocator for tests that reports leaks (`deinit` returns `.leak`) but records
 /// no stack traces. Capturing a stack trace on every allocation takes most of the run time of
 /// tests that allocate many times, such as batch reads of a few rows.

@@ -16,41 +16,22 @@ const both_enabled = build_options.enable_gzip and build_options.enable_zig_gzip
 // Helpers
 // =========================================================================
 
-fn zigRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
+fn zigRoundTrip(data: []const u8) !void {
     if (!build_options.enable_zig_gzip) return;
-    const compressed = try zig_gzip.compress(allocator, data);
-    defer allocator.free(compressed);
-
-    const decompressed = try zig_gzip.decompress(allocator, compressed, data.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, data, decompressed);
+    try test_util.expectRoundTrip(zig_gzip, zig_gzip, data);
 }
 
 /// Round-trip through both compressors: Zig→C, Zig→Zig, C→Zig.
-fn crossRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
+fn crossRoundTrip(data: []const u8) !void {
     if (!build_options.enable_zig_gzip) return;
-    const zig_compressed = try zig_gzip.compress(allocator, data);
-    defer allocator.free(zig_compressed);
+    const compressed = try zig_gzip.compress(std.testing.allocator, data);
+    defer std.testing.allocator.free(compressed);
 
     if (both_enabled) {
-        // Zig compress → C decompress
-        const zc = try c_gzip.decompress(allocator, zig_compressed, data.len);
-        defer allocator.free(zc);
-        try std.testing.expectEqualSlices(u8, data, zc);
-
-        // C compress → Zig decompress
-        const c_compressed = try c_gzip.compress(allocator, data);
-        defer allocator.free(c_compressed);
-        const cz = try zig_gzip.decompress(allocator, c_compressed, data.len);
-        defer allocator.free(cz);
-        try std.testing.expectEqualSlices(u8, data, cz);
+        try test_util.expectDecompress(c_gzip, data, compressed);
+        try test_util.expectRoundTrip(c_gzip, zig_gzip, data);
     }
-
-    // Zig compress → Zig decompress
-    const decompressed = try zig_gzip.decompress(allocator, zig_compressed, data.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualSlices(u8, data, decompressed);
+    try test_util.expectDecompress(zig_gzip, data, compressed);
 }
 
 // =========================================================================
@@ -59,32 +40,16 @@ fn crossRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
 
 test "cross-impl: C compress, Zig decompress" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
     const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation gzip test.");
 
-    const compressed = try c_gzip.compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try zig_gzip.decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    try test_util.expectRoundTrip(c_gzip, zig_gzip, original);
 }
 
 test "cross-impl: Zig compress, C decompress" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
     const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation gzip test.");
 
-    const compressed = try zig_gzip.compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try c_gzip.decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    try test_util.expectRoundTrip(zig_gzip, c_gzip, original);
 }
 
 test "cross-impl: bidirectional round-trip (all 4 combinations)" {
@@ -98,41 +63,16 @@ test "cross-impl: bidirectional round-trip (all 4 combinations)" {
     const zig_compressed = try zig_gzip.compress(allocator, original);
     defer allocator.free(zig_compressed);
 
-    const cc = try c_gzip.decompress(allocator, c_compressed, original.len);
-    defer allocator.free(cc);
-    try std.testing.expectEqualStrings(original, cc);
-
-    const cz = try zig_gzip.decompress(allocator, c_compressed, original.len);
-    defer allocator.free(cz);
-    try std.testing.expectEqualStrings(original, cz);
-
-    const zc = try c_gzip.decompress(allocator, zig_compressed, original.len);
-    defer allocator.free(zc);
-    try std.testing.expectEqualStrings(original, zc);
-
-    const zz = try zig_gzip.decompress(allocator, zig_compressed, original.len);
-    defer allocator.free(zz);
-    try std.testing.expectEqualStrings(original, zz);
+    try test_util.expectDecompress(c_gzip, original, c_compressed);
+    try test_util.expectDecompress(zig_gzip, original, c_compressed);
+    try test_util.expectDecompress(c_gzip, original, zig_compressed);
+    try test_util.expectDecompress(zig_gzip, original, zig_compressed);
 }
 
 test "cross-impl: empty data" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
-    const original = "";
-
-    const c_compressed = try c_gzip.compress(allocator, original);
-    defer allocator.free(c_compressed);
-    const zig_compressed = try zig_gzip.compress(allocator, original);
-    defer allocator.free(zig_compressed);
-
-    const cc = try c_gzip.decompress(allocator, c_compressed, original.len);
-    defer allocator.free(cc);
-    try std.testing.expectEqualStrings(original, cc);
-
-    const zz = try zig_gzip.decompress(allocator, zig_compressed, original.len);
-    defer allocator.free(zz);
-    try std.testing.expectEqualStrings(original, zz);
+    try test_util.expectRoundTrip(c_gzip, c_gzip, "");
+    try test_util.expectRoundTrip(zig_gzip, zig_gzip, "");
 }
 
 test "cross-impl: magic bytes (0x1f 0x8b)" {
@@ -146,13 +86,8 @@ test "cross-impl: magic bytes (0x1f 0x8b)" {
     const zig_compressed = try zig_gzip.compress(allocator, original);
     defer allocator.free(zig_compressed);
 
-    try std.testing.expect(c_compressed.len >= 2);
-    try std.testing.expectEqual(@as(u8, 0x1f), c_compressed[0]);
-    try std.testing.expectEqual(@as(u8, 0x8b), c_compressed[1]);
-
-    try std.testing.expect(zig_compressed.len >= 2);
-    try std.testing.expectEqual(@as(u8, 0x1f), zig_compressed[0]);
-    try std.testing.expectEqual(@as(u8, 0x8b), zig_compressed[1]);
+    try std.testing.expect(std.mem.startsWith(u8, c_compressed, "\x1f\x8b"));
+    try std.testing.expect(std.mem.startsWith(u8, zig_compressed, "\x1f\x8b"));
 }
 
 test "cross-impl: concatenated gzip streams" {
@@ -161,7 +96,6 @@ test "cross-impl: concatenated gzip streams" {
 
     const part1 = test_util.repeatString(50, "First gzip member data. ");
     const part2 = test_util.repeatString(50, "Second gzip member data. ");
-    const total_len = part1.len + part2.len;
 
     // Concatenate two independently compressed streams (C compressor)
     const c1 = try c_gzip.compress(allocator, part1);
@@ -169,20 +103,14 @@ test "cross-impl: concatenated gzip streams" {
     const c2 = try c_gzip.compress(allocator, part2);
     defer allocator.free(c2);
 
-    const concatenated = try allocator.alloc(u8, c1.len + c2.len);
+    const concatenated = try std.mem.concat(allocator, u8, &.{ c1, c2 });
     defer allocator.free(concatenated);
-    @memcpy(concatenated[0..c1.len], c1);
-    @memcpy(concatenated[c1.len..], c2);
 
     // Zig decompressor must handle concatenated members
-    const decompressed = try zig_gzip.decompress(allocator, concatenated, total_len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualStrings(part1 ++ part2, decompressed);
+    try test_util.expectDecompress(zig_gzip, part1 ++ part2, concatenated);
 
     // C decompressor should also handle it (baseline)
-    const c_decompressed = try c_gzip.decompress(allocator, concatenated, total_len);
-    defer allocator.free(c_decompressed);
-    try std.testing.expectEqualStrings(part1 ++ part2, c_decompressed);
+    try test_util.expectDecompress(c_gzip, part1 ++ part2, concatenated);
 }
 
 test "cross-impl: concatenated Zig-compressed streams via C decompress" {
@@ -191,27 +119,20 @@ test "cross-impl: concatenated Zig-compressed streams via C decompress" {
 
     const part1 = test_util.repeatString(40, "Zig compressed part one. ");
     const part2 = test_util.repeatString(40, "Zig compressed part two. ");
-    const total_len = part1.len + part2.len;
 
     const z1 = try zig_gzip.compress(allocator, part1);
     defer allocator.free(z1);
     const z2 = try zig_gzip.compress(allocator, part2);
     defer allocator.free(z2);
 
-    const concatenated = try allocator.alloc(u8, z1.len + z2.len);
+    const concatenated = try std.mem.concat(allocator, u8, &.{ z1, z2 });
     defer allocator.free(concatenated);
-    @memcpy(concatenated[0..z1.len], z1);
-    @memcpy(concatenated[z1.len..], z2);
 
     // C decompressor handles concatenated Zig-compressed members
-    const c_decompressed = try c_gzip.decompress(allocator, concatenated, total_len);
-    defer allocator.free(c_decompressed);
-    try std.testing.expectEqualStrings(part1 ++ part2, c_decompressed);
+    try test_util.expectDecompress(c_gzip, part1 ++ part2, concatenated);
 
     // Zig decompressor round-trip
-    const z_decompressed = try zig_gzip.decompress(allocator, concatenated, total_len);
-    defer allocator.free(z_decompressed);
-    try std.testing.expectEqualStrings(part1 ++ part2, z_decompressed);
+    try test_util.expectDecompress(zig_gzip, part1 ++ part2, concatenated);
 }
 
 // =========================================================================
@@ -219,28 +140,24 @@ test "cross-impl: concatenated Zig-compressed streams via C decompress" {
 // =========================================================================
 
 test "edge: small data" {
-    const allocator = std.testing.allocator;
-    try zigRoundTrip(allocator, "a");
-    try zigRoundTrip(allocator, "ab");
-    try zigRoundTrip(allocator, "abc");
+    try zigRoundTrip("a");
+    try zigRoundTrip("ab");
+    try zigRoundTrip("abc");
 }
 
 test "edge: repetitive data" {
-    const allocator = std.testing.allocator;
-    try zigRoundTrip(allocator, test_util.repeatString(1000, "AAAA"));
+    try zigRoundTrip(test_util.repeatString(1000, "AAAA"));
 }
 
 test "edge: large data" {
-    const allocator = std.testing.allocator;
     var buf: [10000]u8 = undefined;
     for (0..buf.len) |i| {
         buf[i] = @intCast(i % 256);
     }
-    try zigRoundTrip(allocator, &buf);
+    try zigRoundTrip(&buf);
 }
 
 test "edge: random-like data" {
-    const allocator = std.testing.allocator;
     var buf: [10000]u8 = undefined;
     var seed: u64 = 0x853c49e6748fea9b;
     for (0..buf.len) |i| {
@@ -249,7 +166,7 @@ test "edge: random-like data" {
         seed ^= seed << 17;
         buf[i] = @intCast(seed >> 56);
     }
-    try zigRoundTrip(allocator, &buf);
+    try zigRoundTrip(&buf);
 }
 
 // =========================================================================
@@ -257,20 +174,18 @@ test "edge: random-like data" {
 // =========================================================================
 
 test "write-path: compression produces valid gzip" {
-    const allocator = std.testing.allocator;
     const original = "This data should compress and decompress correctly";
 
-    try crossRoundTrip(allocator, original);
+    try crossRoundTrip(original);
 }
 
 test "write-path: large dataset" {
-    const allocator = std.testing.allocator;
     var buf: [10000]u8 = undefined;
     for (0..buf.len) |i| {
         buf[i] = @intCast((i * 7) % 256);
     }
 
-    try crossRoundTrip(allocator, &buf);
+    try crossRoundTrip(&buf);
 }
 
 // Exercises the sliding-window path: inputs past 32 KiB used to be silently truncated,
@@ -286,7 +201,7 @@ test "sliding-window: 48 KiB incompressible" {
         seed ^= seed << 17;
         b.* = @intCast(seed >> 56);
     }
-    try crossRoundTrip(allocator, buf);
+    try crossRoundTrip(buf);
 }
 
 test "sliding-window: 128 KiB structured" {
@@ -294,7 +209,7 @@ test "sliding-window: 128 KiB structured" {
     const buf = try allocator.alloc(u8, 128 * 1024);
     defer allocator.free(buf);
     for (buf, 0..) |*b, i| b.* = @intCast((i * 31 + 17) % 251);
-    try crossRoundTrip(allocator, buf);
+    try crossRoundTrip(buf);
 }
 
 test "sliding-window: 1 MiB with cross-chunk back-references" {
@@ -304,7 +219,7 @@ test "sliding-window: 1 MiB with cross-chunk back-references" {
     // Repeating 37-byte pattern: matches span every slide boundary.
     const pat = "The quick brown fox jumps over lazy dog";
     for (buf, 0..) |*b, i| b.* = pat[i % pat.len];
-    try crossRoundTrip(allocator, buf);
+    try crossRoundTrip(buf);
 }
 
 test "sliding-window: 200 KiB random-like" {
@@ -318,5 +233,5 @@ test "sliding-window: 200 KiB random-like" {
         seed ^= seed << 17;
         b.* = @intCast(seed >> 56);
     }
-    try crossRoundTrip(allocator, buf);
+    try crossRoundTrip(buf);
 }

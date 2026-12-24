@@ -16,41 +16,22 @@ const both_enabled = build_options.enable_snappy and build_options.enable_zig_sn
 // Helpers
 // =========================================================================
 
-fn zigRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
+fn zigRoundTrip(data: []const u8) !void {
     if (!build_options.enable_zig_snappy) return;
-    const compressed = try zig_snappy.compress(allocator, data);
-    defer allocator.free(compressed);
-
-    const decompressed = try zig_snappy.decompress(allocator, compressed, data.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, data, decompressed);
+    try test_util.expectRoundTrip(zig_snappy, zig_snappy, data);
 }
 
 /// Round-trip through both compressors: Zig→C, Zig→Zig, C→Zig.
-fn crossRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
+fn crossRoundTrip(data: []const u8) !void {
     if (!build_options.enable_zig_snappy) return;
-    const zig_compressed = try zig_snappy.compress(allocator, data);
-    defer allocator.free(zig_compressed);
+    const compressed = try zig_snappy.compress(std.testing.allocator, data);
+    defer std.testing.allocator.free(compressed);
 
     if (both_enabled) {
-        // Zig compress → C decompress
-        const zc = try c_snappy.decompress(allocator, zig_compressed, data.len);
-        defer allocator.free(zc);
-        try std.testing.expectEqualSlices(u8, data, zc);
-
-        // C compress → Zig decompress
-        const c_compressed = try c_snappy.compress(allocator, data);
-        defer allocator.free(c_compressed);
-        const cz = try zig_snappy.decompress(allocator, c_compressed, data.len);
-        defer allocator.free(cz);
-        try std.testing.expectEqualSlices(u8, data, cz);
+        try test_util.expectDecompress(c_snappy, data, compressed);
+        try test_util.expectRoundTrip(c_snappy, zig_snappy, data);
     }
-
-    // Zig compress → Zig decompress
-    const decompressed = try zig_snappy.decompress(allocator, zig_compressed, data.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualSlices(u8, data, decompressed);
+    try test_util.expectDecompress(zig_snappy, data, compressed);
 }
 
 // =========================================================================
@@ -59,32 +40,16 @@ fn crossRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
 
 test "cross-impl: C compress, Zig decompress" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
     const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation snappy test.");
 
-    const compressed = try c_snappy.compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try zig_snappy.decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    try test_util.expectRoundTrip(c_snappy, zig_snappy, original);
 }
 
 test "cross-impl: Zig compress, C decompress" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
     const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation snappy test.");
 
-    const compressed = try zig_snappy.compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try c_snappy.decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    try test_util.expectRoundTrip(zig_snappy, c_snappy, original);
 }
 
 test "cross-impl: bidirectional round-trip (all 4 combinations)" {
@@ -98,43 +63,20 @@ test "cross-impl: bidirectional round-trip (all 4 combinations)" {
     const zig_compressed = try zig_snappy.compress(allocator, original);
     defer allocator.free(zig_compressed);
 
-    const cc = try c_snappy.decompress(allocator, c_compressed, original.len);
-    defer allocator.free(cc);
-    try std.testing.expectEqualStrings(original, cc);
-
-    const cz = try zig_snappy.decompress(allocator, c_compressed, original.len);
-    defer allocator.free(cz);
-    try std.testing.expectEqualStrings(original, cz);
-
-    const zc = try c_snappy.decompress(allocator, zig_compressed, original.len);
-    defer allocator.free(zc);
-    try std.testing.expectEqualStrings(original, zc);
-
-    const zz = try zig_snappy.decompress(allocator, zig_compressed, original.len);
-    defer allocator.free(zz);
-    try std.testing.expectEqualStrings(original, zz);
+    try test_util.expectDecompress(c_snappy, original, c_compressed);
+    try test_util.expectDecompress(zig_snappy, original, c_compressed);
+    try test_util.expectDecompress(c_snappy, original, zig_compressed);
+    try test_util.expectDecompress(zig_snappy, original, zig_compressed);
 }
 
 test "cross-impl: empty data" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
-    const c_compressed = try c_snappy.compress(allocator, "");
-    defer allocator.free(c_compressed);
-    const cz = try zig_snappy.decompress(allocator, c_compressed, 0);
-    defer allocator.free(cz);
-    try std.testing.expectEqual(@as(usize, 0), cz.len);
-
-    const zig_compressed = try zig_snappy.compress(allocator, "");
-    defer allocator.free(zig_compressed);
-    const zc = try c_snappy.decompress(allocator, zig_compressed, 0);
-    defer allocator.free(zc);
-    try std.testing.expectEqual(@as(usize, 0), zc.len);
+    try test_util.expectRoundTrip(c_snappy, zig_snappy, "");
+    try test_util.expectRoundTrip(zig_snappy, c_snappy, "");
 }
 
 test "cross-impl: varied patterns" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
 
     const patterns = [_][]const u8{
         "short",
@@ -144,11 +86,7 @@ test "cross-impl: varied patterns" {
     };
 
     for (patterns) |original| {
-        const zig_compressed = try zig_snappy.compress(allocator, original);
-        defer allocator.free(zig_compressed);
-        const decompressed = try c_snappy.decompress(allocator, zig_compressed, original.len);
-        defer allocator.free(decompressed);
-        try std.testing.expectEqualStrings(original, decompressed);
+        try test_util.expectRoundTrip(zig_snappy, c_snappy, original);
     }
 }
 
@@ -162,18 +100,8 @@ test "cross-impl: random incompressible data" {
     defer allocator.free(data);
     prng.random().bytes(data);
 
-    const c_compressed = try c_snappy.compress(allocator, data);
-    defer allocator.free(c_compressed);
-    const zig_compressed = try zig_snappy.compress(allocator, data);
-    defer allocator.free(zig_compressed);
-
-    const cz = try zig_snappy.decompress(allocator, c_compressed, size);
-    defer allocator.free(cz);
-    try std.testing.expectEqualSlices(u8, data, cz);
-
-    const zc = try c_snappy.decompress(allocator, zig_compressed, size);
-    defer allocator.free(zc);
-    try std.testing.expectEqualSlices(u8, data, zc);
+    try test_util.expectRoundTrip(c_snappy, zig_snappy, data);
+    try test_util.expectRoundTrip(zig_snappy, c_snappy, data);
 }
 
 // =========================================================================
@@ -185,11 +113,10 @@ test "edge: single byte repeated 100KB" {
     const data = try allocator.alloc(u8, 100_000);
     defer allocator.free(data);
     @memset(data, 'A');
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "edge: minimum-length matches only (4 bytes each)" {
-    const allocator = std.testing.allocator;
     var data: [4000]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(42);
     const random = prng.random();
@@ -199,7 +126,7 @@ test "edge: minimum-length matches only (4 bytes each)" {
         random.bytes(data[i + 4 ..][0..4]);
         i += 8;
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: large incompressible data (256KB random)" {
@@ -209,7 +136,7 @@ test "edge: large incompressible data (256KB random)" {
     defer allocator.free(data);
     var prng = std.Random.DefaultPrng.init(0xCAFEBABE);
     prng.random().bytes(data);
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "edge: 512KB patterned data" {
@@ -218,11 +145,10 @@ test "edge: 512KB patterned data" {
     const data = try allocator.alloc(u8, size);
     defer allocator.free(data);
     for (data, 0..) |*b, i| b.* = @truncate((i / 8) *% 31 +% (i % 8));
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "edge: parquet-like i64 timestamps" {
-    const allocator = std.testing.allocator;
     const count = 1000;
     var data: [count * 8]u8 = undefined;
     var ts: i64 = 1711500000000000;
@@ -230,28 +156,27 @@ test "edge: parquet-like i64 timestamps" {
         std.mem.writeInt(i64, data[i * 8 ..][0..8], ts, .little);
         ts += 1000000;
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: parquet-like dictionary indices" {
-    const allocator = std.testing.allocator;
     var data: [4000]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(99);
     const random = prng.random();
     for (&data) |*b| b.* = random.intRangeAtMost(u8, 0, 15);
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: single byte" {
-    try zigRoundTrip(std.testing.allocator, "X");
+    try zigRoundTrip("X");
 }
 
 test "edge: two bytes" {
-    try zigRoundTrip(std.testing.allocator, "AB");
+    try zigRoundTrip("AB");
 }
 
 test "edge: three bytes" {
-    try zigRoundTrip(std.testing.allocator, "ABC");
+    try zigRoundTrip("ABC");
 }
 
 test "cross-impl: C compress, Zig decompress, repetitive data with short and long matches" {
@@ -287,11 +212,7 @@ test "cross-impl: C compress, Zig decompress, repetitive data with short and lon
                 },
             }
         }
-        const compressed = try c_snappy.compress(allocator, data.items);
-        defer allocator.free(compressed);
-        const decompressed = try zig_snappy.decompress(allocator, compressed, data.items.len);
-        defer allocator.free(decompressed);
-        std.testing.expectEqualSlices(u8, data.items, decompressed) catch |e| {
+        test_util.expectRoundTrip(c_snappy, zig_snappy, data.items) catch |e| {
             std.debug.print("round {d}\n", .{round});
             return e;
         };

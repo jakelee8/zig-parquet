@@ -16,41 +16,22 @@ const both_enabled = build_options.enable_zstd and build_options.enable_zig_zstd
 // Helpers
 // =========================================================================
 
-fn zigRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
+fn zigRoundTrip(data: []const u8) !void {
     if (!build_options.enable_zig_zstd) return;
-    const compressed = try zig_zstd.compress(allocator, data);
-    defer allocator.free(compressed);
-
-    const decompressed = try zig_zstd.decompress(allocator, compressed, data.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, data, decompressed);
+    try test_util.expectRoundTrip(zig_zstd, zig_zstd, data);
 }
 
 /// Round-trip through both compressors: Zig→C, Zig→Zig, C→Zig.
-fn crossRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
+fn crossRoundTrip(data: []const u8) !void {
     if (!build_options.enable_zig_zstd) return;
-    const zig_compressed = try zig_zstd.compress(allocator, data);
-    defer allocator.free(zig_compressed);
+    const compressed = try zig_zstd.compress(std.testing.allocator, data);
+    defer std.testing.allocator.free(compressed);
 
     if (both_enabled) {
-        // Zig compress → C decompress
-        const zc = try c_zstd.decompress(allocator, zig_compressed, data.len);
-        defer allocator.free(zc);
-        try std.testing.expectEqualSlices(u8, data, zc);
-
-        // C compress → Zig decompress
-        const c_compressed = try c_zstd.compress(allocator, data);
-        defer allocator.free(c_compressed);
-        const cz = try zig_zstd.decompress(allocator, c_compressed, data.len);
-        defer allocator.free(cz);
-        try std.testing.expectEqualSlices(u8, data, cz);
+        try test_util.expectDecompress(c_zstd, data, compressed);
+        try test_util.expectRoundTrip(c_zstd, zig_zstd, data);
     }
-
-    // Zig compress → Zig decompress
-    const decompressed = try zig_zstd.decompress(allocator, zig_compressed, data.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualSlices(u8, data, decompressed);
+    try test_util.expectDecompress(zig_zstd, data, compressed);
 }
 
 // =========================================================================
@@ -59,32 +40,16 @@ fn crossRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
 
 test "cross-impl: C compress, Zig decompress" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
     const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation zstd test.");
 
-    const compressed = try c_zstd.compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try zig_zstd.decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    try test_util.expectRoundTrip(c_zstd, zig_zstd, original);
 }
 
 test "cross-impl: Zig compress, C decompress" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
     const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation zstd test.");
 
-    const compressed = try zig_zstd.compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try c_zstd.decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    try test_util.expectRoundTrip(zig_zstd, c_zstd, original);
 }
 
 test "cross-impl: text in pages of many blocks, at random sizes" {
@@ -107,7 +72,7 @@ test "cross-impl: text in pages of many blocks, at random sizes" {
                 else => w.writeAll(words[random.uintLessThan(usize, words.len)]),
             }) catch break; // the buffer is full
         }
-        try crossRoundTrip(allocator, data);
+        try crossRoundTrip(data);
     }
 }
 
@@ -123,7 +88,7 @@ test "cross-impl: a raw block leaves the repeat offset of the block before it" {
     @memcpy(data[2 * block - 10 ..][0..5], data[2 * block - 1010 ..][0..5]);
     // The first match of the next block has that distance.
     @memcpy(data[2 * block + 2000 ..][0..900], data[2 * block + 1000 ..][0..900]);
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "cross-impl: bidirectional round-trip (all 4 combinations)" {
@@ -137,40 +102,16 @@ test "cross-impl: bidirectional round-trip (all 4 combinations)" {
     const zig_compressed = try zig_zstd.compress(allocator, original);
     defer allocator.free(zig_compressed);
 
-    const cc = try c_zstd.decompress(allocator, c_compressed, original.len);
-    defer allocator.free(cc);
-    try std.testing.expectEqualStrings(original, cc);
-
-    const cz = try zig_zstd.decompress(allocator, c_compressed, original.len);
-    defer allocator.free(cz);
-    try std.testing.expectEqualStrings(original, cz);
-
-    const zc = try c_zstd.decompress(allocator, zig_compressed, original.len);
-    defer allocator.free(zc);
-    try std.testing.expectEqualStrings(original, zc);
-
-    const zz = try zig_zstd.decompress(allocator, zig_compressed, original.len);
-    defer allocator.free(zz);
-    try std.testing.expectEqualStrings(original, zz);
+    try test_util.expectDecompress(c_zstd, original, c_compressed);
+    try test_util.expectDecompress(zig_zstd, original, c_compressed);
+    try test_util.expectDecompress(c_zstd, original, zig_compressed);
+    try test_util.expectDecompress(zig_zstd, original, zig_compressed);
 }
 
 test "cross-impl: empty data" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
-    const original = "";
-
-    const c_compressed = try c_zstd.compress(allocator, original);
-    defer allocator.free(c_compressed);
-    const cz = try zig_zstd.decompress(allocator, c_compressed, 0);
-    defer allocator.free(cz);
-    try std.testing.expectEqual(@as(usize, 0), cz.len);
-
-    const zig_compressed = try zig_zstd.compress(allocator, original);
-    defer allocator.free(zig_compressed);
-    const zc = try c_zstd.decompress(allocator, zig_compressed, 0);
-    defer allocator.free(zc);
-    try std.testing.expectEqual(@as(usize, 0), zc.len);
+    try test_util.expectRoundTrip(c_zstd, zig_zstd, "");
+    try test_util.expectRoundTrip(zig_zstd, c_zstd, "");
 }
 
 test "cross-impl: repetitive columnar data" {
@@ -187,13 +128,8 @@ test "cross-impl: repetitive columnar data" {
     const zig_compressed = try zig_zstd.compress(allocator, &data);
     defer allocator.free(zig_compressed);
 
-    const cz = try zig_zstd.decompress(allocator, c_compressed, data.len);
-    defer allocator.free(cz);
-    try std.testing.expectEqualSlices(u8, &data, cz);
-
-    const zc = try c_zstd.decompress(allocator, zig_compressed, data.len);
-    defer allocator.free(zc);
-    try std.testing.expectEqualSlices(u8, &data, zc);
+    try test_util.expectDecompress(zig_zstd, &data, c_compressed);
+    try test_util.expectDecompress(c_zstd, &data, zig_compressed);
 
     try std.testing.expect(c_compressed.len < data.len);
     try std.testing.expect(zig_compressed.len < data.len);
@@ -208,18 +144,8 @@ test "cross-impl: large multi-block data (> 128KB)" {
     defer allocator.free(data);
     for (data, 0..) |*b, i| b.* = @truncate(i *% 31 +% 17);
 
-    const c_compressed = try c_zstd.compress(allocator, data);
-    defer allocator.free(c_compressed);
-    const zig_compressed = try zig_zstd.compress(allocator, data);
-    defer allocator.free(zig_compressed);
-
-    const cz = try zig_zstd.decompress(allocator, c_compressed, size);
-    defer allocator.free(cz);
-    try std.testing.expectEqualSlices(u8, data, cz);
-
-    const zc = try c_zstd.decompress(allocator, zig_compressed, size);
-    defer allocator.free(zc);
-    try std.testing.expectEqualSlices(u8, data, zc);
+    try test_util.expectRoundTrip(c_zstd, zig_zstd, data);
+    try test_util.expectRoundTrip(zig_zstd, c_zstd, data);
 }
 
 test "cross-impl: C level 1 compress, Zig decompress" {
@@ -231,10 +157,7 @@ test "cross-impl: C level 1 compress, Zig decompress" {
     const compressed = try c_zstd.compressWithLevel(allocator, original, 1);
     defer allocator.free(compressed);
 
-    const decompressed = try zig_zstd.decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    try test_util.expectDecompress(zig_zstd, original, compressed);
 }
 
 test "cross-impl: C multi-level compress, Zig decompress" {
@@ -247,16 +170,12 @@ test "cross-impl: C multi-level compress, Zig decompress" {
         const compressed = try c_zstd.compressWithLevel(allocator, original, level);
         defer allocator.free(compressed);
 
-        const decompressed = try zig_zstd.decompress(allocator, compressed, original.len);
-        defer allocator.free(decompressed);
-
-        try std.testing.expectEqualStrings(original, decompressed);
+        try test_util.expectDecompress(zig_zstd, original, compressed);
     }
 }
 
 test "cross-impl: Zig compress, C decompress (varied patterns)" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
 
     const patterns = [_][]const u8{
         "short",
@@ -266,13 +185,7 @@ test "cross-impl: Zig compress, C decompress (varied patterns)" {
     };
 
     for (patterns) |original| {
-        const compressed = try zig_zstd.compress(allocator, original);
-        defer allocator.free(compressed);
-
-        const decompressed = try c_zstd.decompress(allocator, compressed, original.len);
-        defer allocator.free(decompressed);
-
-        try std.testing.expectEqualStrings(original, decompressed);
+        try test_util.expectRoundTrip(zig_zstd, c_zstd, original);
     }
 }
 
@@ -287,18 +200,8 @@ test "cross-impl: random incompressible data" {
     defer allocator.free(data);
     random.bytes(data);
 
-    const c_compressed = try c_zstd.compress(allocator, data);
-    defer allocator.free(c_compressed);
-    const zig_compressed = try zig_zstd.compress(allocator, data);
-    defer allocator.free(zig_compressed);
-
-    const cz = try zig_zstd.decompress(allocator, c_compressed, size);
-    defer allocator.free(cz);
-    try std.testing.expectEqualSlices(u8, data, cz);
-
-    const zc = try c_zstd.decompress(allocator, zig_compressed, size);
-    defer allocator.free(zc);
-    try std.testing.expectEqualSlices(u8, data, zc);
+    try test_util.expectRoundTrip(c_zstd, zig_zstd, data);
+    try test_util.expectRoundTrip(zig_zstd, c_zstd, data);
 }
 
 // =========================================================================
@@ -310,7 +213,7 @@ test "edge: block boundary - exactly BLOCK_SIZE_MAX (128KB)" {
     const data = try allocator.alloc(u8, 1 << 17);
     defer allocator.free(data);
     for (data, 0..) |*b, i| b.* = @truncate(i *% 7 +% 13);
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "edge: block boundary - BLOCK_SIZE_MAX + 1" {
@@ -318,7 +221,7 @@ test "edge: block boundary - BLOCK_SIZE_MAX + 1" {
     const data = try allocator.alloc(u8, (1 << 17) + 1);
     defer allocator.free(data);
     for (data, 0..) |*b, i| b.* = @truncate(i *% 7 +% 13);
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "edge: block boundary - exactly 2 blocks" {
@@ -326,7 +229,7 @@ test "edge: block boundary - exactly 2 blocks" {
     const data = try allocator.alloc(u8, 2 * (1 << 17));
     defer allocator.free(data);
     for (data, 0..) |*b, i| b.* = @truncate(i *% 11 +% 3);
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 // =========================================================================
@@ -338,11 +241,10 @@ test "edge: single byte repeated 100KB (long RLE match)" {
     const data = try allocator.alloc(u8, 100_000);
     defer allocator.free(data);
     @memset(data, 'A');
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "edge: minimum-length matches only (4 bytes each)" {
-    const allocator = std.testing.allocator;
     var data: [4000]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(42);
     const random = prng.random();
@@ -352,7 +254,7 @@ test "edge: minimum-length matches only (4 bytes each)" {
         random.bytes(data[i + 4 ..][0..4]);
         i += 8;
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: very long match (64KB of same 4 bytes)" {
@@ -363,7 +265,7 @@ test "edge: very long match (64KB of same 4 bytes)" {
     while (i + 4 <= data.len) : (i += 4) {
         @memcpy(data[i..][0..4], "DEAD");
     }
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 // =========================================================================
@@ -371,17 +273,15 @@ test "edge: very long match (64KB of same 4 bytes)" {
 // =========================================================================
 
 test "edge: consecutive rep[0] matches (same chunk repeated)" {
-    const allocator = std.testing.allocator;
     var data: [8008]u8 = undefined;
     @memcpy(data[0..8], "PREAMBLE");
     for (1..1001) |j| {
         @memcpy(data[j * 8 ..][0..8], "PREAMBLE");
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: alternating match distances (rep offset rotation)" {
-    const allocator = std.testing.allocator;
     var data: [12000]u8 = undefined;
     var i: usize = 0;
     while (i + 16 <= data.len) {
@@ -389,11 +289,10 @@ test "edge: alternating match distances (rep offset rotation)" {
         @memcpy(data[i + 8 ..][0..8], "CCCCDDDD");
         i += 16;
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: three interleaved patterns (exercises rep[0], rep[1], rep[2])" {
-    const allocator = std.testing.allocator;
     var data: [12000]u8 = undefined;
     var i: usize = 0;
     var phase: usize = 0;
@@ -408,7 +307,7 @@ test "edge: three interleaved patterns (exercises rep[0], rep[1], rep[2])" {
         i += 8;
         phase += 1;
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 // =========================================================================
@@ -416,12 +315,11 @@ test "edge: three interleaved patterns (exercises rep[0], rep[1], rep[2])" {
 // =========================================================================
 
 test "edge: no matches at all (shuffled bytes)" {
-    const allocator = std.testing.allocator;
     var data: [1024]u8 = undefined;
     for (&data, 0..) |*b, idx| b.* = @truncate(idx);
     var prng = std.Random.DefaultPrng.init(12345);
     prng.random().shuffle(u8, &data);
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: large incompressible data (512KB random)" {
@@ -431,7 +329,7 @@ test "edge: large incompressible data (512KB random)" {
     defer allocator.free(data);
     var prng = std.Random.DefaultPrng.init(0xCAFEBABE);
     prng.random().bytes(data);
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 // =========================================================================
@@ -444,7 +342,7 @@ test "edge: 1MB patterned data" {
     const data = try allocator.alloc(u8, size);
     defer allocator.free(data);
     for (data, 0..) |*b, i| b.* = @truncate((i / 8) *% 31 +% (i % 8));
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 // =========================================================================
@@ -452,7 +350,6 @@ test "edge: 1MB patterned data" {
 // =========================================================================
 
 test "edge: parquet-like little-endian i64 timestamps" {
-    const allocator = std.testing.allocator;
     const count = 1000;
     var data: [count * 8]u8 = undefined;
     var ts: i64 = 1711500000000000;
@@ -460,20 +357,18 @@ test "edge: parquet-like little-endian i64 timestamps" {
         std.mem.writeInt(i64, data[i * 8 ..][0..8], ts, .little);
         ts += 1000000;
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: parquet-like dictionary indices (small ints)" {
-    const allocator = std.testing.allocator;
     var data: [4000]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(99);
     const random = prng.random();
     for (&data) |*b| b.* = random.intRangeAtMost(u8, 0, 15);
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: parquet-like null bitmap (95% non-null)" {
-    const allocator = std.testing.allocator;
     var data: [1024]u8 = undefined;
     @memset(&data, 0xFF);
     var prng = std.Random.DefaultPrng.init(777);
@@ -481,22 +376,20 @@ test "edge: parquet-like null bitmap (95% non-null)" {
     for (&data) |*b| {
         if (random.intRangeAtMost(u8, 0, 19) == 0) b.* = random.int(u8);
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: parquet-like i32 column (small monotonic values)" {
-    const allocator = std.testing.allocator;
     const count = 2000;
     var data: [count * 4]u8 = undefined;
     for (0..count) |i| {
         const val: i32 = @intCast(i * 3 + 100);
         std.mem.writeInt(i32, data[i * 4 ..][0..4], val, .little);
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: parquet-like f64 column (temperature readings)" {
-    const allocator = std.testing.allocator;
     const count = 1000;
     var data: [count * 8]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(555);
@@ -505,7 +398,7 @@ test "edge: parquet-like f64 column (temperature readings)" {
         const temp: f64 = 20.0 + @as(f64, @floatFromInt(random.intRangeAtMost(u16, 0, 200))) / 10.0;
         std.mem.writeInt(u64, data[i * 8 ..][0..8], @bitCast(temp), .little);
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 // =========================================================================
@@ -519,7 +412,7 @@ test "edge: frame header FCS field boundaries" {
         const data = try allocator.alloc(u8, size);
         defer allocator.free(data);
         @memset(data, 'Z');
-        try crossRoundTrip(allocator, data);
+        try crossRoundTrip(data);
     }
 }
 
@@ -528,15 +421,15 @@ test "edge: frame header FCS field boundaries" {
 // =========================================================================
 
 test "edge: single byte" {
-    try zigRoundTrip(std.testing.allocator, "X");
+    try zigRoundTrip("X");
 }
 
 test "edge: two bytes" {
-    try zigRoundTrip(std.testing.allocator, "AB");
+    try zigRoundTrip("AB");
 }
 
 test "edge: three bytes" {
-    try zigRoundTrip(std.testing.allocator, "ABC");
+    try zigRoundTrip("ABC");
 }
 
 // =========================================================================
@@ -544,18 +437,17 @@ test "edge: three bytes" {
 // =========================================================================
 
 test "write-path: literal header boundary 31→32 bytes" {
-    const allocator = std.testing.allocator;
     // 31 unique bytes + matchable suffix → 1-byte lit header
     var data31: [31 + 8]u8 = undefined;
     for (data31[0..31], 0..) |*b, i| b.* = @truncate(i +% 0x80);
     @memcpy(data31[31..39], data31[0..8]);
-    try crossRoundTrip(allocator, &data31);
+    try crossRoundTrip(&data31);
 
     // 32 unique bytes + matchable suffix → 2-byte lit header
     var data32: [32 + 8]u8 = undefined;
     for (data32[0..32], 0..) |*b, i| b.* = @truncate(i +% 0x80);
     @memcpy(data32[32..40], data32[0..8]);
-    try crossRoundTrip(allocator, &data32);
+    try crossRoundTrip(&data32);
 }
 
 test "write-path: literal header boundary 4095→4096 bytes" {
@@ -567,7 +459,7 @@ test "write-path: literal header boundary 4095→4096 bytes" {
     var prng = std.Random.DefaultPrng.init(0xA0A0);
     prng.random().bytes(d95[0..4095]);
     @memcpy(d95[4095..][0..8], d95[0..8]);
-    try crossRoundTrip(allocator, d95);
+    try crossRoundTrip(d95);
 
     // 4096 unique literals before a match → 3-byte lit header
     const size96 = 4096 + 8;
@@ -575,7 +467,7 @@ test "write-path: literal header boundary 4095→4096 bytes" {
     defer allocator.free(d96);
     prng.random().bytes(d96[0..4096]);
     @memcpy(d96[4096..][0..8], d96[0..8]);
-    try crossRoundTrip(allocator, d96);
+    try crossRoundTrip(d96);
 }
 
 // =========================================================================
@@ -583,7 +475,6 @@ test "write-path: literal header boundary 4095→4096 bytes" {
 // =========================================================================
 
 test "write-path: 128+ sequences (2-byte seq count header)" {
-    const allocator = std.testing.allocator;
     // Pattern: 4-byte match, 4-byte unique filler → ~1 sequence per 8 bytes
     // 130 * 8 = 1040 bytes should produce ~130 sequences
     const n = 130;
@@ -593,7 +484,7 @@ test "write-path: 128+ sequences (2-byte seq count header)" {
         @memcpy(data[i * 8 ..][0..4], "MTCH");
         prng.random().bytes(data[i * 8 + 4 ..][0..4]);
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 // =========================================================================
@@ -601,18 +492,16 @@ test "write-path: 128+ sequences (2-byte seq count header)" {
 // =========================================================================
 
 test "write-path: large literal length >= 64 (getLLCode formula path)" {
-    const allocator = std.testing.allocator;
     // 80 unique bytes, then a matchable pattern — forces lit_length=80 which uses the formula
     var data: [200]u8 = undefined;
     for (data[0..80], 0..) |*b, i| b.* = @truncate(i *% 3 +% 0x41);
     @memcpy(data[80..120], data[0..40]);
     @memcpy(data[120..160], data[0..40]);
     @memcpy(data[160..200], data[0..40]);
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "write-path: large match length >= 131 (getMLCode formula path)" {
-    const allocator = std.testing.allocator;
     // Unique prefix, then a 200-byte repeating pattern that creates a long match
     var data: [608]u8 = undefined;
     // 8-byte unique header
@@ -623,7 +512,7 @@ test "write-path: large match length >= 131 (getMLCode formula path)" {
     @memcpy(data[208..408], data[8..208]);
     // And once more
     @memcpy(data[408..608], data[8..208]);
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 // =========================================================================
@@ -641,7 +530,7 @@ test "write-path: match at large distance (high offset code)" {
     var prng = std.Random.DefaultPrng.init(0xFACE);
     prng.random().bytes(data[16..][0..gap]);
     @memcpy(data[16 + gap ..][0..16], "DISTANT_PATTERN!");
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 // =========================================================================
@@ -658,7 +547,7 @@ test "write-path: mixed compressed and raw blocks" {
     @memset(data[0..block], 'A');
     var prng = std.Random.DefaultPrng.init(0xDEAD);
     prng.random().bytes(data[block..]);
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 // =========================================================================
@@ -666,12 +555,11 @@ test "write-path: mixed compressed and raw blocks" {
 // =========================================================================
 
 test "write-path: single match in block (1 sequence, no reverse loop)" {
-    const allocator = std.testing.allocator;
     // Unique data then one match at the end — produces exactly 1 sequence
     var data: [64]u8 = undefined;
     for (data[0..56], 0..) |*b, i| b.* = @truncate(i +% 0x30);
     @memcpy(data[56..64], data[0..8]);
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 // =========================================================================
@@ -679,7 +567,6 @@ test "write-path: single match in block (1 sequence, no reverse loop)" {
 // =========================================================================
 
 test "write-path: rep[0] match with single literal byte gap" {
-    const allocator = std.testing.allocator;
     // Pattern: match at offset 8, then 1 filler byte, then rep[0] should fire
     var data: [4000]u8 = undefined;
     @memcpy(data[0..8], "ABCDEFGH");
@@ -689,5 +576,5 @@ test "write-path: rep[0] match with single literal byte gap" {
         @memcpy(data[pos + 1 ..][0..8], "ABCDEFGH");
         pos += 9;
     }
-    try crossRoundTrip(allocator, data[0..pos]);
+    try crossRoundTrip(data[0..pos]);
 }

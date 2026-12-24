@@ -16,41 +16,22 @@ const both_enabled = build_options.enable_brotli and build_options.enable_zig_br
 // Helpers
 // =========================================================================
 
-fn zigRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
+fn zigRoundTrip(data: []const u8) !void {
     if (!build_options.enable_zig_brotli) return;
-    const compressed = try zig_brotli.compress(allocator, data);
-    defer allocator.free(compressed);
-
-    const decompressed = try zig_brotli.decompress(allocator, compressed, data.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, data, decompressed);
+    try test_util.expectRoundTrip(zig_brotli, zig_brotli, data);
 }
 
 /// Round-trip through both compressors: Zig→C, Zig→Zig, C→Zig.
-fn crossRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
+fn crossRoundTrip(data: []const u8) !void {
     if (!build_options.enable_zig_brotli) return;
-    const zig_compressed = try zig_brotli.compress(allocator, data);
-    defer allocator.free(zig_compressed);
+    const compressed = try zig_brotli.compress(std.testing.allocator, data);
+    defer std.testing.allocator.free(compressed);
 
     if (both_enabled) {
-        // Zig compress → C decompress
-        const zc = try c_brotli.decompress(allocator, zig_compressed, data.len);
-        defer allocator.free(zc);
-        try std.testing.expectEqualSlices(u8, data, zc);
-
-        // C compress → Zig decompress (exercises quality-11 features)
-        const c_compressed = try c_brotli.compress(allocator, data);
-        defer allocator.free(c_compressed);
-        const cz = try zig_brotli.decompress(allocator, c_compressed, data.len);
-        defer allocator.free(cz);
-        try std.testing.expectEqualSlices(u8, data, cz);
+        try test_util.expectDecompress(c_brotli, data, compressed);
+        try test_util.expectRoundTrip(c_brotli, zig_brotli, data);
     }
-
-    // Zig compress → Zig decompress
-    const decompressed = try zig_brotli.decompress(allocator, zig_compressed, data.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualSlices(u8, data, decompressed);
+    try test_util.expectDecompress(zig_brotli, data, compressed);
 }
 
 // =========================================================================
@@ -59,32 +40,16 @@ fn crossRoundTrip(allocator: std.mem.Allocator, data: []const u8) !void {
 
 test "cross-impl: C compress, Zig decompress" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
     const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation Brotli test.");
 
-    const compressed = try c_brotli.compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try zig_brotli.decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    try test_util.expectRoundTrip(c_brotli, zig_brotli, original);
 }
 
 test "cross-impl: Zig compress, C decompress" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
     const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation Brotli test.");
 
-    const compressed = try zig_brotli.compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try c_brotli.decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    try test_util.expectRoundTrip(zig_brotli, c_brotli, original);
 }
 
 test "cross-impl: bidirectional round-trip (all 4 combinations)" {
@@ -98,43 +63,20 @@ test "cross-impl: bidirectional round-trip (all 4 combinations)" {
     const zig_compressed = try zig_brotli.compress(allocator, original);
     defer allocator.free(zig_compressed);
 
-    const cc = try c_brotli.decompress(allocator, c_compressed, original.len);
-    defer allocator.free(cc);
-    try std.testing.expectEqualStrings(original, cc);
-
-    const cz = try zig_brotli.decompress(allocator, c_compressed, original.len);
-    defer allocator.free(cz);
-    try std.testing.expectEqualStrings(original, cz);
-
-    const zc = try c_brotli.decompress(allocator, zig_compressed, original.len);
-    defer allocator.free(zc);
-    try std.testing.expectEqualStrings(original, zc);
-
-    const zz = try zig_brotli.decompress(allocator, zig_compressed, original.len);
-    defer allocator.free(zz);
-    try std.testing.expectEqualStrings(original, zz);
+    try test_util.expectDecompress(c_brotli, original, c_compressed);
+    try test_util.expectDecompress(zig_brotli, original, c_compressed);
+    try test_util.expectDecompress(c_brotli, original, zig_compressed);
+    try test_util.expectDecompress(zig_brotli, original, zig_compressed);
 }
 
 test "cross-impl: empty data" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
-    const c_compressed = try c_brotli.compress(allocator, "");
-    defer allocator.free(c_compressed);
-    const cz = try zig_brotli.decompress(allocator, c_compressed, 0);
-    defer allocator.free(cz);
-    try std.testing.expectEqual(@as(usize, 0), cz.len);
-
-    const zig_compressed = try zig_brotli.compress(allocator, "");
-    defer allocator.free(zig_compressed);
-    const zc = try c_brotli.decompress(allocator, zig_compressed, 0);
-    defer allocator.free(zc);
-    try std.testing.expectEqual(@as(usize, 0), zc.len);
+    try test_util.expectRoundTrip(c_brotli, zig_brotli, "");
+    try test_util.expectRoundTrip(zig_brotli, c_brotli, "");
 }
 
 test "cross-impl: varied patterns" {
     if (!both_enabled) return;
-    const allocator = std.testing.allocator;
 
     const patterns = [_][]const u8{
         "short",
@@ -145,18 +87,10 @@ test "cross-impl: varied patterns" {
 
     for (patterns) |original| {
         // C compress → Zig decompress (quality-11 stream features)
-        const c_compressed = try c_brotli.compress(allocator, original);
-        defer allocator.free(c_compressed);
-        const cz = try zig_brotli.decompress(allocator, c_compressed, original.len);
-        defer allocator.free(cz);
-        try std.testing.expectEqualStrings(original, cz);
+        try test_util.expectRoundTrip(c_brotli, zig_brotli, original);
 
         // Zig compress → C decompress
-        const zig_compressed = try zig_brotli.compress(allocator, original);
-        defer allocator.free(zig_compressed);
-        const zc = try c_brotli.decompress(allocator, zig_compressed, original.len);
-        defer allocator.free(zc);
-        try std.testing.expectEqualStrings(original, zc);
+        try test_util.expectRoundTrip(zig_brotli, c_brotli, original);
     }
 }
 
@@ -170,18 +104,8 @@ test "cross-impl: random incompressible data" {
     defer allocator.free(data);
     prng.random().bytes(data);
 
-    const c_compressed = try c_brotli.compress(allocator, data);
-    defer allocator.free(c_compressed);
-    const zig_compressed = try zig_brotli.compress(allocator, data);
-    defer allocator.free(zig_compressed);
-
-    const cz = try zig_brotli.decompress(allocator, c_compressed, size);
-    defer allocator.free(cz);
-    try std.testing.expectEqualSlices(u8, data, cz);
-
-    const zc = try c_brotli.decompress(allocator, zig_compressed, size);
-    defer allocator.free(zc);
-    try std.testing.expectEqualSlices(u8, data, zc);
+    try test_util.expectRoundTrip(c_brotli, zig_brotli, data);
+    try test_util.expectRoundTrip(zig_brotli, c_brotli, data);
 }
 
 // =========================================================================
@@ -193,7 +117,7 @@ test "edge: single byte repeated 100KB" {
     const data = try allocator.alloc(u8, 100_000);
     defer allocator.free(data);
     @memset(data, 'A');
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "edge: large incompressible data (256KB random)" {
@@ -203,7 +127,7 @@ test "edge: large incompressible data (256KB random)" {
     defer allocator.free(data);
     var prng = std.Random.DefaultPrng.init(0xCAFEBABE);
     prng.random().bytes(data);
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "edge: 512KB patterned data" {
@@ -212,11 +136,10 @@ test "edge: 512KB patterned data" {
     const data = try allocator.alloc(u8, size);
     defer allocator.free(data);
     for (data, 0..) |*b, i| b.* = @truncate((i / 8) *% 31 +% (i % 8));
-    try crossRoundTrip(allocator, data);
+    try crossRoundTrip(data);
 }
 
 test "edge: parquet-like i64 timestamps" {
-    const allocator = std.testing.allocator;
     const count = 1000;
     var data: [count * 8]u8 = undefined;
     var ts: i64 = 1711500000000000;
@@ -224,28 +147,27 @@ test "edge: parquet-like i64 timestamps" {
         std.mem.writeInt(i64, data[i * 8 ..][0..8], ts, .little);
         ts += 1000000;
     }
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: parquet-like dictionary indices" {
-    const allocator = std.testing.allocator;
     var data: [4000]u8 = undefined;
     var prng = std.Random.DefaultPrng.init(99);
     const random = prng.random();
     for (&data) |*b| b.* = random.intRangeAtMost(u8, 0, 15);
-    try crossRoundTrip(allocator, &data);
+    try crossRoundTrip(&data);
 }
 
 test "edge: single byte" {
-    try zigRoundTrip(std.testing.allocator, "X");
+    try zigRoundTrip("X");
 }
 
 test "edge: two bytes" {
-    try zigRoundTrip(std.testing.allocator, "AB");
+    try zigRoundTrip("AB");
 }
 
 test "edge: three bytes" {
-    try zigRoundTrip(std.testing.allocator, "ABC");
+    try zigRoundTrip("ABC");
 }
 
 test "cross-impl: decompress actual parquet brotli stream" {
@@ -295,10 +217,5 @@ test "cross-impl: parquet-like repeated strings with length prefixes" {
     }
     const slice = data.items;
 
-    const c_compressed = try c_brotli.compress(allocator, slice);
-    defer allocator.free(c_compressed);
-
-    const zig_decompressed = try zig_brotli.decompress(allocator, c_compressed, slice.len);
-    defer allocator.free(zig_decompressed);
-    try std.testing.expectEqualSlices(u8, slice, zig_decompressed);
+    try test_util.expectRoundTrip(c_brotli, zig_brotli, slice);
 }
