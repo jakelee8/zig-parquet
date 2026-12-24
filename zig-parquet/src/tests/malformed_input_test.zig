@@ -440,47 +440,6 @@ test "decoded entries are limited, whatever the size of the page" {
     }
 }
 
-/// A column chunk of one data page of `values` byte arrays.
-fn bytePage(body: []const u8, values: i32, encoding: format.Encoding) ![]u8 {
-    var writer = thrift.CompactWriter.init(testing.allocator);
-    defer writer.deinit();
-    const size: i32 = @intCast(body.len);
-    const header: format.PageHeader = .{
-        .type_ = .data_page,
-        .uncompressed_page_size = size,
-        .compressed_page_size = size,
-        .data_page_header = .{
-            .num_values = values,
-            .encoding = encoding,
-            .definition_level_encoding = .rle,
-            .repetition_level_encoding = .rle,
-        },
-    };
-    try header.serialize(&writer);
-    return std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), body });
-}
-
-/// The metadata of a chunk of uncompressed pages held in memory.
-fn chunkMeta(physical: format.PhysicalType, values: i64, size: usize, path: [][]const u8) format.ColumnMetaData {
-    return .{
-        .type_ = physical,
-        .encodings = &.{},
-        .path_in_schema = path,
-        .codec = .uncompressed,
-        .num_values = values,
-        .total_uncompressed_size = @intCast(size),
-        .total_compressed_size = @intCast(size),
-        .data_page_offset = 0,
-    };
-}
-
-const byte_column: format.ColumnInfo = .{
-    .element = .{ .name = "s", .type_ = .byte_array },
-    .max_def_level = 0,
-    .max_rep_level = 0,
-    .column_index = 0,
-};
-
 test "delta strings past the decoded size limit are not allocated" {
     // 1000 strings that each repeat the whole of the one before: 10 MB from some 10 KB.
     const value: [10_000]u8 = @splat('x');
@@ -488,7 +447,7 @@ test "delta strings past the decoded size limit are not allocated" {
     @memset(&values, &value);
     const body = try parquet.internals.encoding.delta_byte_array_encoder.encode(testing.allocator, &values);
     defer testing.allocator.free(body);
-    const page = try bytePage(body, values.len, .delta_byte_array);
+    const page = try onePage(body, body.len, values.len, .delta_byte_array);
     defer testing.allocator.free(page);
 
     var path = [_][]const u8{"s"};
@@ -501,7 +460,7 @@ test "levels kept without a value count toward the decoded size limit" {
     // A million empty lists: a run of repetition levels 0 and a run of definition levels 0.
     const entries = 1_000_000;
     const run = [_]u8{ 4, 0, 0, 0, 0x80, 0x89, 0x7a, 0 };
-    const page = try bytePage(&(run ++ run), entries, .plain);
+    const page = try onePage(&(run ++ run), 2 * run.len, entries, .plain);
     defer testing.allocator.free(page);
 
     var path = [_][]const u8{"l"};
@@ -544,18 +503,8 @@ test "an uncompressed page above max_page_size is refused" {
     }
 
     // A header that declares less than the page holds does not get it past the limit.
-    var page = try bytePage(&@as([4000]u8, @splat(0)), 1000, .plain);
+    const page = try onePage(&@as([4000]u8, @splat(0)), 4, 1000, .plain);
     defer testing.allocator.free(page);
-    var header_reader = thrift.CompactReader.init(page);
-    var header = try format.PageHeader.parse(testing.allocator, &header_reader);
-    defer parquet_reader.freePageHeaderContents(testing.allocator, &header);
-    header.uncompressed_page_size = 4;
-    var header_writer = thrift.CompactWriter.init(testing.allocator);
-    defer header_writer.deinit();
-    try header.serialize(&header_writer);
-    const short = try std.mem.concat(testing.allocator, u8, &.{ header_writer.getWritten(), page[header_reader.pos..] });
-    testing.allocator.free(page);
-    page = short;
     var path = [_][]const u8{"s"};
     try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, chunkMeta(.byte_array, 1000, page.len, &path), byte_column, .{ .limits = .{ .max_page_size = 2000 } }));
 }
@@ -595,6 +544,46 @@ test "a dictionary page shorter than its value count is the end of the data" {
     }
 }
 
+/// A column chunk of one data page of `values` entries, whose header declares `declared` bytes.
+fn onePage(body: []const u8, declared: usize, values: i32, encoding: format.Encoding) ![]u8 {
+    var writer = thrift.CompactWriter.init(testing.allocator);
+    defer writer.deinit();
+    const header: format.PageHeader = .{
+        .type_ = .data_page,
+        .uncompressed_page_size = @intCast(declared),
+        .compressed_page_size = @intCast(body.len),
+        .data_page_header = .{
+            .num_values = values,
+            .encoding = encoding,
+            .definition_level_encoding = .rle,
+            .repetition_level_encoding = .rle,
+        },
+    };
+    try header.serialize(&writer);
+    return std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), body });
+}
+
+/// The metadata of a chunk of uncompressed pages held in memory.
+fn chunkMeta(physical: format.PhysicalType, values: i64, size: usize, path: [][]const u8) format.ColumnMetaData {
+    return .{
+        .type_ = physical,
+        .encodings = &.{},
+        .path_in_schema = path,
+        .codec = .uncompressed,
+        .num_values = values,
+        .total_uncompressed_size = @intCast(size),
+        .total_compressed_size = @intCast(size),
+        .data_page_offset = 0,
+    };
+}
+
+const byte_column: format.ColumnInfo = .{
+    .element = .{ .name = "s", .type_ = .byte_array },
+    .max_def_level = 0,
+    .max_rep_level = 0,
+    .column_index = 0,
+};
+
 test "delta-encoded strings count toward the decoded size limit" {
     const encoders = parquet.internals.encoding;
     const value: [100]u8 = @splat('x');
@@ -607,45 +596,14 @@ test "delta-encoded strings count toward the decoded size limit" {
     defer for (bodies) |body| testing.allocator.free(body);
 
     for (bodies, [_]format.Encoding{ .delta_byte_array, .delta_length_byte_array }) |body, encoding| {
-        var writer = thrift.CompactWriter.init(testing.allocator);
-        defer writer.deinit();
-        const size: i32 = @intCast(body.len);
-        const header: format.PageHeader = .{
-            .type_ = .data_page,
-            .uncompressed_page_size = size,
-            .compressed_page_size = size,
-            .data_page_header = .{
-                .num_values = values.len,
-                .encoding = encoding,
-                .definition_level_encoding = .rle,
-                .repetition_level_encoding = .rle,
-            },
-        };
-        try header.serialize(&writer);
-        const page = try std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), body });
+        const page = try onePage(body, body.len, values.len, encoding);
         defer testing.allocator.free(page);
-
         var path = [_][]const u8{"s"};
-        const meta: format.ColumnMetaData = .{
-            .type_ = .byte_array,
-            .encodings = &.{},
-            .path_in_schema = &path,
-            .codec = .uncompressed,
-            .num_values = values.len,
-            .total_uncompressed_size = @intCast(page.len),
-            .total_compressed_size = @intCast(page.len),
-            .data_page_offset = 0,
-        };
-        const info: format.ColumnInfo = .{
-            .element = .{ .name = "s", .type_ = .byte_array },
-            .max_def_level = 0,
-            .max_rep_level = 0,
-            .column_index = 0,
-        };
+        const meta = chunkMeta(.byte_array, values.len, page.len, &path);
         // 100,000 bytes and 1000 offsets of 4 bytes.
-        var leaf = try leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, .{ .limits = .{ .max_decoded_size = 104_000 } });
+        var leaf = try leaf_decoder.decodeLeaf(testing.allocator, page, meta, byte_column, .{ .limits = .{ .max_decoded_size = 104_000 } });
         leaf.deinit(testing.allocator);
-        try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, .{ .limits = .{ .max_decoded_size = 103_999 } }));
+        try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, meta, byte_column, .{ .limits = .{ .max_decoded_size = 103_999 } }));
     }
 }
 

@@ -1573,7 +1573,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     }
 
     // `uncompressed_size` bounds the output; some files declare more than the data holds.
-    return allocator.realloc(output, pos) catch return error.OutOfMemory;
+    return allocator.realloc(output, pos);
 }
 
 fn resolveDistance(dist_code: u16, dist_rb: *[4]usize, dist_rb_idx: *usize, npostfix: u32, ndirect: u32, reader: *BitReader) Error!usize {

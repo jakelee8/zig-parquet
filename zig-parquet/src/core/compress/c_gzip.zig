@@ -72,7 +72,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     _ = c.deflateEnd(&stream);
 
     // Resize to actual compressed size
-    return allocator.realloc(dst, compressed_size) catch return error.OutOfMemory;
+    return allocator.realloc(dst, compressed_size);
 }
 
 /// Decompress gzip-compressed data

@@ -598,7 +598,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     }
 
     // Resize to actual size
-    return allocator.realloc(frame_buf, pos) catch return error.OutOfMemory;
+    return allocator.realloc(frame_buf, pos);
 }
 
 fn writeFrameHeader(dst: []u8, content_size: usize) usize {

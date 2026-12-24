@@ -275,13 +275,12 @@ fn HuffmanTree(comptime symbols: usize) type {
             }
 
             // Ensure at least 2 nodes (pkzip requirement)
-            const max_sym = symbols;
             if (heap.items.len == 0) {
-                try nodes.append(allocator, .{ .freq = 1, .symbol = max_sym });
+                try nodes.append(allocator, .{ .freq = 1, .symbol = symbols });
                 try heap.append(allocator, 0);
             }
             if (heap.items.len == 1) {
-                try nodes.append(allocator, .{ .freq = 1, .symbol = max_sym });
+                try nodes.append(allocator, .{ .freq = 1, .symbol = symbols });
                 try heap.append(allocator, nodes.items.len - 1);
             }
 
@@ -729,9 +728,7 @@ fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Tok
     lit_tree.genCodes();
 
     // Guard: ensure at least one distance symbol (RFC 1951 requires HDIST >= 0, so >= 1 code)
-    var dist_sum: u32 = 0;
-    for (dist_tree.freq) |f| dist_sum += f;
-    if (dist_sum == 0) {
+    if (std.mem.allEqual(u32, &dist_tree.freq, 0)) {
         dist_tree.freq[0] = 1;
     }
     try dist_tree.build(allocator, 15);
