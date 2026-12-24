@@ -419,87 +419,35 @@ inline fn copyBlocks(dst: []u8, pos: usize, offset: usize, length: usize) void {
 // Tests
 // =========================================================================
 
-test "snappy round-trip" {
+test "snappy round-trips, also with a larger declared size" {
     const allocator = std.testing.allocator;
+    var random: [600]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xdeadbeef);
+    prng.random().bytes(&random);
+    const repetitive = test_util.repeatString(250, "abcdefgh");
+    // More than one block of 64 KiB.
+    const blocks = try allocator.alloc(u8, BLOCK_SIZE + 4000);
+    defer allocator.free(blocks);
+    for (blocks, 0..) |*b, i| b.* = @truncate(i % 251);
 
-    const original = "Hello, World! This is a test of snappy compression.";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    for ([_][]const u8{ "", "test", "Hello, World! This is a test of snappy compression.", repetitive, &random, blocks }) |original| {
+        const compressed = try compress(allocator, original);
+        defer allocator.free(compressed);
+        if (original.ptr == repetitive.ptr or original.ptr == blocks.ptr) try std.testing.expect(compressed.len < original.len);
+        try std.testing.expectEqual(@as(?usize, original.len), getUncompressedLength(compressed));
+        for ([_]usize{ original.len, original.len + 10 }) |size| {
+            const decompressed = try decompress(allocator, compressed, size);
+            defer allocator.free(decompressed);
+            try std.testing.expectEqualSlices(u8, original, decompressed);
+        }
+    }
 }
 
-test "snappy compress empty data" {
+test "snappy decompress rejects empty and truncated input" {
     const allocator = std.testing.allocator;
-
-    const original = "";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
-}
-
-test "snappy round-trip repetitive data" {
-    const allocator = std.testing.allocator;
-    const original = test_util.repeatString(1000, "abcdefgh");
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < original.len);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "snappy getUncompressedLength" {
-    const allocator = std.testing.allocator;
-    const original = "test data for length check";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const len = getUncompressedLength(compressed);
-    try std.testing.expectEqual(@as(?usize, original.len), len);
-}
-
-test "snappy decompress ignores oversized size hint" {
-    const allocator = std.testing.allocator;
-    const original = "test";
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-    const result = try decompress(allocator, compressed, original.len + 10);
-    defer allocator.free(result);
-    try std.testing.expectEqualSlices(u8, original, result);
-}
-
-test "snappy decompress rejects empty compressed data" {
-    const allocator = std.testing.allocator;
-
-    const result = decompress(allocator, "", 100);
-    try std.testing.expectError(error.DecompressionError, result);
-}
-
-test "snappy decompress rejects truncated input" {
-    const allocator = std.testing.allocator;
-    const original = "Hello, World! This is a test of snappy compression.";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Truncate to just the varint header
-    const result = decompress(allocator, compressed[0..1], original.len);
-    try std.testing.expectError(error.DecompressionError, result);
+    try std.testing.expectError(error.DecompressionError, decompress(allocator, "", 100));
+    // Only the varint header of a length of 50.
+    try std.testing.expectError(error.DecompressionError, decompress(allocator, &.{50}, 50));
 }
 
 test "snappy readVarint" {
@@ -535,46 +483,8 @@ test "snappy decode literal-only stream" {
     try std.testing.expectEqualStrings("hello", &dst);
 }
 
-test "snappy round-trip incompressible data" {
-    const allocator = std.testing.allocator;
-
-    var rng = std.Random.DefaultPrng.init(0xdeadbeef);
-    var random_data: [4096]u8 = undefined;
-    rng.fill(&random_data);
-
-    const compressed = try compress(allocator, &random_data);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, random_data.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, &random_data, decompressed);
-}
-
-test "snappy round-trip multi-block data" {
-    const allocator = std.testing.allocator;
-
-    // 200KB of repetitive data spans multiple 64KB blocks
-    const original = try allocator.alloc(u8, 200 * 1024);
-    defer allocator.free(original);
-    for (0..original.len) |i| {
-        original[i] = @truncate(i % 251);
-    }
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < original.len);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, original, decompressed);
-}
-
 test "snappy writeVarint round-trip with readVarint" {
     var buf: [5]u8 = undefined;
-
     const cases = [_]u32{ 0, 1, 127, 128, 16383, 16384, 2097151, 0xFFFFFFFF };
     for (cases) |val| {
         const n = writeVarint(&buf, val);
@@ -582,30 +492,6 @@ test "snappy writeVarint round-trip with readVarint" {
         try std.testing.expectEqual(val, result.value);
         try std.testing.expectEqual(n, result.bytes_read);
     }
-}
-
-test "snappy emitLiteral and decode literal" {
-    var dst: [300]u8 = undefined;
-    const literal = "abcdefghijklmnopqrstuvwxyz";
-
-    const n = emitLiteral(&dst, 0, literal);
-
-    // Prepend varint length header to make a valid snappy stream
-    var stream: [310]u8 = undefined;
-    const hdr = writeVarint(&stream, @intCast(literal.len));
-    @memcpy(stream[hdr..][0..n], dst[0..n]);
-
-    var decoded: [26]u8 = undefined;
-    const written = try snappyDecode(stream[0 .. hdr + n], &decoded);
-    try std.testing.expectEqual(@as(usize, literal.len), written);
-    try std.testing.expectEqualStrings(literal, &decoded);
-}
-
-test "snappy varint round-trip at u32 max" {
-    var buf: [5]u8 = undefined;
-    const n = writeVarint(&buf, std.math.maxInt(u32));
-    const result = try readVarint(buf[0..n]);
-    try std.testing.expectEqual(std.math.maxInt(u32), result.value);
 }
 
 /// Builds a snappy stream of random literals and copies with offsets 1..max_offset and lengths

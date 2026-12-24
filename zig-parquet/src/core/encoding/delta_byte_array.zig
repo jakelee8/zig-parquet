@@ -161,94 +161,26 @@ pub const DecodeResult = struct {
 // Tests
 // =============================================================================
 
-test "delta byte array decode simple" {
+test "delta byte array decodes prefixes and suffixes" {
     const allocator = std.testing.allocator;
-    
-    // Three strings: "ab", "abc", "abcd" (growing by one char each)
-    // prefix_lengths: [0, 2, 3]  -> deltas [2, 1], min_delta=1
-    // suffix_lengths: [2, 1, 1]  -> deltas [-1, 0], min_delta=-1
-    // suffixes: "ab" + "c" + "d" = "abcd"
-    //
-    // For simplicity, use constant deltas:
-    // prefix_lengths: [0, 1, 2] -> first=0, deltas=[1,1], min_delta=1, bit_widths=[0,...]
-    // suffix_lengths: [1, 1, 1] -> first=1, deltas=[0,0], min_delta=0, bit_widths=[0,...]
-    // Values: "a", "ab", "abc" with suffixes "a", "b", "c"
-    
-    const data = [_]u8{
-        // Prefix lengths [0, 1, 2] - DELTA_BINARY_PACKED
-        0x80, 0x01, // block_size = 128
-        0x04, // num_mini_blocks = 4
-        0x03, // total = 3
-        0x00, // first = 0 (zigzag: 0 -> 0)
-        0x02, // min_delta = 1 (zigzag: 1 -> 2)
-        0x00, 0x00, 0x00, 0x00, // bit_widths all 0
-        
-        // Suffix lengths [1, 1, 1] - DELTA_BINARY_PACKED
-        0x80, 0x01, // block_size = 128
-        0x04, // num_mini_blocks = 4
-        0x03, // total = 3
-        0x02, // first = 1 (zigzag: 1 -> 2)
-        0x00, // min_delta = 0 (zigzag: 0 -> 0)
-        0x00, 0x00, 0x00, 0x00, // bit_widths all 0
-        
-        // Suffixes: "a" + "b" + "c"
-        'a', 'b', 'c',
+    // Each DELTA_BINARY_PACKED run of lengths: block size 128, 4 mini-blocks, the count, the
+    // first value and, with values, a block of one delta and bit widths of 0.
+    const cases = [_]struct { data: []const u8, expected: []const []const u8 }{
+        .{
+            // Prefix lengths 0, 1, 2 and suffix lengths 1, 1, 1.
+            .data = &.{ 0x80, 0x01, 0x04, 0x03, 0x00, 0x02, 0, 0, 0, 0, 0x80, 0x01, 0x04, 0x03, 0x02, 0x00, 0, 0, 0, 0, 'a', 'b', 'c' },
+            .expected = &.{ "a", "ab", "abc" },
+        },
+        .{
+            .data = &.{ 0x80, 0x01, 0x04, 0x03, 0x00, 0x00, 0, 0, 0, 0, 0x80, 0x01, 0x04, 0x03, 0x00, 0x00, 0, 0, 0, 0 },
+            .expected = &.{ "", "", "" },
+        },
+        .{ .data = &.{ 0x80, 0x01, 0x04, 0x00, 0x00 }, .expected = &.{} },
     };
-    
-    var result = try decode(allocator, &data, 1 << 20);
-    defer result.deinit();
-    
-    try std.testing.expectEqual(@as(usize, 3), result.values.len);
-    try std.testing.expectEqualStrings("a", result.values[0]);
-    try std.testing.expectEqualStrings("ab", result.values[1]);
-    try std.testing.expectEqualStrings("abc", result.values[2]);
-}
-
-test "delta byte array decode with empty strings" {
-    const allocator = std.testing.allocator;
-
-    // Three empty strings: prefix_lengths all 0, suffix_lengths all 0
-    const data = [_]u8{
-        // Prefix lengths [0, 0, 0] - DELTA_BINARY_PACKED
-        0x80, 0x01, // block_size = 128
-        0x04, // num_mini_blocks = 4
-        0x03, // total = 3
-        0x00, // first = 0
-        0x00, // min_delta = 0
-        0x00, 0x00, 0x00, 0x00, // bit_widths all 0
-
-        // Suffix lengths [0, 0, 0] - DELTA_BINARY_PACKED
-        0x80, 0x01, // block_size = 128
-        0x04, // num_mini_blocks = 4
-        0x03, // total = 3
-        0x00, // first = 0
-        0x00, // min_delta = 0
-        0x00, 0x00, 0x00, 0x00, // bit_widths all 0
-        // No suffix bytes needed
-    };
-
-    var result = try decode(allocator, &data, 1 << 20);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 3), result.values.len);
-    try std.testing.expectEqual(@as(usize, 0), result.values[0].len);
-    try std.testing.expectEqual(@as(usize, 0), result.values[1].len);
-    try std.testing.expectEqual(@as(usize, 0), result.values[2].len);
-}
-
-test "delta byte array decode empty" {
-    const allocator = std.testing.allocator;
-    
-    const data = [_]u8{
-        // Empty prefix lengths
-        0x80, 0x01, // block_size = 128
-        0x04, // num_mini_blocks = 4
-        0x00, // total = 0
-        0x00, // first = 0
-    };
-    
-    var result = try decode(allocator, &data, 1 << 20);
-    defer result.deinit();
-    
-    try std.testing.expectEqual(@as(usize, 0), result.values.len);
+    for (cases) |case| {
+        var result = try decode(allocator, case.data, 1 << 20);
+        defer result.deinit();
+        try std.testing.expectEqual(case.expected.len, result.values.len);
+        for (case.expected, result.values) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
+    }
 }

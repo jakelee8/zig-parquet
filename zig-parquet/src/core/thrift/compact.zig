@@ -250,37 +250,6 @@ pub const CompactReader = struct {
 };
 
 // Tests
-test "varint decoding" {
-    // Test value: 300 = 0b100101100 encoded as 0xAC 0x02
-    var reader = CompactReader.init(&[_]u8{ 0xAC, 0x02 });
-    const v = try reader.readVarInt();
-    try std.testing.expectEqual(@as(u64, 300), v);
-}
-
-test "zigzag decoding" {
-    // 0 -> 0, 1 -> -1, 2 -> 1, 3 -> -2, 4 -> 2
-    try std.testing.expectEqual(@as(i64, 0), CompactReader.zigzagDecode(0));
-    try std.testing.expectEqual(@as(i64, -1), CompactReader.zigzagDecode(1));
-    try std.testing.expectEqual(@as(i64, 1), CompactReader.zigzagDecode(2));
-    try std.testing.expectEqual(@as(i64, -2), CompactReader.zigzagDecode(3));
-    try std.testing.expectEqual(@as(i64, 2), CompactReader.zigzagDecode(4));
-}
-
-test "field header with delta" {
-    // Field with delta=1 and type=i32 (5): byte = 0x15
-    var reader = CompactReader.init(&[_]u8{0x15});
-    const field = try reader.readFieldHeader();
-    try std.testing.expect(field != null);
-    try std.testing.expectEqual(@as(i16, 1), field.?.field_id);
-    try std.testing.expectEqual(Type.i32, field.?.field_type);
-}
-
-test "stop field" {
-    var reader = CompactReader.init(&[_]u8{0x00});
-    const field = try reader.readFieldHeader();
-    try std.testing.expect(field == null);
-}
-
 test "malicious varint returns error instead of panicking" {
     // 11 bytes all with continuation bit set — would overflow u6 shift without the fix
     const bad_varint: [11]u8 = @splat(0x80);

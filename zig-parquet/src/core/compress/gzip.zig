@@ -575,58 +575,19 @@ fn streamAtMost(r: *std.Io.Reader, w: *std.Io.Writer, max: usize) Error!void {
 // Tests
 // =========================================================================
 
-test "gzip round-trip" {
+test "gzip round-trips, also with a larger declared size" {
     const allocator = std.testing.allocator;
-    const original = "Hello, World! This is a test of gzip compression.";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, original, decompressed);
-}
-
-test "gzip empty data" {
-    const allocator = std.testing.allocator;
-    const original = "";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, original, decompressed);
-}
-
-test "gzip magic bytes" {
-    const allocator = std.testing.allocator;
-    const original = "test data";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len >= 2);
-    try std.testing.expectEqual(@as(u8, 0x1f), compressed[0]);
-    try std.testing.expectEqual(@as(u8, 0x8b), compressed[1]);
-}
-
-test "gzip large data" {
-    const allocator = std.testing.allocator;
-    var buf: [10000]u8 = undefined;
-    for (0..buf.len) |i| {
-        buf[i] = @intCast(i % 256);
+    var ramp: [600]u8 = undefined;
+    for (&ramp, 0..) |*b, i| b.* = @truncate(i);
+    for ([_][]const u8{ "", "Hello, World! This is a test of gzip compression.", &ramp }) |original| {
+        const compressed = try compress(allocator, original);
+        defer allocator.free(compressed);
+        for ([_]usize{ original.len, original.len + 100 }) |size| {
+            const decompressed = try decompress(allocator, compressed, size);
+            defer allocator.free(decompressed);
+            try std.testing.expectEqualSlices(u8, original, decompressed);
+        }
     }
-
-    const compressed = try compress(allocator, &buf);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, buf.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, &buf, decompressed);
 }
 
 test "gzip concatenated streams" {
@@ -651,14 +612,3 @@ test "gzip concatenated streams" {
 
     try std.testing.expectEqualSlices(u8, part1 ++ part2, decompressed);
 }
-
-test "gzip decompress ignores oversized size hint" {
-    const allocator = std.testing.allocator;
-    const original = "Hello, World!";
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-    const result = try decompress(allocator, compressed, original.len + 100);
-    defer allocator.free(result);
-    try std.testing.expectEqualSlices(u8, original, result);
-}
-

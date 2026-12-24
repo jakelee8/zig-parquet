@@ -72,88 +72,23 @@ fn commonPrefixLength(a: []const u8, b: []const u8) usize {
 // Tests
 // =============================================================================
 
-test "delta byte array encode empty" {
+test "delta byte array round-trips" {
     const allocator = std.testing.allocator;
-
-    const values = [_][]const u8{};
-    const encoded = try encode(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Should have headers for empty prefix/suffix lengths
-    try std.testing.expect(encoded.len > 0);
-}
-
-test "delta byte array encode single value" {
-    const allocator = std.testing.allocator;
-
-    const values = [_][]const u8{"hello"};
-    const encoded = try encode(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
     const decoder = @import("delta_byte_array.zig");
-    var result = try decoder.decode(allocator, encoded, 1 << 20);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), result.values.len);
-    try std.testing.expectEqualStrings("hello", result.values[0]);
-}
-
-test "delta byte array encode with common prefixes" {
-    const allocator = std.testing.allocator;
-
-    const values = [_][]const u8{ "apple", "application", "apply" };
-    const encoded = try encode(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoder = @import("delta_byte_array.zig");
-    var result = try decoder.decode(allocator, encoded, 1 << 20);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 3), result.values.len);
-    try std.testing.expectEqualStrings("apple", result.values[0]);
-    try std.testing.expectEqualStrings("application", result.values[1]);
-    try std.testing.expectEqualStrings("apply", result.values[2]);
-}
-
-test "delta byte array encode no common prefix" {
-    const allocator = std.testing.allocator;
-
-    const values = [_][]const u8{ "abc", "xyz", "123" };
-    const encoded = try encode(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoder = @import("delta_byte_array.zig");
-    var result = try decoder.decode(allocator, encoded, 1 << 20);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 3), result.values.len);
-    try std.testing.expectEqualStrings("abc", result.values[0]);
-    try std.testing.expectEqualStrings("xyz", result.values[1]);
-    try std.testing.expectEqualStrings("123", result.values[2]);
-}
-
-test "delta byte array encode sorted strings" {
-    const allocator = std.testing.allocator;
-
-    const values = [_][]const u8{
-        "https://example.com/api/v1/users/0",
-        "https://example.com/api/v1/users/1",
-        "https://example.com/api/v1/users/2",
-    };
-    const encoded = try encode(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoder = @import("delta_byte_array.zig");
-    var result = try decoder.decode(allocator, encoded, 1 << 20);
-    defer result.deinit();
-
-    try std.testing.expectEqual(@as(usize, 3), result.values.len);
-    for (values, result.values) |expected, actual| {
-        try std.testing.expectEqualStrings(expected, actual);
+    for ([_][]const []const u8{
+        &.{},
+        &.{"hello"},
+        &.{ "apple", "application", "apply" },
+        &.{ "abc", "xyz", "123" },
+    }) |values| {
+        const encoded = try encode(allocator, values);
+        defer allocator.free(encoded);
+        // No values still have the two headers of the lengths.
+        try std.testing.expect(encoded.len > 0);
+        var result = try decoder.decode(allocator, encoded, values.len);
+        defer result.deinit();
+        try std.testing.expectEqual(values.len, result.values.len);
+        for (values, result.values) |expected, actual| try std.testing.expectEqualStrings(expected, actual);
     }
 }
 

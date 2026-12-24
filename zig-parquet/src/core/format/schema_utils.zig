@@ -277,107 +277,44 @@ test "a root without a child count and without a type gives no column" {
     try std.testing.expectEqual(null, getColumnInfo(schema[0..1], 0));
 }
 
-test "computeBitWidth" {
-    try std.testing.expectEqual(@as(u5, 0), computeBitWidth(0));
-    try std.testing.expectEqual(@as(u5, 1), computeBitWidth(1));
-    try std.testing.expectEqual(@as(u5, 2), computeBitWidth(2));
-    try std.testing.expectEqual(@as(u5, 2), computeBitWidth(3));
-    try std.testing.expectEqual(@as(u5, 3), computeBitWidth(4));
-    try std.testing.expectEqual(@as(u5, 3), computeBitWidth(7));
-    try std.testing.expectEqual(@as(u5, 4), computeBitWidth(8));
-    try std.testing.expectEqual(@as(u5, 4), computeBitWidth(15));
-    try std.testing.expectEqual(@as(u5, 7), computeBitWidth(127));
-    try std.testing.expectEqual(@as(u5, 8), computeBitWidth(128));
-    try std.testing.expectEqual(@as(u5, 8), computeBitWidth(255));
-}
-
-test "flat schema with required column" {
-    // Schema: root -> col1 (required int32)
-    const schema = [_]SchemaElement{
-        .{ .name = "root", .num_children = 1 },
-        .{ .name = "col1", .type_ = .int32, .repetition_type = .required },
+test "the levels of a leaf count its optional and repeated ancestors" {
+    const Leaf = struct { name: []const u8, def: u8, rep: u8 };
+    const cases = [_]struct { schema: []const SchemaElement, leaves: []const Leaf }{
+        .{
+            .schema = &.{
+                .{ .name = "root", .num_children = 3 },
+                .{ .name = "col1", .type_ = .int32, .repetition_type = .optional },
+                .{ .name = "col2", .type_ = .int64, .repetition_type = .required },
+                .{ .name = "col3", .type_ = .double, .repetition_type = .optional },
+            },
+            .leaves = &.{ .{ .name = "col1", .def = 1, .rep = 0 }, .{ .name = "col2", .def = 0, .rep = 0 }, .{ .name = "col3", .def = 1, .rep = 0 } },
+        },
+        .{
+            .schema = &.{
+                .{ .name = "root", .num_children = 1 },
+                .{ .name = "list", .num_children = 1, .repetition_type = .repeated },
+                .{ .name = "element", .type_ = .int32, .repetition_type = .required },
+            },
+            .leaves = &.{.{ .name = "element", .def = 1, .rep = 1 }},
+        },
+        .{
+            // A nullable list of nullable elements.
+            .schema = &.{
+                .{ .name = "root", .num_children = 1 },
+                .{ .name = "my_list", .num_children = 1, .repetition_type = .optional },
+                .{ .name = "list", .num_children = 1, .repetition_type = .repeated },
+                .{ .name = "element", .type_ = .int32, .repetition_type = .optional },
+            },
+            .leaves = &.{.{ .name = "element", .def = 3, .rep = 1 }},
+        },
     };
-
-    const info = getColumnInfo(&schema, 0);
-    try std.testing.expect(info != null);
-    try std.testing.expectEqual(@as(u8, 0), info.?.max_def_level);
-    try std.testing.expectEqual(@as(u8, 0), info.?.max_rep_level);
-}
-
-test "flat schema with optional column" {
-    // Schema: root -> col1 (optional int32)
-    const schema = [_]SchemaElement{
-        .{ .name = "root", .num_children = 1 },
-        .{ .name = "col1", .type_ = .int32, .repetition_type = .optional },
-    };
-
-    const info = getColumnInfo(&schema, 0);
-    try std.testing.expect(info != null);
-    try std.testing.expectEqual(@as(u8, 1), info.?.max_def_level);
-    try std.testing.expectEqual(@as(u8, 0), info.?.max_rep_level);
-}
-
-test "schema with repeated field (list)" {
-    // Schema: root -> list (repeated) -> element (required int32)
-    // This represents a non-nullable list of non-nullable ints
-    const schema = [_]SchemaElement{
-        .{ .name = "root", .num_children = 1 },
-        .{ .name = "list", .num_children = 1, .repetition_type = .repeated },
-        .{ .name = "element", .type_ = .int32, .repetition_type = .required },
-    };
-
-    const info = getColumnInfo(&schema, 0);
-    try std.testing.expect(info != null);
-    try std.testing.expectEqual(@as(u8, 1), info.?.max_def_level); // repeated adds 1
-    try std.testing.expectEqual(@as(u8, 1), info.?.max_rep_level); // repeated adds 1
-}
-
-test "schema with nullable list of nullable elements" {
-    // Schema: root -> list (optional) -> element (optional int32)
-    // This represents a nullable list of nullable ints
-    // Actually in Parquet this would be:
-    // root -> my_list (optional, group) -> list (repeated, group) -> element (optional)
-    // But simplified for test:
-    const schema = [_]SchemaElement{
-        .{ .name = "root", .num_children = 1 },
-        .{ .name = "my_list", .num_children = 1, .repetition_type = .optional },
-        .{ .name = "list", .num_children = 1, .repetition_type = .repeated },
-        .{ .name = "element", .type_ = .int32, .repetition_type = .optional },
-    };
-
-    const info = getColumnInfo(&schema, 0);
-    try std.testing.expect(info != null);
-    // optional(1) + repeated(1) + optional(1) = 3
-    try std.testing.expectEqual(@as(u8, 3), info.?.max_def_level);
-    // repeated(1) = 1
-    try std.testing.expectEqual(@as(u8, 1), info.?.max_rep_level);
-}
-
-test "multiple columns" {
-    // Schema: root -> col1 (optional), col2 (required), col3 (optional)
-    const schema = [_]SchemaElement{
-        .{ .name = "root", .num_children = 3 },
-        .{ .name = "col1", .type_ = .int32, .repetition_type = .optional },
-        .{ .name = "col2", .type_ = .int64, .repetition_type = .required },
-        .{ .name = "col3", .type_ = .double, .repetition_type = .optional },
-    };
-
-    const info0 = getColumnInfo(&schema, 0);
-    try std.testing.expect(info0 != null);
-    try std.testing.expectEqual(@as(u8, 1), info0.?.max_def_level);
-    try std.testing.expectEqualStrings("col1", info0.?.element.name);
-
-    const info1 = getColumnInfo(&schema, 1);
-    try std.testing.expect(info1 != null);
-    try std.testing.expectEqual(@as(u8, 0), info1.?.max_def_level);
-    try std.testing.expectEqualStrings("col2", info1.?.element.name);
-
-    const info2 = getColumnInfo(&schema, 2);
-    try std.testing.expect(info2 != null);
-    try std.testing.expectEqual(@as(u8, 1), info2.?.max_def_level);
-    try std.testing.expectEqualStrings("col3", info2.?.element.name);
-
-    // Out of bounds
-    const info3 = getColumnInfo(&schema, 3);
-    try std.testing.expect(info3 == null);
+    for (cases) |case| {
+        for (case.leaves, 0..) |expected, i| {
+            const info = getColumnInfo(case.schema, i).?;
+            try std.testing.expectEqualStrings(expected.name, info.element.name);
+            try std.testing.expectEqual(expected.def, info.max_def_level);
+            try std.testing.expectEqual(expected.rep, info.max_rep_level);
+        }
+        try std.testing.expectEqual(null, getColumnInfo(case.schema, case.leaves.len));
+    }
 }

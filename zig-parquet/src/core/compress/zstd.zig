@@ -659,74 +659,27 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
 // Tests
 // =========================================================================
 
-test "zstd round-trip" {
+test "zstd round-trips, also with a larger declared size" {
     const allocator = std.testing.allocator;
-    const original = "Hello, World! This is a test of zstd compression.";
+    var random: [600]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xdeadbeef);
+    prng.random().bytes(&random); // no matches: a raw block
+    const repetitive = test_util.repeatString(1000, "abcdefgh");
+    // More than one block.
+    const blocks = test_util.repeatString(BLOCK_SIZE_MAX / 16 + 64, "ABCDEFGHIJKLMNOP");
 
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "zstd compress empty data" {
-    const allocator = std.testing.allocator;
-    const original = "";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
-}
-
-test "zstd round-trip repetitive data" {
-    const allocator = std.testing.allocator;
-    const original = test_util.repeatString(1000, "abcdefgh");
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < original.len);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "zstd round-trip small data" {
-    const allocator = std.testing.allocator;
-    const original = "abc";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "zstd round-trip multi-block data" {
-    const allocator = std.testing.allocator;
-    // 256KB > BLOCK_SIZE_MAX (128KB), forces at least 2 blocks
-    const original = test_util.repeatString(256 * 1024 / 16, "ABCDEFGHIJKLMNOP");
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < original.len);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
+    for ([_][]const u8{ "", "abc", "abcd", "Hello, World! This is a test of zstd compression.", repetitive, blocks, &random }) |original| {
+        const compressed = try compress(allocator, original);
+        defer allocator.free(compressed);
+        // Repeat offsets make the columnar pattern far smaller.
+        if (original.ptr == repetitive.ptr) try std.testing.expect(compressed.len < original.len / 3);
+        if (original.ptr == blocks.ptr) try std.testing.expect(compressed.len < original.len);
+        for ([_]usize{ original.len, original.len + 1 }) |size| {
+            const decompressed = try decompress(allocator, compressed, size);
+            defer allocator.free(decompressed);
+            try std.testing.expectEqualSlices(u8, original, decompressed);
+        }
+    }
 }
 
 test "a zstd block starts with the repeat offset of the block before it" {
@@ -748,76 +701,9 @@ test "a zstd block starts with the repeat offset of the block before it" {
     try std.testing.expect(std.mem.eql(u8, &data, decompressed));
 }
 
-test "zstd round-trip incompressible data" {
-    const allocator = std.testing.allocator;
-    // Pseudo-random bytes that defeat LZ matching — exercises raw block fallback
-    var buf: [4096]u8 = undefined;
-    var x: u32 = 0xDEADBEEF;
-    for (&buf) |*b| {
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        b.* = @truncate(x);
-    }
-
-    const compressed = try compress(allocator, &buf);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, buf.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, &buf, decompressed);
-}
-
-test "zstd round-trip exactly MIN_MATCH bytes" {
-    const allocator = std.testing.allocator;
-    const original = "abcd"; // exactly MIN_MATCH (4) bytes
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "zstd decompress ignores mismatched uncompressed_size hint" {
-    const allocator = std.testing.allocator;
-    const original = "test data";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Wrong size hint is ignored — actual decompressed bytes are returned
-    const result = try decompress(allocator, compressed, original.len + 1);
-    defer allocator.free(result);
-    try std.testing.expectEqualStrings(original, result);
-}
-
 test "zstd decompress rejects empty compressed data" {
     const allocator = std.testing.allocator;
 
     const result = decompress(allocator, "", 100);
     try std.testing.expectError(error.DecompressionError, result);
-}
-
-test "zstd rep offsets improve columnar data compression" {
-    const allocator = std.testing.allocator;
-
-    // Simulate columnar data: repeating 8-byte pattern where rep[0] should fire
-    const original = test_util.repeatString(1000, "abcdefgh");
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Rep offsets should give significantly better compression than raw matches
-    // Without rep offsets, each match emits a full offset (8); with rep offsets,
-    // subsequent matches use off_base=1 which encodes much smaller.
-    try std.testing.expect(compressed.len < original.len / 3);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
 }

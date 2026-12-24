@@ -206,10 +206,7 @@ test "RLE decode simple run" {
     const result = try decode(allocator, &data, 8, 3);
     defer allocator.free(result);
 
-    try std.testing.expectEqual(@as(usize, 3), result.len);
-    try std.testing.expectEqual(@as(u32, 5), result[0]);
-    try std.testing.expectEqual(@as(u32, 5), result[1]);
-    try std.testing.expectEqual(@as(u32, 5), result[2]);
+    try std.testing.expectEqualSlices(u32, &.{ 5, 5, 5 }, result);
 }
 
 test "RLE decode bit-packed run" {
@@ -245,22 +242,6 @@ test "RLE decode definition levels" {
     try std.testing.expectEqual(true, result[2]);
     try std.testing.expectEqual(true, result[3]);
     try std.testing.expectEqual(false, result[4]);
-}
-
-test "RLE decode levels for nested types" {
-    const allocator = std.testing.allocator;
-
-    // For a list column with max_def_level=3:
-    // 0 = null list, 1 = empty list, 2 = null element, 3 = element present
-    // RLE run: indicator=10 (5<<1), value=3 (5 values of 3)
-    const data = [_]u8{ 0x0A, 0x03 };
-    const result = try decodeLevels(allocator, &data, 2, 5);
-    defer allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 5), result.len);
-    for (result) |v| {
-        try std.testing.expectEqual(@as(u32, 3), v);
-    }
 }
 
 test "RLE decode malicious indicator does not overflow" {

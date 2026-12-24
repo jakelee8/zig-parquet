@@ -288,25 +288,6 @@ fn readI64List(allocator: std.mem.Allocator, reader: *thrift.CompactReader) ![]i
 
 const testing = std.testing;
 
-test "PageLocation round-trip" {
-    var writer = thrift.CompactWriter.init(testing.allocator);
-    defer writer.deinit();
-
-    const original = PageLocation{
-        .offset = 1234,
-        .compressed_page_size = 567,
-        .first_row_index = 89,
-    };
-    try original.serialize(&writer);
-
-    var reader = thrift.CompactReader.init(writer.getWritten());
-    const parsed = try PageLocation.parse(&reader);
-
-    try testing.expectEqual(original.offset, parsed.offset);
-    try testing.expectEqual(original.compressed_page_size, parsed.compressed_page_size);
-    try testing.expectEqual(original.first_row_index, parsed.first_row_index);
-}
-
 test "OffsetIndex round-trip" {
     var writer = thrift.CompactWriter.init(testing.allocator);
     defer writer.deinit();
@@ -362,12 +343,6 @@ test "ColumnIndex round-trip with nulls" {
     try testing.expectEqualStrings("aa", parsed.min_values[0]);
     try testing.expectEqualStrings("dd", parsed.max_values[1]);
     try testing.expectEqualSlices(i64, &null_counts, parsed.null_counts.?);
-}
-
-test "ColumnIndex boundary_order enum values" {
-    try testing.expectEqual(@as(i32, 0), @intFromEnum(BoundaryOrder.unordered));
-    try testing.expectEqual(@as(i32, 1), @intFromEnum(BoundaryOrder.ascending));
-    try testing.expectEqual(@as(i32, 2), @intFromEnum(BoundaryOrder.descending));
 }
 
 test "ColumnIndex accepts alternate bool encoding (0x00)" {

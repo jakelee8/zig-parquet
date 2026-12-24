@@ -241,111 +241,24 @@ pub fn Decoder(comptime T: type) type {
 /// The value count the tests allow; more than any test's data holds.
 const test_max_values = 1 << 20;
 
-test "delta binary packed decode simple sequence" {
+test "delta binary packed decodes headers and constant deltas" {
     const allocator = std.testing.allocator;
-
-    // Manually encoded: [1, 2, 3, 4, 5]
-    // Header: block_size=128, mini_blocks=4, total=5, first=1
-    // Block: min_delta=1, bit_widths=[0,0,0,0] (all deltas are exactly 1)
-    const data = [_]u8{
-        0x80, 0x01, // block_size = 128 (varint)
-        0x04, // num_mini_blocks = 4
-        0x05, // total_values = 5
-        0x02, // first_value = 1 (zigzag: 1 -> 2)
-        0x02, // min_delta = 1 (zigzag: 1 -> 2)
-        0x00, 0x00, 0x00, 0x00, // bit_widths all 0
+    // Block size 128 and 4 mini-blocks, then the value count, the first value and, for more
+    // than one value, a block: the minimum delta and four bit widths of 0.
+    const cases = [_]struct { data: []const u8, expected: []const i32 }{
+        .{ .data = &.{ 0x80, 0x01, 0x04, 0x00, 0x00 }, .expected = &.{} },
+        .{ .data = &.{ 0x80, 0x01, 0x04, 0x01, 0x54 }, .expected = &.{42} },
+        .{ .data = &.{ 0x80, 0x01, 0x04, 0x03, 0x09, 0x02, 0, 0, 0, 0 }, .expected = &.{ -5, -4, -3 } },
     };
+    for (cases) |case| {
+        const result = try decodeInt32(allocator, case.data, test_max_values);
+        defer allocator.free(result);
+        try std.testing.expectEqualSlices(i32, case.expected, result);
+    }
 
-    const result = try decodeInt32(allocator, &data, test_max_values);
+    const result = try decodeInt64(allocator, &.{ 0x80, 0x01, 0x04, 0x03, 0xC8, 0x01, 0x02, 0, 0, 0, 0 }, test_max_values);
     defer allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 5), result.len);
-    try std.testing.expectEqual(@as(i32, 1), result[0]);
-    try std.testing.expectEqual(@as(i32, 2), result[1]);
-    try std.testing.expectEqual(@as(i32, 3), result[2]);
-    try std.testing.expectEqual(@as(i32, 4), result[3]);
-    try std.testing.expectEqual(@as(i32, 5), result[4]);
-}
-
-test "delta binary packed decode single value" {
-    const allocator = std.testing.allocator;
-
-    // Single value: 42
-    const data = [_]u8{
-        0x80, 0x01, // block_size = 128
-        0x04, // num_mini_blocks = 4
-        0x01, // total_values = 1
-        0x54, // first_value = 42 (zigzag: 42 -> 84 = 0x54)
-    };
-
-    const result = try decodeInt32(allocator, &data, test_max_values);
-    defer allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 1), result.len);
-    try std.testing.expectEqual(@as(i32, 42), result[0]);
-}
-
-test "delta binary packed decode empty" {
-    const allocator = std.testing.allocator;
-
-    const data = [_]u8{
-        0x80, 0x01, // block_size = 128
-        0x04, // num_mini_blocks = 4
-        0x00, // total_values = 0
-        0x00, // first_value = 0
-    };
-
-    const result = try decodeInt32(allocator, &data, test_max_values);
-    defer allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 0), result.len);
-}
-
-test "delta binary packed decode negative values" {
-    const allocator = std.testing.allocator;
-
-    // Values: [-5, -4, -3] (deltas of +1)
-    const data = [_]u8{
-        0x80, 0x01, // block_size = 128
-        0x04, // num_mini_blocks = 4
-        0x03, // total_values = 3
-        0x09, // first_value = -5 (zigzag: -5 -> 9)
-        0x02, // min_delta = 1 (zigzag: 1 -> 2)
-        0x00, 0x00, 0x00, 0x00, // bit_widths all 0
-    };
-
-    const result = try decodeInt32(allocator, &data, test_max_values);
-    defer allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 3), result.len);
-    try std.testing.expectEqual(@as(i32, -5), result[0]);
-    try std.testing.expectEqual(@as(i32, -4), result[1]);
-    try std.testing.expectEqual(@as(i32, -3), result[2]);
-}
-
-test "delta binary packed i64" {
-    const allocator = std.testing.allocator;
-
-    // Values: [1000000000000, 1000000000001, 1000000000002]
-    // For simplicity, test with sequential values
-    const data = [_]u8{
-        0x80, 0x01, // block_size = 128
-        0x04, // num_mini_blocks = 4
-        0x03, // total_values = 3
-        // first_value = 100 (zigzag: 100 -> 200 = 0xC8, 0x01)
-        0xC8,
-        0x01,
-        0x02, // min_delta = 1
-        0x00, 0x00, 0x00, 0x00, // bit_widths all 0
-    };
-
-    const result = try decodeInt64(allocator, &data, test_max_values);
-    defer allocator.free(result);
-
-    try std.testing.expectEqual(@as(usize, 3), result.len);
-    try std.testing.expectEqual(@as(i64, 100), result[0]);
-    try std.testing.expectEqual(@as(i64, 101), result[1]);
-    try std.testing.expectEqual(@as(i64, 102), result[2]);
+    try std.testing.expectEqualSlices(i64, &.{ 100, 101, 102 }, result);
 }
 
 test "delta binary packed: 63-bit mini-block values spanning 9 bytes" {

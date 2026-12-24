@@ -187,112 +187,25 @@ fn writeSignedVarint(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, v
 // Tests
 // =============================================================================
 
-test "delta binary packed encode empty" {
+fn expectRoundTrip(comptime T: type, values: []const T) !void {
     const allocator = std.testing.allocator;
-
-    const values = [_]i32{};
-    const encoded = try encodeInt32(allocator, &values);
+    const encoded = try encodeGeneric(T, allocator, values);
     defer allocator.free(encoded);
-
-    // Should have header with 0 values
-    try std.testing.expect(encoded.len > 0);
-}
-
-test "delta binary packed encode single value" {
-    const allocator = std.testing.allocator;
-
-    const values = [_]i32{42};
-    const encoded = try encodeInt32(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoder = @import("delta_binary_packed.zig");
-    const decoded = try decoder.decodeInt32(allocator, encoded, 1 << 20);
+    const decoder: @import("delta_binary_packed.zig").Decoder(T) = .init(encoded, values.len);
+    var mutable = decoder;
+    const decoded = try mutable.decode(allocator);
     defer allocator.free(decoded);
-
-    try std.testing.expectEqual(@as(usize, 1), decoded.len);
-    try std.testing.expectEqual(@as(i32, 42), decoded[0]);
+    try std.testing.expectEqualSlices(T, values, decoded);
 }
 
-test "delta binary packed encode simple sequence" {
-    const allocator = std.testing.allocator;
-
-    const values = [_]i32{ 1, 2, 3, 4, 5 };
-    const encoded = try encodeInt32(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoder = @import("delta_binary_packed.zig");
-    const decoded = try decoder.decodeInt32(allocator, encoded, 1 << 20);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqual(@as(usize, 5), decoded.len);
-    try std.testing.expectEqualSlices(i32, &values, decoded);
-}
-
-test "delta binary packed encode with negative deltas" {
-    const allocator = std.testing.allocator;
-
-    const values = [_]i32{ 100, 90, 80, 70, 60 };
-    const encoded = try encodeInt32(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoder = @import("delta_binary_packed.zig");
-    const decoded = try decoder.decodeInt32(allocator, encoded, 1 << 20);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(i32, &values, decoded);
-}
-
-test "delta binary packed encode i64" {
-    const allocator = std.testing.allocator;
-
-    const values = [_]i64{ 1000000000000, 1000000000001, 1000000000002 };
-    const encoded = try encodeInt64(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoder = @import("delta_binary_packed.zig");
-    const decoded = try decoder.decodeInt64(allocator, encoded, 1 << 20);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(i64, &values, decoded);
-}
-
-test "delta binary packed encode large sequence" {
-    const allocator = std.testing.allocator;
-
-    // Create 200 values (more than one block of 128)
-    var values: [200]i32 = undefined;
-    for (&values, 0..) |*v, i| {
-        v.* = safe.castTo(i32, i * 10) catch unreachable; // i < 200, so i * 10 <= 1990, fits i32
+test "delta binary packed round-trips" {
+    // 200 values take two blocks, the second with a mini-block that is not full.
+    var ramp: [200]i32 = undefined;
+    for (&ramp, 0..) |*v, i| v.* = @intCast(i * 10);
+    for ([_][]const i32{ &.{}, &.{42}, &.{ 0, 100, 50, 200, -50, 300, 0, 1 }, &ramp }) |values| {
+        try expectRoundTrip(i32, values);
     }
-
-    const encoded = try encodeInt32(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoder = @import("delta_binary_packed.zig");
-    const decoded = try decoder.decodeInt32(allocator, encoded, 1 << 20);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(i32, &values, decoded);
-}
-
-test "delta binary packed encode mixed deltas" {
-    const allocator = std.testing.allocator;
-
-    const values = [_]i32{ 0, 100, 50, 200, -50, 300, 0, 1 };
-    const encoded = try encodeInt32(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoder = @import("delta_binary_packed.zig");
-    const decoded = try decoder.decodeInt32(allocator, encoded, 1 << 20);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(i32, &values, decoded);
+    try expectRoundTrip(i64, &.{ 1000000000000, 1000000000001, 1000000000002 });
 }
 
 test "bit width calculation" {

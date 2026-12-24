@@ -193,174 +193,47 @@ pub fn encodeBooleans(allocator: std.mem.Allocator, values: []const bool) ![]u8 
 }
 
 // Tests
-test "encode RLE simple run" {
+test "hybrid runs round-trip" {
     const allocator = std.testing.allocator;
     const rle = @import("rle.zig");
 
-    // Encode 5 repeated values of 3
-    const values = [_]u32{ 3, 3, 3, 3, 3 };
-    const encoded = try encode(allocator, &values, 8);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoded = try rle.decode(allocator, encoded, 8, 5);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(u32, &values, decoded);
+    const cases = [_]struct { values: []const u32, width: u5 }{
+        .{ .values = &.{ 3, 3, 3, 3, 3 }, .width = 8 },
+        .{ .values = &.{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2 }, .width = 8 },
+        // Too short for repeated runs: bit-packed.
+        .{ .values = &.{ 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }, .width = 1 },
+    };
+    for (cases) |case| {
+        const encoded = try encode(allocator, case.values, case.width);
+        defer allocator.free(encoded);
+        const decoded = try rle.decode(allocator, encoded, case.width, case.values.len);
+        defer allocator.free(decoded);
+        try std.testing.expectEqualSlices(u32, case.values, decoded);
+    }
 }
 
-test "encode RLE mixed values" {
+test "levels and booleans with a length prefix" {
     const allocator = std.testing.allocator;
     const rle = @import("rle.zig");
 
-    // Mix of values
-    const values = [_]u32{ 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2 };
-    const encoded = try encode(allocator, &values, 8);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoded = try rle.decode(allocator, encoded, 8, 16);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(u32, &values, decoded);
-}
-
-test "encode definition levels" {
-    const allocator = std.testing.allocator;
-    const rle = @import("rle.zig");
-
-    // Mix of defined and null values
-    const is_defined = [_]bool{ true, true, true, false, true };
-    const encoded = try encodeDefLevels(allocator, &is_defined);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoded = try rle.decodeDefLevels(allocator, encoded, 1, 5);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(bool, &is_defined, decoded);
-}
-
-test "encode definition levels with length prefix" {
-    const allocator = std.testing.allocator;
-    const rle = @import("rle.zig");
-
-    const is_defined = [_]bool{ true, false, true };
-    const encoded = try encodeDefLevelsWithLength(allocator, &is_defined);
-    defer allocator.free(encoded);
-
-    // First 4 bytes are length
-    const len = std.mem.readInt(u32, encoded[0..4], .little);
-    try std.testing.expect(len > 0);
-    try std.testing.expectEqual(len + 4, encoded.len);
-
-    // Decode the RLE portion
-    const decoded = try rle.decodeDefLevels(allocator, encoded[4..], 1, 3);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(bool, &is_defined, decoded);
-}
-
-test "encode bit-packed values" {
-    const allocator = std.testing.allocator;
-    const rle = @import("rle.zig");
-
-    // Values that don't repeat enough for RLE
-    const values = [_]u32{ 0, 1, 0, 1, 0, 1, 0, 1 };
-    const encoded = try encode(allocator, &values, 1);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoded = try rle.decode(allocator, encoded, 1, 8);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(u32, &values, decoded);
-}
-
-test "encode levels with max_level > 1" {
-    const allocator = std.testing.allocator;
-    const rle = @import("rle.zig");
-
-    // Definition levels for nested type: 0 = null list, 1 = empty list, 2 = element present
-    const levels = [_]u32{ 2, 2, 1, 0, 2, 2, 2 };
-    const max_level: u8 = 2;
-    const encoded = try encodeLevels(allocator, &levels, max_level);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const bit_width = computeBitWidth(max_level);
-    const decoded = try rle.decode(allocator, encoded, bit_width, 7);
-    defer allocator.free(decoded);
-
-    try std.testing.expectEqualSlices(u32, &levels, decoded);
-}
-
-test "encode levels with length prefix" {
-    const allocator = std.testing.allocator;
-    const rle = @import("rle.zig");
-
+    // Definition levels of a nested type, with max_level > 1
     const levels = [_]u32{ 3, 3, 2, 1, 0, 3 };
-    const max_level: u8 = 3;
-    const encoded = try encodeLevelsWithLength(allocator, &levels, max_level);
+    const encoded = try encodeLevelsWithLength(allocator, &levels, 3);
     defer allocator.free(encoded);
-
-    // First 4 bytes are length
-    const len = std.mem.readInt(u32, encoded[0..4], .little);
-    try std.testing.expect(len > 0);
-    try std.testing.expectEqual(len + 4, encoded.len);
-
-    // Decode the RLE portion
-    const bit_width = computeBitWidth(max_level);
-    const decoded = try rle.decode(allocator, encoded[4..], bit_width, 6);
+    try std.testing.expectEqual(encoded.len - 4, std.mem.readInt(u32, encoded[0..4], .little));
+    const decoded = try rle.decode(allocator, encoded[4..], computeBitWidth(3), levels.len);
     defer allocator.free(decoded);
-
     try std.testing.expectEqualSlices(u32, &levels, decoded);
-}
 
-test "encode booleans" {
-    const allocator = std.testing.allocator;
-    const rle = @import("rle.zig");
-
-    // Mix of true/false values
-    const values = [_]bool{ true, true, true, false, false, true };
-    const encoded = try encodeBooleans(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoded = try rle.decode(allocator, encoded[4..], 1, 6);
-    defer allocator.free(decoded);
-
-    // Check decoded values match originals
-    try std.testing.expectEqual(@as(u32, 1), decoded[0]);
-    try std.testing.expectEqual(@as(u32, 1), decoded[1]);
-    try std.testing.expectEqual(@as(u32, 1), decoded[2]);
-    try std.testing.expectEqual(@as(u32, 0), decoded[3]);
-    try std.testing.expectEqual(@as(u32, 0), decoded[4]);
-    try std.testing.expectEqual(@as(u32, 1), decoded[5]);
-}
-
-test "encode booleans with runs" {
-    const allocator = std.testing.allocator;
-    const rle = @import("rle.zig");
-
-    // 10 trues followed by 10 falses - should use RLE efficiently
-    var values: [20]bool = undefined;
-    for (0..10) |i| values[i] = true;
-    for (10..20) |i| values[i] = false;
-
-    const encoded = try encodeBooleans(allocator, &values);
-    defer allocator.free(encoded);
-
-    // Decode and verify
-    const decoded = try rle.decode(allocator, encoded[4..], 1, 20);
-    defer allocator.free(decoded);
-
-    for (0..10) |i| {
-        try std.testing.expectEqual(@as(u32, 1), decoded[i]);
-    }
-    for (10..20) |i| {
-        try std.testing.expectEqual(@as(u32, 0), decoded[i]);
-    }
+    // Runs of trues and falses, then mixed values
+    var values: [26]bool = undefined;
+    for (&values, 0..) |*v, i| v.* = i < 10 or (i >= 20 and i % 2 == 0);
+    const booleans = try encodeBooleans(allocator, &values);
+    defer allocator.free(booleans);
+    try std.testing.expectEqual(booleans.len - 4, std.mem.readInt(u32, booleans[0..4], .little));
+    const defined = try rle.decodeDefLevels(allocator, booleans[4..], 1, values.len);
+    defer allocator.free(defined);
+    try std.testing.expectEqualSlices(bool, &values, defined);
 }
 
 test "runs of width 0 keep their headers" {

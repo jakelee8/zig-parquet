@@ -264,45 +264,18 @@ pub const GeospatialStatistics = struct {
 // Tests
 // =============================================================================
 
-test "Statistics decode i32" {
-    var stats = Statistics{};
-    // Encode 42 as little-endian i32
-    const bytes = [_]u8{ 42, 0, 0, 0 };
-    stats.min_value = &bytes;
-    stats.max_value = &bytes;
+test "Statistics decodes its bytes, and prefers min_value over min" {
+    var i64_bytes: [8]u8 = undefined;
+    std.mem.writeInt(i64, &i64_bytes, 1000000, .little);
+    var f64_bytes: [8]u8 = undefined;
+    std.mem.writeInt(u64, &f64_bytes, @bitCast(@as(f64, 3.14)), .little);
 
-    try std.testing.expectEqual(@as(i32, 42), stats.minAsI32().?);
-    try std.testing.expectEqual(@as(i32, 42), stats.maxAsI32().?);
-}
+    const i32_stats: Statistics = .{ .min = &.{ 10, 0, 0, 0 }, .min_value = &.{ 20, 0, 0, 0 }, .max_value = &.{ 42, 0, 0, 0 } };
+    try std.testing.expectEqual(@as(i32, 20), i32_stats.minAsI32().?);
+    try std.testing.expectEqual(@as(i32, 42), i32_stats.maxAsI32().?);
 
-test "Statistics decode i64" {
-    var stats = Statistics{};
-    // Encode 1000000 as little-endian i64
-    var bytes: [8]u8 = undefined;
-    std.mem.writeInt(i64, &bytes, 1000000, .little);
-    stats.min_value = &bytes;
-
-    try std.testing.expectEqual(@as(i64, 1000000), stats.minAsI64().?);
-}
-
-test "Statistics decode f64" {
-    var stats = Statistics{};
-    // Encode 3.14 as little-endian f64
-    var bytes: [8]u8 = undefined;
-    const bits: u64 = @bitCast(@as(f64, 3.14));
-    std.mem.writeInt(u64, &bytes, bits, .little);
-    stats.min_value = &bytes;
-
-    try std.testing.expectApproxEqAbs(@as(f64, 3.14), stats.minAsF64().?, 0.001);
-}
-
-test "Statistics prefers min_value over min" {
-    var stats = Statistics{};
-    const old_bytes = [_]u8{ 10, 0, 0, 0 }; // 10 as i32
-    const new_bytes = [_]u8{ 20, 0, 0, 0 }; // 20 as i32
-    stats.min = &old_bytes; // deprecated
-    stats.min_value = &new_bytes; // current
-
-    // Should use min_value (20), not min (10)
-    try std.testing.expectEqual(@as(i32, 20), stats.minAsI32().?);
+    const i64_stats: Statistics = .{ .min_value = &i64_bytes };
+    try std.testing.expectEqual(@as(i64, 1000000), i64_stats.minAsI64().?);
+    const f64_stats: Statistics = .{ .min_value = &f64_bytes };
+    try std.testing.expectEqual(@as(f64, 3.14), f64_stats.minAsF64().?);
 }

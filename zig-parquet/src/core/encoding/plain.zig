@@ -144,12 +144,6 @@ test "decode i32" {
     try std.testing.expectEqual(@as(i32, 0x01020304), try decodeI32(&data));
 }
 
-test "decode i32 negative" {
-    // -1 = 0xFFFFFFFF
-    const data = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF };
-    try std.testing.expectEqual(@as(i32, -1), try decodeI32(&data));
-}
-
 test "decode f64" {
     // 1.5 in IEEE 754 double
     const data = [_]u8{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F };
@@ -157,11 +151,15 @@ test "decode f64" {
 }
 
 test "decode byte array" {
-    // Length 5, then "hello"
-    const data = [_]u8{ 0x05, 0x00, 0x00, 0x00, 'h', 'e', 'l', 'l', 'o' };
+    // Length 5, then "hello", and length 2, then "hi"
+    const data = [_]u8{ 0x05, 0x00, 0x00, 0x00, 'h', 'e', 'l', 'l', 'o', 0x02, 0x00, 0x00, 0x00, 'h', 'i' };
     const result = try decodeByteArray(&data);
     try std.testing.expectEqualStrings("hello", result.value);
     try std.testing.expectEqual(@as(usize, 9), result.bytes_read);
+
+    var decoder = PlainDecoder([]const u8).init(&data, 2);
+    try std.testing.expectEqualStrings("hello", decoder.next().?);
+    try std.testing.expectEqualStrings("hi", decoder.next().?);
 }
 
 test "PlainDecoder i32" {

@@ -70,33 +70,14 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     return dst;
 }
 
-test "zstd round-trip" {
+test "zstd round-trips" {
     const allocator = std.testing.allocator;
+    for ([_][]const u8{ "", "Hello, World! This is a test of zstd compression." }) |original| {
+        const compressed = try compress(allocator, original);
+        defer allocator.free(compressed);
 
-    const original = "Hello, World! This is a test of zstd compression.";
-
-    // Compress
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    // Decompress
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    // Verify
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "zstd compress empty data" {
-    const allocator = std.testing.allocator;
-
-    const original = "";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
+        const decompressed = try decompress(allocator, compressed, original.len);
+        defer allocator.free(decompressed);
+        try std.testing.expectEqualStrings(original, decompressed);
+    }
 }

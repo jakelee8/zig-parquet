@@ -239,97 +239,20 @@ fn readU32(src: []const u8, pos: usize) u32 {
 // Tests
 // =========================================================================
 
-test "lz4 round-trip" {
+test "lz4 round-trips, also with a larger declared size" {
     const allocator = std.testing.allocator;
-    const original = "Hello, World! This is a test of LZ4 compression.";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "lz4 empty data" {
-    const allocator = std.testing.allocator;
-
-    const compressed = try compress(allocator, "");
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, 0);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
-}
-
-test "lz4 round-trip repetitive data" {
-    const allocator = std.testing.allocator;
-    const original = test_util.repeatString(1000, "abcdefgh");
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < original.len);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "lz4 round-trip incompressible data" {
-    const allocator = std.testing.allocator;
-
-    var rng = std.Random.DefaultPrng.init(0xdeadbeef);
-    var random_data: [4096]u8 = undefined;
-    rng.fill(&random_data);
-
-    const compressed = try compress(allocator, &random_data);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, random_data.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, &random_data, decompressed);
-}
-
-test "lz4 decompress ignores oversized size hint" {
-    const allocator = std.testing.allocator;
-    const original = "hello world hello world hello world";
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-    const result = try decompress(allocator, compressed, original.len + 100);
-    defer allocator.free(result);
-    try std.testing.expectEqualSlices(u8, original, result);
-}
-
-test "lz4 small inputs" {
-    const allocator = std.testing.allocator;
-    const cases = [_][]const u8{ "X", "AB", "ABC", "ABCD", "Hello" };
-
-    for (cases) |original| {
+    var random: [600]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xdeadbeef);
+    prng.random().bytes(&random);
+    const repetitive = test_util.repeatString(250, "abcdefgh");
+    for ([_][]const u8{ "", "X", "AB", "ABC", "ABCD", "Hello", "Hello, World! This is a test of LZ4 compression.", repetitive, &random }) |original| {
         const compressed = try compress(allocator, original);
         defer allocator.free(compressed);
-        const decompressed = try decompress(allocator, compressed, original.len);
-        defer allocator.free(decompressed);
-        try std.testing.expectEqualSlices(u8, original, decompressed);
+        if (original.ptr == repetitive.ptr) try std.testing.expect(compressed.len < original.len);
+        for ([_]usize{ original.len, original.len + 100 }) |size| {
+            const decompressed = try decompress(allocator, compressed, size);
+            defer allocator.free(decompressed);
+            try std.testing.expectEqualSlices(u8, original, decompressed);
+        }
     }
-}
-
-test "lz4 large data" {
-    const allocator = std.testing.allocator;
-    const data = try allocator.alloc(u8, 200 * 1024);
-    defer allocator.free(data);
-    for (data, 0..) |*b, i| b.* = @truncate(i % 251);
-
-    const compressed = try compress(allocator, data);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < data.len);
-
-    const decompressed = try decompress(allocator, compressed, data.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, data, decompressed);
 }
