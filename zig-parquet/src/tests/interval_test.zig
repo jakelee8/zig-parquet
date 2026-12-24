@@ -43,10 +43,11 @@ test "round-trip INTERVAL with Writer/Reader API" {
 
 test "round-trip nullable INTERVAL with DynamicWriter/DynamicReader API" {
     const values = [_]?*const [12]u8{
-    &Interval.fromMonths(6).toBytes(),
-    null,
-    &Interval.fromSeconds(90).toBytes(),
+        &Interval.fromMonths(6).toBytes(),
+        null,
+        &Interval.fromSeconds(90).toBytes(),
     };
+
     var tmp = try helpers.TmpFile.create();
     defer tmp.deinit();
     {

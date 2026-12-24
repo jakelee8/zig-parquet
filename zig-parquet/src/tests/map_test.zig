@@ -106,7 +106,7 @@ test "write and read map with null and empty maps" {
     });
 }
 
-test "write and read large map column (multi-page accumulator test)" {
+test "write and read large map column" {
     // 0 to 10 entries in a row, about 500 in the column.
     const allocator = std.testing.allocator;
 

@@ -381,12 +381,19 @@ test "round-trip list of structs with UUID field (DynamicWriter)" {
     try writer.addColumnNested("entries", list_node, .{});
     try writer.begin();
 
-    for (lists) |list| {
-        try writer.beginList(0);
-        for (list.list_val) |element| try writer.appendNestedValue(0, element);
-        try writer.endList(0);
-        try writer.addRow();
+    // Row 0 builds its structs field by field, row 1 appends a whole value.
+    try writer.beginList(0);
+    for (lists[0].list_val) |element| {
+        try writer.beginStruct(0);
+        for (element.struct_val, 0..) |field, i| try writer.setStructField(0, i, field.value);
+        try writer.endStruct(0);
     }
+    try writer.endList(0);
+    try writer.addRow();
+    try writer.beginList(0);
+    try writer.appendNestedValue(0, entry42);
+    try writer.endList(0);
+    try writer.addRow();
 
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();

@@ -203,10 +203,6 @@ const Nested = struct {
         helpers.freeRows(self.rows);
         self.written.deinit();
     }
-
-    fn value(self: Nested, row: usize) Value {
-        return self.rows[row].values[0];
-    }
 };
 
 /// Writes `values` to one column of `node`, and expects one row per value.
