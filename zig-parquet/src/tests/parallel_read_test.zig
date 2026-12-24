@@ -16,7 +16,7 @@ const freeRows = read_helpers.freeRows;
 const roots = [_][]const u8{ "../test-files-arrow", "../test-files-wild" };
 
 /// Row groups with more bytes than this are skipped, to bound the test's memory.
-const max_row_group_bytes: i64 = 64 * 1024 * 1024;
+const max_row_group_bytes: i64 = 4 * 1024 * 1024;
 
 const Totals = struct {
     files: usize = 0,

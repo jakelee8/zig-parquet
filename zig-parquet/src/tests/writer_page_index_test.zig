@@ -9,6 +9,7 @@ const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
+const freeRows = @import("read_helpers.zig").freeRows;
 const format = parquet.format;
 const page_filter = parquet.page_filter;
 const Value = parquet.Value;
@@ -59,9 +60,9 @@ fn expectRowsEqual(want: []const Row, got: []const Row) !void {
 /// `expected` (row ranges, ascending).
 fn expectFilteredRows(reader: *parquet.DynamicReader, filters: []const parquet.ColumnFilter, expected: []const RowRange) !void {
     const all = try reader.readAllRows(0);
-    defer helpers.freeRows(all);
+    defer freeRows(std.testing.allocator, all);
     const rows = try reader.readRowsFiltered(0, filters);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     var count: usize = 0;
     for (expected) |r| count += @intCast(r.last - r.first);
@@ -136,14 +137,14 @@ fn expectPagedMatchesSingle(allocator: std.mem.Allocator, single: []const u8, pa
     defer single_reader.deinit();
     try expectNoPageIndex(&single_reader);
     const want = try single_reader.readAllRows(0);
-    defer helpers.freeRows(want);
+    defer freeRows(std.testing.allocator, want);
     try std.testing.expectEqual(num_rows, want.len);
 
     var reader = try parquet.openBufferDynamic(allocator, paged, .{});
     defer reader.deinit();
     try expectWriterPages(allocator, &reader);
     const got = try reader.readAllRows(0);
-    defer helpers.freeRows(got);
+    defer freeRows(std.testing.allocator, got);
     try expectRowsEqual(want, got);
 
     for (0..reader.metadata.row_groups[0].columns.len) |c| {
@@ -290,7 +291,7 @@ test "writer page index: typed Writer rows match the values written" {
     var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     // Row 11: big 11000, flag null, name "n11", values [110, null, 112], tags ["t11_0", "t11_1"],
     // s {a 11000, b "b000"}, m {"k11_0": 110, "k11_1": 111, "k11_2": null}.
@@ -343,7 +344,7 @@ test "writer page index: typed Writer writes levels that match required list, st
     defer written.deinit();
     try expectWriterPages(allocator, &written.reader);
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     try expectValueEqual(.{ .list_val = &.{ .{ .int32_val = 1 }, .{ .int32_val = 2 } } }, rows[0].values[0]);
     try expectValueEqual(.{ .list_val = &.{} }, rows[1].values[0]);
@@ -580,7 +581,7 @@ fn expectDefaultPages(bytes: []const u8) !void {
     // Reading through the page index checks that each page holds the rows it names.
     const ranges: []const RowRange = &.{.{ .first = 0, .last = paged_rows }};
     const rows = try reader.readRowsFiltered(0, &.{rangesFilter(2, &ranges)});
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
     try std.testing.expectEqual(paged_rows, rows.len);
     var buf: [24]u8 = undefined;
     for (rows, 0..) |row, i| {

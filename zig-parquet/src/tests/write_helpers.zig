@@ -7,6 +7,7 @@
 const std = @import("std");
 const parquet = @import("../lib.zig");
 
+const freeRows = @import("read_helpers.zig").freeRows;
 const io = std.testing.io;
 const Value = parquet.Value;
 
@@ -16,12 +17,6 @@ pub fn int(v: i32) Value {
 
 pub fn text(v: []const u8) Value {
     return .{ .bytes_val = v };
-}
-
-/// Frees rows that a reader opened with `std.testing.allocator` returned.
-pub fn freeRows(rows: []parquet.Row) void {
-    for (rows) |row| row.deinit();
-    std.testing.allocator.free(rows);
 }
 
 /// A file in a temporary directory of its own.
@@ -156,6 +151,6 @@ pub fn expectColumn(rows: []const parquet.Row, column: usize, expected: anytype)
 /// Expects row group 0 of `reader` to hold the columns in `data`.
 pub fn expectColumns(reader: *parquet.DynamicReader, data: anytype) !void {
     const rows = try reader.readAllRows(0);
-    defer freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
     inline for (data, 0..) |values, column| try expectColumn(rows, column, values);
 }

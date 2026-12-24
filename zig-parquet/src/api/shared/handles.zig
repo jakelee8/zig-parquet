@@ -426,8 +426,6 @@ pub const RowWriterHandle = struct {
     }
 
     // -- Delegated methods --
-    // Only the tests of the C ABI use `setInt32`, `beginList`, `endList`, `beginStruct`,
-    // `setStructField`, `endStruct` and `appendNestedValue`: the entry points call `writer`.
 
     pub fn addColumn(self: *RowWriterHandle, name: [*:0]const u8, info: TypeInfo) !void {
         try self.writer.addColumn(std.mem.sliceTo(name, 0), info, .{});
@@ -439,34 +437,6 @@ pub const RowWriterHandle = struct {
 
     pub fn begin(self: *RowWriterHandle) !void {
         try self.writer.begin();
-    }
-
-    pub fn setInt32(self: *RowWriterHandle, col: usize, val: i32) !void {
-        try self.writer.setInt32(col, val);
-    }
-
-    pub fn beginList(self: *RowWriterHandle, col: usize) !void {
-        try self.writer.beginList(col);
-    }
-
-    pub fn endList(self: *RowWriterHandle, col: usize) !void {
-        try self.writer.endList(col);
-    }
-
-    pub fn beginStruct(self: *RowWriterHandle, col: usize) !void {
-        try self.writer.beginStruct(col);
-    }
-
-    pub fn setStructField(self: *RowWriterHandle, col: usize, field_idx: usize, val: Value) !void {
-        try self.writer.setStructField(col, field_idx, val);
-    }
-
-    pub fn endStruct(self: *RowWriterHandle, col: usize) !void {
-        try self.writer.endStruct(col);
-    }
-
-    pub fn appendNestedValue(self: *RowWriterHandle, col: usize, val: Value) !void {
-        try self.writer.appendNestedValue(col, val);
     }
 
     pub fn addRow(self: *RowWriterHandle) !void {

@@ -4,6 +4,7 @@
 const std = @import("std");
 const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
+const freeRows = @import("read_helpers.zig").freeRows;
 const Optional = parquet.Optional;
 const ColumnDef = parquet.ColumnDef;
 const SchemaNode = parquet.SchemaNode;
@@ -31,7 +32,7 @@ test "a ColumnDef with two flags has the shape of the first, and other write cal
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
     try testing.expectEqual(7, rows[0].getColumn(0).?.asList().?[0].asInt32().?);
     try testing.expect(rows[0].getColumn(1).?.isNull());
 }
@@ -148,7 +149,7 @@ test "64 maps in each other's values are written and read back" {
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
     var read = rows[0].getColumn(0).?;
     for (0..64) |_| read = read.map_val[0].value;
     try testing.expectEqual(7, read.asInt32().?);
@@ -166,7 +167,7 @@ test "an optional node inside an optional node adds no level" {
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
     const items = rows[0].getColumn(0).?.asList().?;
     try testing.expectEqual(2, items.len);
     try testing.expectEqual(7, items[0].asInt32().?);
@@ -185,7 +186,7 @@ test "writeNestedColumn refuses a wrong container, and writes a column of no row
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
     try testing.expectEqual(0, rows.len);
 }
 
@@ -224,7 +225,7 @@ fn expectNestedRows(writer: *parquet.DynamicWriter, count: usize) !void {
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
     try testing.expectEqual(count, rows.len);
     for (rows, 0..) |row, i| {
         try testing.expectEqual(@as(i32, @intCast(i)), row.getColumn(0).?.asInt32().?);

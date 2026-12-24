@@ -6,6 +6,7 @@ const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
+const freeRows = @import("read_helpers.zig").freeRows;
 
 const Value = parquet.Value;
 const int = helpers.int;
@@ -151,7 +152,7 @@ test "write and read large map column" {
     defer reader.deinit();
 
     const rows = try reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 100), rows.len);
     for (rows, 0..) |row, row_idx| {

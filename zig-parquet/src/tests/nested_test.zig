@@ -189,6 +189,7 @@ test "split empty list" {
 
 const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
+const freeRows = @import("read_helpers.zig").freeRows;
 const ColumnDef = parquet.ColumnDef;
 
 const int = helpers.int;
@@ -200,7 +201,7 @@ const Nested = struct {
     rows: []parquet.Row,
 
     fn deinit(self: *Nested) void {
-        helpers.freeRows(self.rows);
+        freeRows(std.testing.allocator, self.rows);
         self.written.deinit();
     }
 };
@@ -214,7 +215,7 @@ fn writeAndRead(node: *const SchemaNode, values: []const Value) !Nested {
     var written = try helpers.closeAndOpen(&writer);
     errdefer written.deinit();
     const rows = try written.reader.readAllRows(0);
-    errdefer helpers.freeRows(rows);
+    errdefer freeRows(std.testing.allocator, rows);
     try std.testing.expectEqual(values.len, rows.len);
     return .{ .written = written, .rows = rows };
 }

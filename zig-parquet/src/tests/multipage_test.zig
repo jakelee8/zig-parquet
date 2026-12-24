@@ -7,6 +7,7 @@
 const std = @import("std");
 const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
+const freeRows = @import("read_helpers.zig").freeRows;
 const DynamicWriter = parquet.DynamicWriter;
 const DynamicReader = parquet.DynamicReader;
 const TypeInfo = parquet.TypeInfo;
@@ -39,7 +40,7 @@ const Read = struct {
     rows: []Row,
 
     fn deinit(self: *Read) void {
-        helpers.freeRows(self.rows);
+        freeRows(std.testing.allocator, self.rows);
         self.written.deinit();
     }
 };
@@ -50,7 +51,7 @@ fn closeAndReadAll(writer: *DynamicWriter, count: usize) !Read {
     errdefer written.deinit();
     try std.testing.expectEqual(@as(i64, @intCast(count)), written.reader.getTotalNumRows());
     const rows = try readAllRowsAllGroups(&written.reader);
-    errdefer helpers.freeRows(rows);
+    errdefer freeRows(std.testing.allocator, rows);
     try std.testing.expectEqual(count, rows.len);
     for (rows, 0..) |row, i| {
         const number = row.getColumn(0).?;

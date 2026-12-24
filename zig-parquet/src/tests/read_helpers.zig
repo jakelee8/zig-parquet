@@ -3,6 +3,7 @@
 const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
+const closeAndOpen = @import("write_helpers.zig").closeAndOpen;
 
 /// A `DynamicReader` with `std.testing.allocator` over a file at a path, open until `deinit`.
 pub const TestFile = struct {
@@ -37,13 +38,10 @@ pub const Written = struct {
     rows: []parquet.Row,
 
     pub fn close(writer: anytype) !Written {
-        const allocator = std.testing.allocator;
-        try writer.close();
-        const bytes = try writer.toOwnedSlice();
-        errdefer allocator.free(bytes);
-        var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-        errdefer reader.deinit();
-        return .{ .bytes = bytes, .reader = reader, .rows = try reader.readAllRows(0) };
+        var file = try closeAndOpen(writer);
+        errdefer file.deinit();
+        const rows = try file.reader.readAllRows(0);
+        return .{ .bytes = file.bytes, .reader = file.reader, .rows = rows };
     }
 
     pub fn deinit(self: *Written) void {

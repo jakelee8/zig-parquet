@@ -7,6 +7,7 @@ const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const build_options = @import("build_options");
 const helpers = @import("write_helpers.zig");
+const freeRows = @import("read_helpers.zig").freeRows;
 const Value = parquet.Value;
 const DynRow = parquet.Row;
 const TypeInfo = parquet.TypeInfo;
@@ -346,7 +347,7 @@ test "round-trip list of UUIDs (DynamicWriter)" {
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     try helpers.expectValue(Value{ .list_val = &.{ .{ .bytes_val = &uuid_low }, .{ .bytes_val = &uuid_high } } }, rows[0].getColumn(0).?);
@@ -398,7 +399,7 @@ test "round-trip list of structs with UUID field (DynamicWriter)" {
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
     try helpers.expectColumn(rows, 0, &lists);
 }
 
@@ -467,7 +468,7 @@ test "round-trip map<string, i32> (DynamicWriter)" {
     defer written.deinit();
 
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -546,7 +547,7 @@ test "round-trip map<i32, i64> (DynamicWriter)" {
     defer written.deinit();
 
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 
@@ -600,7 +601,7 @@ test "round-trip struct with bool and f32 fields (DynamicWriter)" {
     defer written.deinit();
 
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
 
@@ -801,7 +802,7 @@ test "round-trip optional list of i32 (DynamicWriter)" {
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     const list0 = rows[0].getColumn(0).?.asList().?;
@@ -843,7 +844,7 @@ test "round-trip optional nested list (DynamicWriter)" {
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     const outer0 = rows[0].getColumn(0).?.asList().?;
@@ -892,7 +893,7 @@ test "path properties with list column (items.list.element)" {
 
     // Verify data roundtrips correctly
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     const list0 = rows[0].getColumn(0).?.asList().?;
@@ -948,7 +949,7 @@ test "path properties override column-level properties" {
 
     // Verify data roundtrips
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqual(@as(?i32, 1), rows[0].getColumn(0).?.asInt32());
@@ -991,7 +992,7 @@ test "path properties with non-matching path are silently ignored" {
     try std.testing.expectEqual(parquet.CompressionCodec.uncompressed, rg.columns[1].meta_data.?.codec);
 
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqual(@as(?i32, 1), rows[0].getColumn(0).?.asInt32());
@@ -1037,7 +1038,7 @@ test "per-leaf compression verified in file metadata" {
     try std.testing.expectEqual(parquet.CompressionCodec.zstd, rg.columns[2].meta_data.?.codec);
 
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expectEqual(@as(?i32, 1), rows[0].getColumn(0).?.asInt32());
@@ -1100,7 +1101,7 @@ test "nested struct leaf with dictionary encoding via path properties" {
 
     // Verify data roundtrips
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     try std.testing.expectEqualStrings("NYC", rows[0].getColumn(1).?.asStruct().?[0].value.asBytes().?);
@@ -1153,7 +1154,7 @@ test "nested struct int leaf with delta encoding via path properties" {
     try std.testing.expect(has_delta);
 
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     const s0 = rows[0].getColumn(0).?.asStruct().?;
@@ -1206,7 +1207,7 @@ test "nested list byte_array with dictionary encoding (default)" {
     try std.testing.expect(has_rle_dict);
 
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
 
@@ -1455,7 +1456,7 @@ test "readRowsProjected reads subset of flat columns" {
 
     // Project columns 1 (name) and 2 (score)
     const rows = try written.reader.readRowsProjected(0, &.{ 1, 2 });
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     // Each row should have exactly 2 values (dense packing)
@@ -1536,7 +1537,7 @@ test "readRowsProjected with nested struct columns" {
 
     // Project columns 0 (id) and 1 (address struct), skip column 2 (note)
     const rows = try written.reader.readRowsProjected(0, &.{ 0, 1 });
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expectEqual(@as(usize, 2), rows[0].columnCount());
@@ -1795,7 +1796,7 @@ test "round-trip required columns (DynamicWriter)" {
     try std.testing.expectEqual(format.RepetitionType.optional, written.reader.metadata.schema[3].repetition_type.?);
 
     const rows = try written.reader.readAllRows(0);
-    defer helpers.freeRows(rows);
+    defer freeRows(std.testing.allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 
@@ -1852,4 +1853,25 @@ test "round-trip all-null optional UUID column with dictionary encoding (Dynamic
     var written = try helpers.closeAndOpen(&writer);
     defer written.deinit();
     try helpers.expectColumns(&written.reader, .{&values});
+}
+
+test "round-trip mixed compression (zstd and uncompressed)" {
+    if (!build_options.supports_zstd) return;
+    const columns = [_]parquet.ColumnDef{
+        .{ .name = "compressed_col", .type_ = .int64, .optional = false, .codec = .zstd },
+        .{ .name = "uncompressed_col", .type_ = .int32, .optional = false, .codec = .uncompressed },
+    };
+    const data = .{ &[_]i64{ 100, 200, 300 }, &[_]i32{ 1, 2, 3 } };
+
+    var tmp = try helpers.TmpFile.create();
+    defer tmp.deinit();
+    try tmp.writeColumns(&columns, data);
+
+    var reader = try tmp.openReader();
+    defer reader.deinit();
+    try std.testing.expectEqual(@as(i64, 3), reader.metadata.num_rows);
+    for (columns, reader.metadata.row_groups[0].columns) |column, chunk| {
+        try std.testing.expectEqual(column.codec, chunk.meta_data.?.codec);
+    }
+    try helpers.expectColumns(&reader, data);
 }
