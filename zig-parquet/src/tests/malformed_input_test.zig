@@ -122,6 +122,11 @@ test "row reader rejects a root that claims more columns than the schema holds" 
             .created_by = null,
         });
         defer testing.allocator.free(bytes);
+        // Refused before the claimed count sizes an allocation.
+        var limited: LimitedAllocator = .{ .limit = 1024 * 1024 };
+        try testing.expectError(error.InvalidSchema, format.topLevelIndices(smallAllocator(&limited), &schema));
+        try testing.expect(!limited.exceeded);
+
         var handle: ?*anyopaque = null;
         try testing.expect(row_reader.zp_row_reader_open_memory(bytes.ptr, bytes.len, &handle) != parquet.c_api.err.ZP_OK);
         try testing.expect(handle == null);
@@ -193,6 +198,33 @@ test "the values of a row read are limited over all its columns" {
             // Fewer columns stay below the limit.
             freeRows(testing.allocator, try reader.readRowsProjected(0, &.{ 0, 1 }));
         }
+    }
+}
+
+test "a row group whose columns do not hold its row count is not read as empty" {
+    const bytes = try twoColumnFile(10);
+    defer testing.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rg = &reader.metadata.row_groups[0];
+    const chunks = rg.columns;
+
+    rg.num_rows = 0;
+    try testing.expectError(error.InvalidRowCount, reader.readAllRows(0));
+    try testing.expectError(error.InvalidRowCount, reader.readRowsProjected(0, &.{1}));
+    try testing.expectError(error.InvalidRowCount, reader.readRowsProjected(0, &.{}));
+    try testing.expectError(error.InvalidRowCount, reader.readRowsFiltered(0, &.{}));
+    var rows = reader.rowIterator();
+    defer rows.deinit();
+    try testing.expectError(error.InvalidRowCount, rows.next());
+
+    // A row group without the chunks of its columns.
+    rg.columns = &.{};
+    defer rg.columns = chunks;
+    for ([_]i64{ 0, 10 }) |num_rows| {
+        rg.num_rows = num_rows;
+        try testing.expectError(error.InvalidArgument, reader.readAllRows(0));
+        try testing.expectError(error.InvalidArgument, reader.readRowsFiltered(0, &.{}));
     }
 }
 
@@ -408,6 +440,179 @@ test "decoded entries are limited, whatever the size of the page" {
     }
 }
 
+test "delta strings past the decoded size limit are not allocated" {
+    // 1000 strings that each repeat the whole of the one before: 10 MB from some 10 KB.
+    const value: [10_000]u8 = @splat('x');
+    var values: [1000][]const u8 = undefined;
+    @memset(&values, &value);
+    const body = try parquet.internals.encoding.delta_byte_array_encoder.encode(testing.allocator, &values);
+    defer testing.allocator.free(body);
+    const page = try onePage(body, body.len, values.len, .delta_byte_array);
+    defer testing.allocator.free(page);
+
+    var path = [_][]const u8{"s"};
+    var counting = testing.FailingAllocator.init(testing.allocator, .{});
+    try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(counting.allocator(), page, chunkMeta(.byte_array, values.len, page.len, &path), byte_column, .{ .limits = .{ .max_decoded_size = 100_000 } }));
+    try testing.expect(counting.allocated_bytes < 1024 * 1024);
+}
+
+test "levels kept without a value count toward the decoded size limit" {
+    // A million empty lists: a run of repetition levels 0 and a run of definition levels 0.
+    const entries = 1_000_000;
+    const run = [_]u8{ 4, 0, 0, 0, 0x80, 0x89, 0x7a, 0 };
+    const page = try onePage(&(run ++ run), 2 * run.len, entries, .plain);
+    defer testing.allocator.free(page);
+
+    var path = [_][]const u8{"l"};
+    const info: format.ColumnInfo = .{
+        .element = .{ .name = "l", .type_ = .int64 },
+        .max_def_level = 1,
+        .max_rep_level = 1,
+        .column_index = 0,
+    };
+    const meta = chunkMeta(.int64, entries, page.len, &path);
+    var options: leaf_decoder.Options = .{ .keep_levels = true, .slot_level = 1 };
+    var leaf = try leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, options);
+    defer leaf.deinit(testing.allocator);
+    try testing.expectEqual(0, leaf.buffers.length);
+    options.limits.max_decoded_size = 1000;
+    try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, options));
+}
+
+test "an uncompressed page above max_page_size is refused" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    try writer.addColumn("plain", parquet.TypeInfo.int64, .{ .encoding = .plain, .compression = .uncompressed });
+    try writer.addColumn("dictionary", parquet.TypeInfo.string, .{ .compression = .uncompressed });
+    try writer.begin();
+    for (0..1000) |i| {
+        try writer.setInt64(0, @intCast(i));
+        var text: [16]u8 = undefined;
+        try writer.setBytes(1, try std.fmt.bufPrint(&text, "value {d}", .{i % 500}));
+        try writer.addRow();
+    }
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{ .limits = .{ .max_page_size = 2000 } });
+    defer reader.deinit();
+    for (0..2) |column| {
+        try testing.expectError(error.AllocationLimitExceeded, reader.readRowsProjected(0, &.{column}));
+        try testing.expectError(error.AllocationLimitExceeded, arrow_batch.readColumns(testing.allocator, reader.getSource(), reader.metadata, 0, .{ .columns = &.{column}, .limits = reader.limits }));
+    }
+
+    // A header that declares less than the page holds does not get it past the limit.
+    const page = try onePage(&@as([4000]u8, @splat(0)), 4, 1000, .plain);
+    defer testing.allocator.free(page);
+    var path = [_][]const u8{"s"};
+    try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, chunkMeta(.byte_array, 1000, page.len, &path), byte_column, .{ .limits = .{ .max_page_size = 2000 } }));
+}
+
+test "bytes of a V2 page are not values when its header declares no value bytes" {
+    var writer = thrift.CompactWriter.init(testing.allocator);
+    defer writer.deinit();
+    // `PageHeader.serialize` writes no V2 header. The page header: type, uncompressed and
+    // compressed size, then the V2 header of one value of a required column, no level bytes,
+    // compressed.
+    for ([_]struct { id: i16, value: i32 }{ .{ .id = 1, .value = 3 }, .{ .id = 2, .value = 0 }, .{ .id = 3, .value = 8 } }) |field| {
+        try writer.writeFieldHeader(field.id, .i32);
+        try writer.writeI32(field.value);
+    }
+    try writer.writeFieldHeader(8, .struct_);
+    const saved = writer.saveFieldId();
+    writer.resetFieldTracking();
+    for ([_]i32{ 1, 0, 1, 0, 0, 0 }, 1..) |value, id| {
+        try writer.writeFieldHeader(@intCast(id), .i32);
+        try writer.writeI32(value);
+    }
+    try writer.writeStructEnd();
+    writer.restoreFieldId(saved);
+    try writer.writeStructEnd();
+    const page = try std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), "8 bytes." });
+    defer testing.allocator.free(page);
+    var path = [_][]const u8{"i"};
+    var meta = chunkMeta(.int64, 1, page.len, &path);
+    meta.codec = .gzip;
+    const info: format.ColumnInfo = .{ .element = .{ .name = "i", .type_ = .int64 }, .max_def_level = 0, .max_rep_level = 0, .column_index = 0 };
+    try testing.expectError(error.EndOfData, leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, .{}));
+}
+
+/// A source that, like a WebAssembly host, cannot take the address of an empty buffer.
+const NonEmptyReads = struct {
+    inner: parquet.io.BufferReader,
+
+    fn readAt(ctx: *anyopaque, offset: u64, buf: []u8) parquet_reader.SeekableReader.Error!usize {
+        const self: *NonEmptyReads = @ptrCast(@alignCast(ctx));
+        if (buf.len == 0) return error.InputOutput;
+        return self.inner.reader().readAt(offset, buf);
+    }
+
+    fn size(ctx: *anyopaque) u64 {
+        const self: *NonEmptyReads = @ptrCast(@alignCast(ctx));
+        return self.inner.reader().size();
+    }
+};
+
+test "a column chunk of no bytes is not read from the source" {
+    var source: NonEmptyReads = .{ .inner = parquet.io.BufferReader.init("PAR1") };
+    var path = [_][]const u8{"s"};
+    var meta = chunkMeta(.byte_array, 0, 0, &path);
+    meta.data_page_offset = 4;
+    const chunk: format.ColumnChunk = .{ .file_path = null, .file_offset = 0, .meta_data = meta };
+    const data = try parquet_reader.readColumnChunkData(testing.allocator, .{ .ptr = &source, .vtable = &.{ .readAt = NonEmptyReads.readAt, .size = NonEmptyReads.size } }, &chunk);
+    defer testing.allocator.free(data);
+    try testing.expectEqual(0, data.len);
+}
+
+test "a dictionary page shorter than its value count is the end of the data" {
+    for ([_]format.PhysicalType{ .byte_array, .int32, .int64, .float, .double, .int96, .fixed_len_byte_array }) |physical| {
+        var set = parquet_reader.DictionarySet.init(testing.allocator);
+        defer set.deinit();
+        try testing.expectError(error.EndOfData, set.initFromPage("\x01\x00\x00\x00", 4, physical, 4, .uncompressed, 4));
+    }
+}
+
+/// A column chunk of one data page of `values` entries, whose header declares `declared` bytes.
+fn onePage(body: []const u8, declared: usize, values: i32, encoding: format.Encoding) ![]u8 {
+    var writer = thrift.CompactWriter.init(testing.allocator);
+    defer writer.deinit();
+    const header: format.PageHeader = .{
+        .type_ = .data_page,
+        .uncompressed_page_size = @intCast(declared),
+        .compressed_page_size = @intCast(body.len),
+        .data_page_header = .{
+            .num_values = values,
+            .encoding = encoding,
+            .definition_level_encoding = .rle,
+            .repetition_level_encoding = .rle,
+        },
+    };
+    try header.serialize(&writer);
+    return std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), body });
+}
+
+/// The metadata of a chunk of uncompressed pages held in memory.
+fn chunkMeta(physical: format.PhysicalType, values: i64, size: usize, path: [][]const u8) format.ColumnMetaData {
+    return .{
+        .type_ = physical,
+        .encodings = &.{},
+        .path_in_schema = path,
+        .codec = .uncompressed,
+        .num_values = values,
+        .total_uncompressed_size = @intCast(size),
+        .total_compressed_size = @intCast(size),
+        .data_page_offset = 0,
+    };
+}
+
+const byte_column: format.ColumnInfo = .{
+    .element = .{ .name = "s", .type_ = .byte_array },
+    .max_def_level = 0,
+    .max_rep_level = 0,
+    .column_index = 0,
+};
+
 test "delta-encoded strings count toward the decoded size limit" {
     const encoders = parquet.internals.encoding;
     const value: [100]u8 = @splat('x');
@@ -420,45 +625,14 @@ test "delta-encoded strings count toward the decoded size limit" {
     defer for (bodies) |body| testing.allocator.free(body);
 
     for (bodies, [_]format.Encoding{ .delta_byte_array, .delta_length_byte_array }) |body, encoding| {
-        var writer = thrift.CompactWriter.init(testing.allocator);
-        defer writer.deinit();
-        const size: i32 = @intCast(body.len);
-        const header: format.PageHeader = .{
-            .type_ = .data_page,
-            .uncompressed_page_size = size,
-            .compressed_page_size = size,
-            .data_page_header = .{
-                .num_values = values.len,
-                .encoding = encoding,
-                .definition_level_encoding = .rle,
-                .repetition_level_encoding = .rle,
-            },
-        };
-        try header.serialize(&writer);
-        const page = try std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), body });
+        const page = try onePage(body, body.len, values.len, encoding);
         defer testing.allocator.free(page);
-
         var path = [_][]const u8{"s"};
-        const meta: format.ColumnMetaData = .{
-            .type_ = .byte_array,
-            .encodings = &.{},
-            .path_in_schema = &path,
-            .codec = .uncompressed,
-            .num_values = values.len,
-            .total_uncompressed_size = @intCast(page.len),
-            .total_compressed_size = @intCast(page.len),
-            .data_page_offset = 0,
-        };
-        const info: format.ColumnInfo = .{
-            .element = .{ .name = "s", .type_ = .byte_array },
-            .max_def_level = 0,
-            .max_rep_level = 0,
-            .column_index = 0,
-        };
+        const meta = chunkMeta(.byte_array, values.len, page.len, &path);
         // 100,000 bytes and 1000 offsets of 4 bytes.
-        var leaf = try leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, .{ .limits = .{ .max_decoded_size = 104_000 } });
+        var leaf = try leaf_decoder.decodeLeaf(testing.allocator, page, meta, byte_column, .{ .limits = .{ .max_decoded_size = 104_000 } });
         leaf.deinit(testing.allocator);
-        try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, .{ .limits = .{ .max_decoded_size = 103_999 } }));
+        try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, meta, byte_column, .{ .limits = .{ .max_decoded_size = 103_999 } }));
     }
 }
 

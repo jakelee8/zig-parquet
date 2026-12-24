@@ -796,7 +796,7 @@ const kTransformsData = [NUM_TRANSFORMS * 3]u8{
 };
 
 // Prefix/suffix string table (length-prefixed format)
-const kPrefixSuffix = "\x01 \x02, \x10 of the \x04 of \x02s \x01.\x05 and \x04 in \x01\"\x04 to \x02\">\x01\n\x02. \x01]\x05 for \x03 a \x06 that \x01\'\x06 with \x06 from \x04 by \x01(\x06. The \x04 on \x04 as \x04 is \x04ing \x02\n\t\x01:\x03ed \x02=\"\x04 at \x03ly \x01,\x02=\'\x05.com/\x07. This \x05 not \x03er \x03al \x04ful \x04ive \x05less \x04est \x04ize \x02\xc2\xa0\x04ous \x05 the \x02e \x00";
+const kPrefixSuffix = "\x01 \x02, \x08 of the \x04 of \x02s \x01.\x05 and \x04 in \x01\"\x04 to \x02\">\x01\n\x02. \x01]\x05 for \x03 a \x06 that \x01\'\x06 with \x06 from \x04 by \x01(\x06. The \x04 on \x04 as \x04 is \x04ing \x02\n\t\x01:\x03ed \x02=\"\x04 at \x03ly \x01,\x02=\'\x05.com/\x07. This \x05 not \x03er \x03al \x04ful \x04ive \x05less \x04est \x04ize \x02\xc2\xa0\x04ous \x05 the \x02e \x00";
 
 const kPrefixSuffixMap = [50]u8{
     0x00, 0x02, 0x05, 0x0E, 0x13, 0x16, 0x18, 0x1E, 0x23, 0x25,
@@ -1573,7 +1573,7 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     }
 
     // `uncompressed_size` bounds the output; some files declare more than the data holds.
-    return allocator.realloc(output, pos) catch return error.OutOfMemory;
+    return allocator.realloc(output, pos);
 }
 
 fn resolveDistance(dist_code: u16, dist_rb: *[4]usize, dist_rb_idx: *usize, npostfix: u32, ndirect: u32, reader: *BitReader) Error!usize {
