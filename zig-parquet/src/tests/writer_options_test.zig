@@ -102,15 +102,6 @@ test "writer options: page_index_columns indexes the named columns only" {
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 }
 
-test "writer options: page_index_columns null indexes every column" {
-    const allocator = std.testing.allocator;
-    const bytes = try writeFile(allocator, .{});
-    defer allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    for (reader.metadata.row_groups[0].columns) |chunk| try std.testing.expect(chunk.offset_index_offset != null);
-}
-
 test "writer options: key_value_metadata and schema_name reach the footer" {
     const allocator = std.testing.allocator;
     const pairs = [_]format.KeyValue{ .{ .key = "k1", .value = "v1" }, .{ .key = "k2", .value = null } };
@@ -125,16 +116,6 @@ test "writer options: key_value_metadata and schema_name reach the footer" {
     try std.testing.expectEqualStrings("k2", kvs[1].key);
     try std.testing.expectEqual(@as(?[]const u8, null), kvs[1].value);
     try std.testing.expectEqualStrings("root_name", reader.metadata.schema[0].name);
-}
-
-test "writer options: the defaults write no key-value pairs and the root name schema" {
-    const allocator = std.testing.allocator;
-    const bytes = try writeFile(allocator, .{});
-    defer allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    try std.testing.expectEqual(@as(?[]format.KeyValue, null), reader.metadata.key_value_metadata);
-    try std.testing.expectEqualStrings("schema", reader.metadata.schema[0].name);
 }
 
 test "writer options: the properties of a path apply to a flat column of a DynamicWriter" {

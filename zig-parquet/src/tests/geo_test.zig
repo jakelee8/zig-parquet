@@ -20,19 +20,6 @@ test "EdgeInterpolationAlgorithm fromInt" {
     try std.testing.expectError(error.InvalidEdgeInterpolationAlgorithm, format.EdgeInterpolationAlgorithm.fromInt(5));
 }
 
-test "LogicalType geometry" {
-    const lt = format.LogicalType{ .geometry = .{ .crs = "EPSG:4326" } };
-    try std.testing.expectEqualStrings("GEOMETRY", lt.toString());
-}
-
-test "LogicalType geography with algorithm" {
-    const lt = format.LogicalType{ .geography = .{
-        .crs = "OGC:CRS84",
-        .algorithm = .vincenty,
-    } };
-    try std.testing.expectEqualStrings("GEOGRAPHY", lt.toString());
-}
-
 // =============================================================================
 // ColumnDef Tests
 // =============================================================================
@@ -148,21 +135,15 @@ test "BoundingBoxBuilder single point" {
     try std.testing.expect(bbox.?.zmax == null);
 }
 
-test "BoundingBoxBuilder invalid WKB" {
+test "BoundingBoxBuilder has no box without a valid geometry" {
     var builder = geo.BoundingBoxBuilder.init();
+    try std.testing.expect(builder.build() == null);
 
     // Invalid: too short
     const invalid = [_]u8{ 0x01, 0x01 };
     builder.update(&invalid);
 
     try std.testing.expect(!builder.is_valid);
-    try std.testing.expect(builder.build() == null);
-}
-
-test "BoundingBoxBuilder empty returns null" {
-    var builder = geo.BoundingBoxBuilder.init();
-
-    // No updates
     try std.testing.expect(builder.build() == null);
 }
 

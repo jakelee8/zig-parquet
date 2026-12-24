@@ -76,31 +76,11 @@ fn expectListRoundTrip(lists: []const Optional([]const Optional(i32)), expected:
     try helpers.expectColumns(&reader, .{expected});
 }
 
-test "write and read list of i32" {
+test "write and read list column with null, empty and null elements" {
     try expectListRoundTrip(&.{
         .{ .value = &.{ .{ .value = 1 }, .{ .value = 2 }, .{ .value = 3 } } },
-        .{ .value = &.{ .{ .value = 4 }, .{ .value = 5 } } },
-    }, &.{ int32List(&.{ 1, 2, 3 }), int32List(&.{ 4, 5 }) });
-}
-
-test "write and read list with null list" {
-    try expectListRoundTrip(&.{
-        .{ .value = &.{.{ .value = 1 }} },
         .null_value,
-        .{ .value = &.{.{ .value = 2 }} },
-    }, &.{ int32List(&.{1}), .null_val, int32List(&.{2}) });
-}
-
-test "write and read list with empty list" {
-    try expectListRoundTrip(&.{
-        .{ .value = &.{.{ .value = 1 }} },
         .{ .value = &.{} },
-        .{ .value = &.{.{ .value = 2 }} },
-    }, &.{ int32List(&.{1}), int32List(&.{}), int32List(&.{2}) });
-}
-
-test "write and read list with null elements" {
-    try expectListRoundTrip(&.{
-        .{ .value = &.{ .{ .value = 1 }, .null_value, .{ .value = 3 } } },
-    }, &.{int32List(&.{ 1, null, 3 })});
+        .{ .value = &.{ .{ .value = 4 }, .null_value, .{ .value = 5 } } },
+    }, &.{ int32List(&.{ 1, 2, 3 }), .null_val, int32List(&.{}), int32List(&.{ 4, null, 5 }) });
 }

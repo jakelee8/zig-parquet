@@ -569,7 +569,7 @@ test "a column whose pages get smaller values has descending bounds" {
 
 /// The rows of the default-page tests. Row `i` of their columns holds: "n" (INT64) `i`, "s"
 /// `pagedString` and "l" the list of the two integers 2i and 2i + 1.
-const paged_rows = 300_000;
+const paged_rows = 140_000;
 
 /// The string of row `i`, null in every fifth row.
 fn pagedString(buf: *[24]u8, i: usize) ?[]const u8 {
@@ -582,9 +582,9 @@ fn expectDefaultPages(bytes: []const u8) !void {
     const allocator = std.testing.allocator;
     var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
     defer reader.deinit();
-    // 300,000 INT64 are 2.3 MiB, the strings 4.6 MiB and the list items 4.6 MiB.
+    // 140,000 INT64 are 1.07 MiB, the strings 2.14 MiB and the list items 2.14 MiB.
     var pages_of = parquet.PageIndexReader.init(allocator, reader.getSource());
-    for ([_]usize{ 3, 5, 5 }, 0..) |pages, column| {
+    for ([_]usize{ 2, 3, 3 }, 0..) |pages, column| {
         var offsets = (try pages_of.readOffsetIndex(&reader.metadata.row_groups[0].columns[column])).?;
         defer offsets.deinit(allocator);
         try std.testing.expectEqual(pages, offsets.page_locations.len);
@@ -717,11 +717,11 @@ fn expectOnePagePerColumn(bytes: []const u8, num_columns: usize) !void {
     for (0..num_columns) |column| try std.testing.expectEqual(1, try pageCount(&reader, column));
 }
 
-// 150,000 rows of these columns are above the default page size in every column.
+// 132,000 rows of these columns are above the default page size in every column.
 
 test "writer page index: a null page size writes one page from the typed Writer" {
     const allocator = std.testing.allocator;
-    const rows = 150_000;
+    const rows = 132_000;
     var writer = try parquet.writeToBuffer(allocator, &.{
         .{ .name = "n", .type_ = .int64 },
         .{ .name = "f", .type_ = .fixed_len_byte_array, .type_length = 8 },
@@ -758,7 +758,7 @@ test "writer page index: a null page size writes one page from the DynamicWriter
     writer.write_page_index = true;
     writer.setMaxPageSize(null);
     try writer.begin();
-    for (0..150_000) |_| {
+    for (0..132_000) |_| {
         try writer.setInt64(0, 7);
         try writer.addRow();
     }

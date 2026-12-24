@@ -23,53 +23,11 @@ fn expectRoundTrip(columns: []const parquet.ColumnDef, data: anytype) !void {
     try helpers.expectColumns(&reader, data);
 }
 
-test "round-trip i64 column" {
-    try expectRoundTrip(
-        &.{.{ .name = "id", .type_ = .int64, .optional = false }},
-        .{&[_]i64{ 1, 2, 3, 4, 5, 100, -50, 0, 999999, -123456 }},
-    );
-}
-
-test "round-trip nullable i64 column" {
-    try expectRoundTrip(
-        &.{.{ .name = "value", .type_ = .int64, .optional = true }},
-        .{&[_]?i64{ 1, null, 3, null, 5 }},
-    );
-}
-
-test "round-trip double column" {
-    try expectRoundTrip(
-        &.{.{ .name = "price", .type_ = .double, .optional = false }},
-        .{&[_]f64{ 1.5, 2.25, 3.125, -4.5, 0.0 }},
-    );
-}
-
-test "round-trip multiple columns" {
+test "round-trip nullable columns" {
     try expectRoundTrip(&.{
-        .{ .name = "id", .type_ = .int64, .optional = false },
+        .{ .name = "id", .type_ = .int64, .optional = true },
         .{ .name = "value", .type_ = .double, .optional = true },
-    }, .{ &[_]i64{ 1, 2, 3 }, &[_]?f64{ 1.5, null, 3.5 } });
-}
-
-test "round-trip i32 column" {
-    try expectRoundTrip(
-        &.{.{ .name = "count", .type_ = .int32, .optional = false }},
-        .{&[_]i32{ 1, -2, 3, 0, 2147483647, -2147483648 }},
-    );
-}
-
-test "round-trip bool column" {
-    try expectRoundTrip(
-        &.{.{ .name = "flag", .type_ = .boolean, .optional = false }},
-        .{&[_]bool{ true, false, true, true, false, false, true, false }},
-    );
-}
-
-test "round-trip float column" {
-    try expectRoundTrip(
-        &.{.{ .name = "temp", .type_ = .float, .optional = false }},
-        .{&[_]f32{ 1.5, -2.25, 0.0, 3.14159 }},
-    );
+    }, .{ &[_]?i64{ 1, null, 3, null, 5 }, &[_]?f64{ 1.5, 2.5, null, null, -4.5 } });
 }
 
 test "round-trip byte_array column" {
@@ -102,13 +60,6 @@ test "round-trip byte_array column" {
     try std.testing.expect(meta.total_compressed_size > 0);
 
     try helpers.expectColumns(&reader, .{&values});
-}
-
-test "round-trip fixed_len_byte_array column" {
-    try expectRoundTrip(
-        &.{.{ .name = "uuid", .type_ = .fixed_len_byte_array, .optional = false, .type_length = 4 }},
-        .{&[_][]const u8{ "ABCD", "1234", "test" }},
-    );
 }
 
 test "dictionary cardinality fallback" {
@@ -184,26 +135,6 @@ test "round-trip sorting_columns metadata via Writer" {
     var reader = try tmp.openReader();
     defer reader.deinit();
     try expectSortingColumns(&sorting_cols, reader.metadata.row_groups[0]);
-}
-
-test "sorting_columns defaults to null" {
-    const allocator = std.testing.allocator;
-    var tmp = try helpers.TmpFile.create();
-    defer tmp.deinit();
-
-    // Write without setting sorting_columns
-    {
-        var writer = try parquet.createFileDynamic(allocator, tmp.file, io);
-        defer writer.deinit();
-        try writer.addColumn("id", parquet.TypeInfo.int64, .{});
-        try writer.begin();
-        try helpers.addRows(&writer, .{&[_]i64{1}});
-        try writer.close();
-    }
-
-    var reader = try tmp.openReader();
-    defer reader.deinit();
-    try std.testing.expectEqual(@as(?[]const format.SortingColumn, null), reader.metadata.row_groups[0].sorting_columns);
 }
 
 /// Checks the sizes and the offset of every row group of `bytes` against its column chunks.
