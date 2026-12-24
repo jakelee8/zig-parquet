@@ -209,23 +209,6 @@ fn Dictionary(comptime kind: Kind) type {
     };
 }
 
-/// Repetition levels, definition levels, `prefix` and `value_bytes` of entries `[e0, e1)`, as
-/// a data page v1 body.
-fn pageBody(allocator: Allocator, levels: Levels, e0: usize, e1: usize, prefix: []const u8, value_bytes: []const u8) ColumnWriteError![]u8 {
-    const rep: []const u8 = if (levels.max_rep > 0)
-        try rle_encoder.encodeLevelsWithLength(allocator, levels.rep[e0..e1], levels.max_rep)
-    else
-        &.{};
-    defer allocator.free(rep);
-    const def: []const u8 = if (levels.max_def > 0)
-        try rle_encoder.encodeLevelsWithLength(allocator, levels.def[e0..e1], levels.max_def)
-    else
-        &.{};
-    defer allocator.free(def);
-
-    return std.mem.concat(allocator, u8, &.{ rep, def, prefix, value_bytes });
-}
-
 /// One column chunk being written.
 fn Chunk(comptime kind: Kind) type {
     return struct {
@@ -316,7 +299,9 @@ fn Chunk(comptime kind: Kind) type {
                 defer allocator.free(value_bytes);
                 // Dictionary indices follow their bit width.
                 const bit_width: [1]u8 = .{if (dict) |d| d.bit_width else 0};
-                const body = try pageBody(allocator, self.levels, e0, e, bit_width[0..@intFromBool(dict != null)], value_bytes);
+                // `levels.rep` is not read, and may be empty, when `max_rep` is 0.
+                const rep = if (self.levels.max_rep > 0) self.levels.rep[e0..e] else &.{};
+                const body = try page_writer.levelledPage(allocator, rep, self.levels.max_rep, self.levels.def[e0..e], self.levels.max_def, bit_width[0..@intFromBool(dict != null)], value_bytes);
                 defer allocator.free(body);
 
                 const page_offset = try pages.nextOffset();
