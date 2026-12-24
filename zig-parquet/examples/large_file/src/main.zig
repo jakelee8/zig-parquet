@@ -112,48 +112,46 @@ pub fn main(init: std.process.Init) !void {
         var prng = std.Random.DefaultPrng.init(42);
         const rand = prng.random();
 
-        var rows_written: usize = 0;
-
-        while (rows_written < target_rows) {
-            const name_idx = rows_written % names.len;
-            const desc_idx = (rows_written / 7) % descriptions.len;
-            const source_idx = (rows_written / 13) % sources.len;
+        for (0..target_rows) |row| {
+            const name_idx = row % names.len;
+            const desc_idx = (row / 7) % descriptions.len;
+            const source_idx = (row / 13) % sources.len;
 
             // Col 0-3: signed integers
-            try writer.setInt64(0, @intCast(rows_written));
-            try writer.setInt32(1, @intCast(rows_written % 10000));
-            try writer.setInt32(2, @intCast(rows_written % 30000));
-            try writer.setInt32(3, @intCast(rows_written % 127));
+            try writer.setInt64(0, @intCast(row));
+            try writer.setInt32(1, @intCast(row % 10000));
+            try writer.setInt32(2, @intCast(row % 30000));
+            try writer.setInt32(3, @intCast(row % 127));
 
             // Col 4-7: unsigned integers (stored as int32/int64 with logical type)
-            try writer.setInt64(4, @intCast(rows_written * 1000000));
-            try writer.setInt32(5, @intCast(rows_written % 1000000));
-            try writer.setInt32(6, @intCast(rows_written % 65000));
-            try writer.setInt32(7, @intCast(rows_written % 255));
+            try writer.setInt64(4, @intCast(row * 1000000));
+            try writer.setInt32(5, @intCast(row % 1000000));
+            try writer.setInt32(6, @intCast(row % 65000));
+            try writer.setInt32(7, @intCast(row % 255));
 
             // Col 8-9: floats
-            try writer.setDouble(8, @as(f64, @floatFromInt(rows_written)) * 0.001);
-            try writer.setFloat(9, @as(f32, @floatFromInt(rows_written % 1000)) / 100.0);
+            try writer.setDouble(8, @as(f64, @floatFromInt(row)) * 0.001);
+            try writer.setFloat(9, @as(f32, @floatFromInt(row % 1000)) / 100.0);
 
             // Col 10: boolean
-            try writer.setBool(10, rows_written % 2 == 0);
+            try writer.setBool(10, row % 2 == 0);
 
             // Col 11-12: strings
             try writer.setBytes(11, names[name_idx]);
             try writer.setBytes(12, descriptions[desc_idx]);
 
             // Col 13-15: nullable (null every 5th/7th/11th row)
-            if (rows_written % 5 == 0) {
+            if (row % 5 == 0) {
                 try writer.setNull(13);
             } else {
-                try writer.setInt32(13, @intCast(rows_written % 1000));
+                try writer.setInt32(13, @intCast(row % 1000));
             }
-            if (rows_written % 7 == 0) {
+            if (row % 7 == 0) {
                 try writer.setNull(14);
             } else {
-                try writer.setDouble(14, @as(f64, @floatFromInt(rows_written % 100)) / 10.0);
+                try writer.setDouble(14, @as(f64, @floatFromInt(row % 100)) / 10.0);
             }
-            if (rows_written % 11 == 0) {
+            if (row % 11 == 0) {
                 try writer.setNull(15);
             } else {
                 try writer.setBytes(15, names[name_idx]);
@@ -161,12 +159,12 @@ pub fn main(init: std.process.Init) !void {
 
             // Col 16: metadata struct
             try writer.beginStruct(16);
-            try writer.setStructField(16, 0, .{ .int32_val = @intCast((rows_written / 1000) % 10 + 1) });
+            try writer.setStructField(16, 0, .{ .int32_val = @intCast((row / 1000) % 10 + 1) });
             try writer.setStructFieldBytes(16, 1, sources[source_idx]);
             try writer.endStruct(16);
 
             // Col 17: tags list
-            const tag_count = rows_written % 4;
+            const tag_count = row % 4;
             try writer.beginList(17);
             if (tag_count >= 1) try writer.appendNestedBytes(17, "alpha");
             if (tag_count >= 2) try writer.appendNestedBytes(17, "beta");
@@ -174,13 +172,13 @@ pub fn main(init: std.process.Init) !void {
             try writer.endList(17);
 
             // Col 18: created_at (timestamp micros)
-            try writer.setInt64(18, @intCast(1700000000000000 + rows_written * 1000));
+            try writer.setInt64(18, @intCast(1700000000000000 + row * 1000));
 
             // Col 19: birth_date (date = days since epoch)
-            try writer.setInt32(19, @intCast(10000 + (rows_written % 20000)));
+            try writer.setInt32(19, @intCast(10000 + (row % 20000)));
 
             // Col 20: event_time (time micros)
-            try writer.setInt64(20, @intCast((rows_written % 86400) * 1000000));
+            try writer.setInt64(20, @intCast((row % 86400) * 1000000));
 
             // Col 21: uuid (16-byte fixed)
             var uuid_bytes: [16]u8 = undefined;
@@ -189,17 +187,16 @@ pub fn main(init: std.process.Init) !void {
 
             // Col 22: interval (12-byte fixed: months/days/millis as little-endian i32s)
             var interval_bytes: [12]u8 = undefined;
-            std.mem.writeInt(i32, interval_bytes[0..4], @intCast(rows_written % 12), .little);
-            std.mem.writeInt(i32, interval_bytes[4..8], @intCast(rows_written % 30), .little);
-            std.mem.writeInt(i32, interval_bytes[8..12], @intCast(rows_written % 1000), .little);
+            std.mem.writeInt(i32, interval_bytes[0..4], @intCast(row % 12), .little);
+            std.mem.writeInt(i32, interval_bytes[4..8], @intCast(row % 30), .little);
+            std.mem.writeInt(i32, interval_bytes[8..12], @intCast(row % 1000), .little);
             try writer.setBytes(22, &interval_bytes);
 
             try writer.addRow();
-            rows_written += 1;
         }
 
         try writer.close();
-        std.debug.print("Wrote {} rows\n", .{rows_written});
+        std.debug.print("Wrote {} rows\n", .{target_rows});
     }
 
     // Validation phase using DynamicReader
@@ -235,8 +232,6 @@ pub fn main(init: std.process.Init) !void {
             }
 
             total_read += rows.len;
-
-            for (rows) |_| {}
 
             std.debug.print("  Row group {}: {} rows OK\n", .{ rg_idx, rows.len });
         }

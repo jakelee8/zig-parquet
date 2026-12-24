@@ -3,8 +3,6 @@ const parquet = @import("parquet");
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
-    _ = init.io;
-
     std.debug.print("Writing to an in-memory buffer...\n", .{});
 
     // 1. Write to buffer instead of file
@@ -42,13 +40,9 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var sum: f32 = 0;
-    var count: usize = 0;
-
     for (rows) |row| {
-        const val = if (row.getColumn(1)) |v| v.asFloat() orelse 0 else 0;
-        sum += val;
-        count += 1;
+        sum += if (row.getColumn(1)) |v| v.asFloat() orelse 0 else 0;
     }
 
-    std.debug.print("Read {d} metrics, average: {d:.2}\n", .{ count, sum / @as(f32, @floatFromInt(count)) });
+    std.debug.print("Read {d} metrics, average: {d:.2}\n", .{ rows.len, sum / @as(f32, @floatFromInt(rows.len)) });
 }

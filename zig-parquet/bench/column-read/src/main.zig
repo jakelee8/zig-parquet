@@ -244,6 +244,11 @@ fn bytesToMb(bytes: usize) f64 {
     return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
 }
 
+/// What an array adds to a case's checksum.
+fn arrayCheck(arr: *const parquet.ArrowArray) u64 {
+    return @as(u64, @intCast(arr.length)) *% 31 +% @as(u64, @intCast(arr.null_count));
+}
+
 /// Reads all row groups through DynamicReader.readColumns. Returns a checksum of the array lengths
 /// and null counts so the work cannot be skipped.
 fn readArrow(reader: *parquet.DynamicReader, num_rgs: usize, column: ?usize, io: ?std.Io) !u64 {
@@ -252,9 +257,7 @@ fn readArrow(reader: *parquet.DynamicReader, num_rgs: usize, column: ?usize, io:
         const cols: ?[]const usize = if (column) |c| &.{c} else null;
         var result = try reader.readColumns(rg, .{ .columns = cols, .io = io });
         defer result.deinit();
-        for (result.arrays) |arr| {
-            check +%= @as(u64, @intCast(arr.length)) *% 31 +% @as(u64, @intCast(arr.null_count));
-        }
+        for (result.arrays) |*arr| check +%= arrayCheck(arr);
     }
     return check;
 }
@@ -270,9 +273,7 @@ fn readBatches(reader: *parquet.DynamicReader, column: ?usize, rows_per_batch: ?
     while (try batches.next()) |result_const| {
         var result = result_const;
         defer result.deinit();
-        for (result.arrays) |arr| {
-            check +%= @as(u64, @intCast(arr.length)) *% 31 +% @as(u64, @intCast(arr.null_count));
-        }
+        for (result.arrays) |*arr| check +%= arrayCheck(arr);
     }
     return check;
 }
@@ -309,10 +310,7 @@ fn readCStream(path: []const u8, column: ?usize, rows_per_batch: i64, threads: u
         if (stream.get_next.?(&stream, &batch) != 0) return error.NextFailed;
         if (batch.release == null) break;
         defer batch.doRelease();
-        for (0..@intCast(batch.n_children)) |i| {
-            const arr = batch.children.?[i];
-            check +%= @as(u64, @intCast(arr.length)) *% 31 +% @as(u64, @intCast(arr.null_count));
-        }
+        for (0..@intCast(batch.n_children)) |i| check +%= arrayCheck(batch.children.?[i]);
     }
     return check;
 }
