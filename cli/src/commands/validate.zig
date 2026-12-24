@@ -4,6 +4,8 @@
 //! - File can be opened
 //! - Magic bytes (PAR1) at start and end
 //! - Metadata can be parsed
+//! - The schema is a tree with a root group
+//! - The footer's row count is the sum of the row groups'
 //! - All columns in all row groups can be decoded
 //! - CRC32 page checksums (if present)
 
@@ -110,9 +112,7 @@ pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []con
     for (0..num_row_groups) |rg_idx| {
         const num_rows = readRowGroup(allocator, &reader, rg_idx, columns.names.len) catch |err| {
             if (err == error.AllocationLimitExceeded) {
-                try stdout.print("  Row group {}: NOT CHECKED (", .{rg_idx});
-                try helpers.writeLimitMet(stdout, allocator, &reader, reader.metadata.row_groups[rg_idx..][0..1]);
-                try stdout.writeAll(")\n");
+                try stdout.print("  Row group {}: NOT CHECKED ({s})\n", .{ rg_idx, helpers.limit_exceeded });
                 all_read = false;
                 continue;
             }

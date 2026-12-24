@@ -58,7 +58,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
     printed catch |err| switch (err) {
         error.AllocationLimitExceeded => {
             try stdout.flush();
-            try helpers.exitAtLimit(stderr, allocator, &reader);
+            try helpers.exitAtLimit(stderr);
         },
         else => return err,
     };
@@ -97,6 +97,10 @@ pub const Columns = struct {
 
         const indices = try parquet.format.topLevelIndices(allocator, elements);
         defer allocator.free(indices);
+        // Chunks under a schema without columns are rows that no read would show.
+        if (indices.len == 0) for (reader.metadata.row_groups) |rg| {
+            if (rg.columns.len > 0) return error.InvalidSchema;
+        };
         const names = try allocator.alloc([]const u8, indices.len);
         for (names, indices) |*name, index| name.* = elements[index].name;
         return .{ .names = names, .types = types };
@@ -123,8 +127,6 @@ fn outputJson(
     defer iter.deinit();
 
     while (try iter.next()) |row| {
-        // A root without children gives the reader one column per chunk, which have no names.
-        if (row.values.len != columns.names.len) return error.InvalidSchema;
         try writer.writeAll("{");
         for (row.values, columns.names, 0..) |val, name, col_idx| {
             if (col_idx > 0) try writer.writeAll(",");

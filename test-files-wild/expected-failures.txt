@@ -32,7 +32,7 @@ parquet-testing/data/fixed_length_byte_array.parquet EndOfData
 
 # A 3 KB file whose first page decompresses to about 2 GiB: above the reader's default 128 MiB
 # page limit (AllocationLimits.max_page_size, which a reader's options can raise)
-parquet-testing/data/large_string_map.brotli.parquet NOT CHECKED (a page of
+parquet-testing/data/large_string_map.brotli.parquet NOT CHECKED (a page, a column or the row values exceed
 
 # Intentionally corrupt CRC32 checksums
 parquet-testing/data/datapage_v1-corrupt-checksum.parquet PageChecksumMismatch

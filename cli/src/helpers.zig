@@ -72,37 +72,7 @@ pub const Leaves = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         const columns = try parquet.format.leafColumns(a, schema);
-        const paths = try a.alloc([]const u8, columns.len);
-
-        // The walk of `leafColumns`: depth first, a group's children by its count.
-        var open: std.ArrayList(usize) = .empty; // Children left in each open group.
-        var path: std.ArrayList([]const u8) = .empty;
-        var index: usize = 0;
-        if (columns.len > 0) {
-            // A root without a child count is itself the leaf.
-            const children = schema[0].num_children;
-            if (children != null) index = 1;
-            try open.append(a, parquet.safe.cast(children orelse 1) catch 0);
-        }
-        var found: usize = 0;
-        while (found < columns.len) : (index += 1) {
-            while (open.items[open.items.len - 1] == 0) {
-                _ = open.pop();
-                _ = path.pop();
-            }
-            open.items[open.items.len - 1] -= 1;
-            const element = schema[index];
-            try path.append(a, element.name);
-            if (element.num_children) |children| {
-                try open.append(a, parquet.safe.cast(children) catch 0);
-                continue;
-            }
-            if (element.type_ != null) {
-                paths[found] = try std.mem.join(a, ".", path.items);
-                found += 1;
-            }
-            _ = path.pop();
-        }
+        const paths = try parquet.internals.schema_utils.leafPaths(a, schema);
         return .{ .arena = arena, .columns = columns, .paths = paths };
     }
 
@@ -129,53 +99,15 @@ pub fn rowCount(row_groups: []const parquet.format.RowGroup) error{InvalidRowCou
     return total;
 }
 
-/// Ends the command after a read of the file met one of the reader's limits.
-pub fn exitAtLimit(stderr: *std.Io.Writer, allocator: std.mem.Allocator, reader: *parquet.DynamicReader) !noreturn {
-    try stderr.writeAll("Error: ");
-    try writeLimitMet(stderr, allocator, reader, reader.metadata.row_groups);
-    try stderr.writeAll("\n");
+/// What pqi says when a read meets one of the reader's limits. The reader's one error does not
+/// say which of them it was.
+pub const limit_exceeded = "a page, a column or the row values exceed what pqi reads at once";
+
+/// Ends the command after a read met a limit.
+pub fn exitAtLimit(stderr: *std.Io.Writer) !noreturn {
+    try stderr.writeAll("Error: " ++ limit_exceeded ++ "\n");
     try stderr.flush();
     std.process.exit(1);
-}
-
-/// Says which of the reader's limits an `error.AllocationLimitExceeded` from a read of
-/// `row_groups` met. The page headers show whether a page or a dictionary is too large;
-/// otherwise it is the values of one read or the bytes of a decoded column.
-pub fn writeLimitMet(
-    writer: *std.Io.Writer,
-    allocator: std.mem.Allocator,
-    reader: *parquet.DynamicReader,
-    row_groups: []const parquet.format.RowGroup,
-) !void {
-    const limits = reader.limits;
-    const source = reader.getSource();
-    for (row_groups) |rg| for (rg.columns) |chunk| {
-        const meta = chunk.meta_data orelse continue;
-        const start = std.math.cast(u64, meta.dictionary_page_offset orelse meta.data_page_offset) orelse continue;
-        const declared = std.math.cast(u64, meta.total_compressed_size) orelse continue;
-        const len = parquet.safe.cast(@min(declared, source.size() -| start)) catch continue;
-        const bytes = try allocator.alloc(u8, len);
-        defer allocator.free(bytes);
-        const read = source.readAt(start, bytes) catch continue;
-
-        var pages = parquet.internals.reader.PageIterator.init(allocator, bytes[0..read]);
-        while (pages.next() catch null) |page| {
-            defer parquet.internals.reader.freePageHeaderContents(allocator, &page.header);
-            const size = std.math.cast(u64, page.header.uncompressed_page_size) orelse continue;
-            if (size > limits.max_page_size) {
-                return writer.print("a page of {} bytes is over the limit of {} bytes a page, which pqi cannot raise", .{ size, limits.max_page_size });
-            }
-            if (page.is_dictionary and size > limits.max_dictionary_size) {
-                return writer.print("a dictionary of {} bytes is over the limit of {} bytes a dictionary, which pqi cannot raise", .{ size, limits.max_dictionary_size });
-            }
-        }
-    };
-    for (row_groups) |rg| {
-        if (rg.num_rows > 0 and rg.num_rows > limits.max_row_values) {
-            return writer.print("a row group of {} rows is over the limit of {} values held at once", .{ rg.num_rows, limits.max_row_values });
-        }
-    }
-    try writer.print("a column decodes to more than the limit of {} bytes, which pqi cannot raise", .{limits.max_decoded_size});
 }
 
 /// Values that `ColumnReads` reads at once: they take about 800 MB.

@@ -193,6 +193,7 @@ pub const internals = struct {
     };
     pub const writer = @import("core/writer_mod.zig");
     pub const geo = @import("core/geo/mod.zig");
+    pub const schema_utils = @import("core/format/schema_utils.zig");
 };
 
 // ============================================================================

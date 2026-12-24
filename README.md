@@ -606,8 +606,8 @@ pqi rowgroups data.parquet
 # File size breakdown
 pqi size data.parquet
 
-# Column detail across row groups
-pqi column data.parquet price quantity
+# Column detail across row groups; a nested column is named by its dotted path
+pqi column data.parquet price quantity address.city
 
 # Validate file integrity
 pqi validate data.parquet

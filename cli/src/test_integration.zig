@@ -423,6 +423,43 @@ test "pq takes the rows from the row groups, and validate checks the footer's to
     }
 }
 
+test "pq does not read a file with column chunks and no columns as empty" {
+    const allocator = testing.allocator;
+    var schema = [_]parquet.format.SchemaElement{.{ .name = "root", .num_children = 0 }};
+    var path_in_schema = [_][]const u8{"a"};
+    var chunk = [_]parquet.format.ColumnChunk{.{ .file_path = null, .file_offset = 0, .meta_data = .{
+        .type_ = .int32,
+        .encodings = &.{},
+        .path_in_schema = &path_in_schema,
+        .codec = .uncompressed,
+        .num_values = 3,
+        .total_uncompressed_size = 0,
+        .total_compressed_size = 0,
+        .data_page_offset = 4,
+    } }};
+    var row_groups = [_]parquet.format.RowGroup{.{ .columns = &chunk, .total_byte_size = 0, .num_rows = 3 }};
+    const bytes = try footerOnlyFile(&.{ .version = 1, .schema = &schema, .num_rows = 3, .row_groups = &row_groups });
+    defer allocator.free(bytes);
+    const path = try writeTemp("chunks_without_columns.parquet", bytes);
+    defer allocator.free(path);
+
+    for ([_][]const []const u8{ &.{ "cat", path }, &.{ "cat", path, "--json" }, &.{ "head", path } }) |command| {
+        try expectFails(command, "InvalidSchema");
+    }
+    try expectPrints(&.{ "validate", path }, 1, &.{ "Schema: FAILED (InvalidSchema)", "\nInvalid\n" });
+}
+
+test "pqi column prints nothing when one of the names is not a column" {
+    const allocator = testing.allocator;
+    const result = try runPq(allocator, &.{ "column", test_file_basic, "int32_col", "nope" });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    try testing.expect(result.term == .exited);
+    try testing.expectEqual(@as(u8, 1), result.term.exited);
+    try testing.expectEqualStrings("", result.stdout);
+    try testing.expectEqualStrings("Error: Column 'nope' not found\n", result.stderr);
+}
+
 test "pqi page-index fails for a damaged index" {
     const allocator = testing.allocator;
     const bytes = try nestedFile();
@@ -447,12 +484,11 @@ test "pqi validate does not call a file valid when it did not read a row group" 
     // A 3 KB file whose first page decompresses to about 2 GiB.
     const path = "../test-files-wild/parquet-testing/data/large_string_map.brotli.parquet";
     try expectPrints(&.{ "validate", path }, 1, &.{
-        "Row group 0: NOT CHECKED (a page of ",
-        "over the limit of 134217728 bytes a page",
+        "Row group 0: NOT CHECKED (a page, a column or the row values exceed what pqi reads at once)\n",
         "\nIncomplete: some row groups were not checked\n",
     });
-    try expectFails(&.{ "head", path }, "over the limit of 134217728 bytes a page");
-    try expectFails(&.{ "cat", path, "--json" }, "over the limit of 134217728 bytes a page");
+    try expectFails(&.{ "head", path }, "exceed what pqi reads at once");
+    try expectFails(&.{ "cat", path, "--json" }, "exceed what pqi reads at once");
 }
 
 fn runPq(allocator: std.mem.Allocator, args: []const []const u8) !std.process.RunResult {

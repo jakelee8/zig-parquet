@@ -3,6 +3,9 @@
 //! Usage:
 //!   pqi column <file>                     -- all columns summary
 //!   pqi column <file> <col1> [col2...]    -- detailed view for named columns
+//!
+//! A nested column is named by its dotted path, such as `address.city`; its own name (`city`)
+//! serves when no other column has it.
 
 const std = @import("std");
 const parquet = @import("parquet");
@@ -37,14 +40,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
     if (column_names.len == 0) {
         try printAllColumnsSummary(stdout, &reader, &leaves);
     } else {
-        for (column_names, 0..) |name, i| {
-            const index = try selectLeaf(stderr, &leaves, name);
+        // Every name is selected before anything is printed: a bad one ends the command.
+        const selected = try allocator.alloc(usize, column_names.len);
+        defer allocator.free(selected);
+        for (selected, column_names) |*index, name| index.* = try selectLeaf(stderr, &leaves, name);
 
+        for (selected, 0..) |index, i| {
+            if (i > 0) try stdout.writeAll("\n");
             try printColumnDetail(stdout, &reader, leaves.columns[index], leaves.paths[index]);
-
-            if (i + 1 < column_names.len) {
-                try stdout.writeAll("\n");
-            }
         }
     }
 
