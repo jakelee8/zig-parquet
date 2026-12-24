@@ -567,10 +567,11 @@ test "a column whose pages get smaller values has descending bounds" {
     try std.testing.expectEqual(.descending, index.boundary_order);
 }
 
+/// The rows of the default-page tests. Row `i` of their columns holds: "n" (INT64) `i`, "s"
+/// `pagedString` and "l" the list of the two integers 2i and 2i + 1.
 const paged_rows = 300_000;
 
-/// The values of the columns "n" (INT64), "s" (strings, null in every fifth row) and "l" (a
-/// list of the two integers 2i and 2i + 1) in row `i`.
+/// The string of row `i`, null in every fifth row.
 fn pagedString(buf: *[24]u8, i: usize) ?[]const u8 {
     return if (i % 5 == 0) null else std.fmt.bufPrint(buf, "row {d:0>12}", .{i}) catch unreachable;
 }
@@ -700,4 +701,92 @@ test "writer page index: a value or row larger than the page size gets a page of
         for (offsets.page_locations, &first_rows) |location, *first_row| first_row.* = location.first_row_index;
         try std.testing.expectEqualSlices(i64, &.{ 0, 2, 3 }, &first_rows);
     }
+}
+
+/// The number of data pages of column `column` in row group 0.
+fn pageCount(reader: *parquet.DynamicReader, column: usize) !usize {
+    var pages_of = parquet.PageIndexReader.init(std.testing.allocator, reader.getSource());
+    var offsets = (try pages_of.readOffsetIndex(&reader.metadata.row_groups[0].columns[column])).?;
+    defer offsets.deinit(std.testing.allocator);
+    return offsets.page_locations.len;
+}
+
+fn expectOnePagePerColumn(bytes: []const u8, num_columns: usize) !void {
+    var reader = try parquet.openBufferDynamic(std.testing.allocator, bytes, .{});
+    defer reader.deinit();
+    for (0..num_columns) |column| try std.testing.expectEqual(1, try pageCount(&reader, column));
+}
+
+// 150,000 rows of these columns are above the default page size in every column.
+
+test "writer page index: a null page size writes one page from the typed Writer" {
+    const allocator = std.testing.allocator;
+    const rows = 150_000;
+    var writer = try parquet.writeToBuffer(allocator, &.{
+        .{ .name = "n", .type_ = .int64 },
+        .{ .name = "f", .type_ = .fixed_len_byte_array, .type_length = 8 },
+        parquet.ColumnDef.list("l", .int64, false),
+    });
+    defer writer.deinit();
+    writer.write_page_index = true;
+    writer.max_page_size = null;
+
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const numbers = try a.alloc(i64, rows);
+    const fixed = try a.alloc([]const u8, rows);
+    const lists = try a.alloc(Optional([]const Optional(i64)), rows);
+    const items: []const Optional(i64) = &.{.{ .value = 7 }};
+    @memset(numbers, 7);
+    @memset(fixed, "12345678");
+    @memset(lists, .{ .value = items });
+    try writer.writeColumn(i64, 0, numbers);
+    try writer.writeColumnFixedByteArray(1, fixed);
+    try writer.writeListColumn(i64, 2, lists);
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    try expectOnePagePerColumn(bytes, 3);
+}
+
+test "writer page index: a null page size writes one page from the DynamicWriter" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.createBufferDynamic(allocator);
+    defer writer.deinit();
+    try writer.addColumn("n", .int64, .{ .use_dictionary = false });
+    writer.write_page_index = true;
+    writer.setMaxPageSize(null);
+    try writer.begin();
+    for (0..150_000) |_| {
+        try writer.setInt64(0, 7);
+        try writer.addRow();
+    }
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    try expectOnePagePerColumn(bytes, 1);
+}
+
+test "writer page index: entries without a value end a page too" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.writeToBuffer(allocator, &.{
+        .{ .name = "s", .type_ = .byte_array, .optional = true, .value_encoding = .plain },
+        parquet.ColumnDef.list("l", .int64, false),
+    });
+    defer writer.deinit();
+    writer.write_page_index = true;
+    writer.max_page_size = 1; // at most eight entries
+
+    const nulls: [20]Optional([]const u8) = @splat(.null_value);
+    const empty: [20]Optional([]const Optional(i64)) = @splat(.{ .value = &.{} });
+    try writer.writeColumnOptional([]const u8, 0, &nulls);
+    try writer.writeListColumn(i64, 1, &empty);
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+    defer reader.deinit();
+    for (0..2) |column| try std.testing.expectEqual(3, try pageCount(&reader, column));
 }

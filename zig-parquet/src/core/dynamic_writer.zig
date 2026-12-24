@@ -493,8 +493,8 @@ pub const DynamicWriter = struct {
         self.float_encoding = enc;
     }
 
-    /// Sets the target size of a data page. Null writes each column chunk as one data page;
-    /// reading a page above 128 MiB needs a raised `max_page_size` read limit.
+    /// Sets the target size of a data page. Null writes each column chunk as one data page.
+    /// `Writer.max_page_size` of the typed writer says what larger pages need from a reader.
     pub fn setMaxPageSize(self: *DynamicWriter, size: ?usize) void {
         self.max_page_size = size;
     }

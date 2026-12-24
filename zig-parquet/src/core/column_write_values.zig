@@ -7,10 +7,9 @@
 //! The chunk is split into data pages of about `max_page_size` bytes of encoded values. A
 //! page ends only before an entry with repetition level 0, so every page starts at a row;
 //! page indexes and the readers require this. A row that alone exceeds the size starts a
-//! page of its own. With `page_index`, one entry per data page
-//! is recorded: its location, first row, row count, min, max and null count. A dictionary,
-//! when used, is built once for the chunk and written as one dictionary page before the
-//! data pages.
+//! page of its own. With `page_index`, one entry per data page is recorded: its location,
+//! first row, row count, min, max and null count. A dictionary, when used, is built once
+//! for the chunk and written as one dictionary page before the data pages.
 
 const std = @import("std");
 const safe = @import("safe.zig");
