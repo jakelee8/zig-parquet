@@ -412,6 +412,8 @@ fn physicalTypeToArrowFormat(allocator: Allocator, elem: format.SchemaElement) S
 /// Convert an ArrowSchema (root struct) to Parquet ColumnDef[].
 /// The caller owns the returned slice and must call `freeImportedColumnDefs` to free it.
 /// Names are copied, so `schema` can be released once this returns.
+/// A "w:16" column is a UUID only when its metadata names the extension type `arrow.uuid`; the
+/// metadata has no total length, so its lengths must be right.
 pub fn importSchemaFromArrow(allocator: Allocator, schema: *const ArrowSchema) ![]ColumnDef {
     const fmt = try formatOf(schema);
     if (!std.mem.eql(u8, fmt, "+s")) return error.InvalidSchema;
@@ -576,9 +578,8 @@ fn arrowSchemaToSchemaNode(allocator: Allocator, schema: *const ArrowSchema, nul
     return node;
 }
 
-/// Parsed Arrow format string → Parquet type mapping.
-/// Centralizes format string parsing that was previously duplicated across
-/// arrowFormatToSchemaNode, arrowLeafToColumnDef, and other dispatch sites.
+/// The Parquet type of an Arrow leaf: `parse` takes it from the format, and `ofLeaf` also from
+/// the extension type.
 const ArrowFormatInfo = struct {
     physical_type: format.PhysicalType,
     logical_type: ?format.LogicalType = null,
