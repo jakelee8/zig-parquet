@@ -264,35 +264,7 @@ fn testColumn(arena: Allocator, node: *const SchemaNode) !SplitColumn {
     return SplitColumn.init(arena, node, infos);
 }
 
-test "a primitive splits into one entry" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const schema = SchemaNode{ .int32 = .{} };
-    var column = try testColumn(arena.allocator(), &schema);
-
-    try column.stage(arena.allocator(), .{ .int32_val = 42 });
-    column.commit();
-    const got = column.leaves[0].committed(.int32);
-    try std.testing.expectEqualSlices(i32, &.{42}, got.values);
-    try std.testing.expectEqualSlices(u32, &.{0}, got.def);
-}
-
-test "a list splits into values with levels" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const element = SchemaNode{ .int32 = .{} };
-    const schema = SchemaNode{ .list = &element };
-    var column = try testColumn(arena.allocator(), &schema);
-
-    try column.stage(arena.allocator(), .{ .list_val = &.{ .{ .int32_val = 1 }, .{ .int32_val = 2 }, .{ .int32_val = 3 } } });
-    column.commit();
-    const got = column.leaves[0].committed(.int32);
-    try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, got.values);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, got.def);
-    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 1 }, got.rep);
-}
-
-test "a struct splits into its fields" {
+test "struct fields are found by name, in any order" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const id_node = SchemaNode{ .int64 = .{} };

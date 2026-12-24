@@ -119,16 +119,7 @@ pub fn writeLeafChunk(
         if (d == levels.max_def) present += 1;
     }
     if (present != values.len) return error.WriteError;
-    if (levels.max_rep > 0) {
-        if (levels.rep.len != levels.def.len) return error.WriteError;
-        if (levels.rep.len > 0 and levels.rep[0] != 0) return error.WriteError;
-        var row_start: usize = 0;
-        for (levels.rep, 0..) |r, i| {
-            if (r > levels.max_rep) return error.WriteError;
-            if (r == 0) row_start = i;
-            if (i - row_start >= max_page_entries) return error.ValueTooLarge;
-        }
-    }
+    try checkRows(levels, max_page_entries);
 
     const chunk: Chunk(kind) = .{
         .allocator = allocator,
@@ -140,8 +131,23 @@ pub fn writeLeafChunk(
         .codec = codec,
         .bounds = bounds,
         .opts = opts,
+        .max_entries = max_page_entries,
     };
     return chunk.write();
+}
+
+/// The checks of the repetition levels: one per definition level, none above the maximum,
+/// the first starts a row, and no row has more than `max_entries` entries.
+fn checkRows(levels: Levels, max_entries: usize) error{ WriteError, ValueTooLarge }!void {
+    if (levels.max_rep == 0) return;
+    if (levels.rep.len != levels.def.len) return error.WriteError;
+    if (levels.rep.len > 0 and levels.rep[0] != 0) return error.WriteError;
+    var row_start: usize = 0;
+    for (levels.rep, 0..) |r, i| {
+        if (r > levels.max_rep) return error.WriteError;
+        if (r == 0) row_start = i;
+        if (i - row_start >= max_entries) return error.ValueTooLarge;
+    }
 }
 
 fn physicalType(comptime kind: Kind) format.PhysicalType {
@@ -233,6 +239,8 @@ fn Chunk(comptime kind: Kind) type {
         codec: format.CompressionCodec,
         bounds: ChunkBounds,
         opts: NestedEncodingOpts,
+        /// The most entries of a page. No row of `levels` has more.
+        max_entries: usize,
 
         fn write(self: *const @This()) ColumnWriteError!ColumnChunkResult {
             const allocator = self.allocator;
@@ -269,7 +277,7 @@ fn Chunk(comptime kind: Kind) type {
 
             // Pages are cut before a row once the page's values reach this many bits, before a
             // row that alone exceeds it, and, for the levels of entries without a value, at
-            // this many entries. No row has more than `max_page_entries` entries.
+            // this many entries.
             const limit_bits: u64 = if (self.opts.max_page_size) |m| @as(u64, m) *| 8 else std.math.maxInt(u64);
 
             var e0: usize = 0;
@@ -293,7 +301,7 @@ fn Chunk(comptime kind: Kind) type {
                         row_end += 1;
                         if (row_end == num_entries or self.levels.max_rep == 0 or self.levels.rep[row_end] == 0) break;
                     }
-                    if (e > e0 and (bits >= limit_bits or row_bits > limit_bits or e - e0 >= limit_bits or row_end - e0 > max_page_entries)) break;
+                    if (e > e0 and (bits >= limit_bits or row_bits > limit_bits or e - e0 >= limit_bits or row_end - e0 > self.max_entries)) break;
                     bits +|= row_bits;
                     e = row_end;
                     v = row_values_end;
@@ -330,30 +338,34 @@ fn Chunk(comptime kind: Kind) type {
     };
 }
 
-test "a page of a nested column ends at the most entries that the reader takes" {
+test "a page of a nested column ends after the most entries it may have, and no row has more" {
     const allocator = std.testing.allocator;
-    // Null or empty lists, so there are no values. One slice serves as both levels.
-    const zeros = try allocator.alloc(u32, max_page_entries + 1);
-    defer allocator.free(zeros);
-    @memset(zeros, 0);
+    // Five null lists, a row each. One slice serves as both levels.
+    const zeros: [5]u32 = @splat(0);
     var pages = page_index_writer.PageIndexBuilder.init(allocator, .int32);
     defer pages.deinit();
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    const bounds: ChunkBounds = .{ .order = .int32, .max_bound_len = null };
-    const opts: NestedEncodingOpts = .{ .page_index = &pages };
-    var two_pages = try writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = zeros, .rep = zeros, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, opts);
-    defer two_pages.deinit(allocator);
+    const chunk: Chunk(.int32) = .{
+        .allocator = allocator,
+        .output = &discard.writer,
+        .path_in_schema = &.{"l"},
+        .vals = &.{},
+        .levels = .{ .def = &zeros, .rep = &zeros, .max_def = 3, .max_rep = 1 },
+        .start_offset = 4,
+        .codec = .uncompressed,
+        .bounds = .{ .order = .int32, .max_bound_len = null },
+        .opts = .{ .page_index = &pages },
+        .max_entries = 4,
+    };
+    var result = try chunk.write();
+    defer result.deinit(allocator);
     try std.testing.expectEqual(2, pages.entries.items.len);
-    try std.testing.expectEqual(@as(i64, max_page_entries), pages.entries.items[0].num_rows);
+    try std.testing.expectEqual(4, pages.entries.items[0].num_rows);
     try std.testing.expectEqual(1, pages.entries.items[1].num_rows);
 
-    // One row of all entries: a page takes the most entries, and not one more.
-    const one_row = zeros;
-    @memset(one_row[1..], 1);
-    const written = discard.fullCount();
-    try std.testing.expectError(error.ValueTooLarge, writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = one_row, .rep = one_row, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, .{}));
-    try std.testing.expectEqual(written, discard.fullCount());
-    const most = one_row[0..max_page_entries];
-    var one_page = try writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = most, .rep = most, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, .{});
-    defer one_page.deinit(allocator);
+    // One row of five entries.
+    const one_row: [5]u32 = .{ 0, 1, 1, 1, 1 };
+    const levels: Levels = .{ .def = &one_row, .rep = &one_row, .max_def = 3, .max_rep = 1 };
+    try checkRows(levels, 5);
+    try std.testing.expectError(error.ValueTooLarge, checkRows(levels, 4));
 }

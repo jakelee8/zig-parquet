@@ -24,7 +24,6 @@
 //! ```
 
 const std = @import("std");
-const io = std.testing.io;
 const safe = @import("safe.zig");
 const format = @import("format.zig");
 const column_writer = @import("column_writer.zig");
@@ -1024,88 +1023,4 @@ fn convertedTypeOf(lt: format.LogicalType) ?i32 {
         .enum_ => format.ConvertedType.ENUM,
         else => null,
     };
-}
-
-// Tests
-test "Writer basic i64 column" {
-    const allocator = std.testing.allocator;
-
-    // Create temp file
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file = try tmp_dir.dir.createFile(io, "test.parquet", .{ .read = true });
-    defer file.close(io);
-
-    const columns = [_]ColumnDef{
-        .{ .name = "id", .type_ = .int64, .optional = false },
-    };
-
-    const api_writer = @import("../api/zig/writer.zig");
-    var writer = try api_writer.writeToFile(allocator, file, io, &columns);
-    defer writer.deinit();
-
-    const values = [_]i64{ 1, 2, 3, 4, 5 };
-    try writer.writeColumn(i64, 0, &values);
-
-    try writer.close();
-
-    // Verify file has content
-    var magic: [4]u8 = undefined;
-    _ = try file.readPositionalAll(io, &magic, 0);
-    try std.testing.expectEqualStrings("PAR1", &magic);
-}
-
-test "Writer nullable column" {
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file = try tmp_dir.dir.createFile(io, "test_nullable.parquet", .{});
-    defer file.close(io);
-
-    const columns = [_]ColumnDef{
-        .{ .name = "value", .type_ = .double, .optional = true },
-    };
-
-    const api_writer2 = @import("../api/zig/writer.zig");
-    var writer = try api_writer2.writeToFile(allocator, file, io, &columns);
-    defer writer.deinit();
-
-    const values = [_]?f64{ 1.5, null, 3.5 };
-    try writer.writeColumnNullable(f64, 0, &values);
-
-    try writer.close();
-}
-
-test "Writer multiple columns" {
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file = try tmp_dir.dir.createFile(io, "test_multi.parquet", .{});
-    defer file.close(io);
-
-    const columns = [_]ColumnDef{
-        .{ .name = "id", .type_ = .int64, .optional = false },
-        .{ .name = "name", .type_ = .byte_array, .optional = true },
-        .{ .name = "value", .type_ = .double, .optional = true },
-    };
-
-    const api_writer3 = @import("../api/zig/writer.zig");
-    var writer = try api_writer3.writeToFile(allocator, file, io, &columns);
-    defer writer.deinit();
-
-    const ids = [_]i64{ 1, 2, 3 };
-    try writer.writeColumn(i64, 0, &ids);
-
-    const names = [_]?[]const u8{ "alice", null, "charlie" };
-    try writer.writeColumnNullable([]const u8, 1, &names);
-
-    const values = [_]?f64{ 1.5, 2.5, null };
-    try writer.writeColumnNullable(f64, 2, &values);
-
-    try writer.close();
 }

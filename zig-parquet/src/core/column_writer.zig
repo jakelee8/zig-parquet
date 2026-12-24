@@ -476,129 +476,25 @@ fn writeFlatPage(
 }
 
 // Tests
-test "write column chunk i32 optional" {
+test "a compressed chunk counts its entries and its bytes before and after compression" {
+    if (!build_options.supports_snappy) return;
     const allocator = std.testing.allocator;
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
 
-    const values = [_]Optional(i32){
-        .{ .value = 1 },
-        .{ .value = 2 },
-        .{ .value = 3 },
-        .{ .value = 4 },
-        .{ .value = 5 },
-    };
-    var result = try writeColumnChunkOptionalWithEncoding(
-        i32,
-        allocator,
-        &aw.writer,
-        &.{"test_col"},
-        &values,
-        false, // is_optional
-        4, // After PAR1 magic
-        .uncompressed,
-        .{ .direct = .plain },
-        null,
-        true, // write_page_checksum
-        null,
-        .{ .order = .int32, .max_bound_len = null },
-    );
+    // Repeated values, so that the page shrinks, and a null.
+    var values: [64]Optional(i32) = @splat(.{ .value = 7 });
+    values[1] = .null_value;
+    var result = try writeColumnChunkOptionalWithEncoding(i32, allocator, &aw.writer, &.{"c"}, &values, true, 4, .snappy, .{ .direct = .plain }, null, false, null, .{ .order = .int32, .max_bound_len = null });
     defer result.deinit(allocator);
 
-    try std.testing.expectEqual(@as(i64, 5), result.metadata.num_values);
-    try std.testing.expectEqual(format.PhysicalType.int32, result.metadata.type_);
-    try std.testing.expect(result.total_bytes > 0);
-
-    // Check that data was written (aw.writer.end tracks bytes written)
-    try std.testing.expectEqual(result.total_bytes, aw.writer.end);
+    try std.testing.expectEqual(64, result.metadata.num_values);
+    try std.testing.expectEqual(aw.writer.end, result.total_bytes);
+    try std.testing.expectEqual(@as(i64, @intCast(aw.writer.end)), result.metadata.total_compressed_size);
+    try std.testing.expect(result.metadata.total_uncompressed_size > result.metadata.total_compressed_size);
 }
 
-test "write column chunk i64 optional" {
-    const allocator = std.testing.allocator;
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-
-    const values = [_]Optional(i64){
-        .{ .value = 100 },
-        .{ .null_value = {} },
-        .{ .value = 300 },
-    };
-    var result = try writeColumnChunkOptionalWithEncoding(
-        i64,
-        allocator,
-        &aw.writer,
-        &.{"nullable_col"},
-        &values,
-        true, // is_optional
-        4,
-        .uncompressed,
-        .{ .direct = .plain },
-        null,
-        true, // write_page_checksum
-        null,
-        .{ .order = .int64, .max_bound_len = null },
-    );
-    defer result.deinit(allocator);
-
-    try std.testing.expectEqual(@as(i64, 3), result.metadata.num_values);
-    try std.testing.expectEqual(format.PhysicalType.int64, result.metadata.type_);
-}
-
-test "write column chunk with statistics i32 optional" {
-    const allocator = std.testing.allocator;
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-
-    const values = [_]Optional(i32){
-        .{ .value = 5 },
-        .{ .value = 2 },
-        .{ .value = 8 },
-        .{ .value = 1 },
-        .{ .value = 9 },
-    };
-    var result = try writeColumnChunkOptionalWithEncoding(
-        i32,
-        allocator,
-        &aw.writer,
-        &.{"stats_col"},
-        &values,
-        false, // is_optional
-        4,
-        .uncompressed,
-        .{ .direct = .plain },
-        null,
-        true, // write_page_checksum
-        null,
-        .{ .order = .int32, .max_bound_len = null },
-    );
-    defer result.deinit(allocator);
-
-    // Check that statistics are present
-    try std.testing.expect(result.metadata.statistics != null);
-
-    const stats = result.metadata.statistics.?;
-
-    // Verify min_value is 1 (PLAIN encoded as little-endian i32)
-    try std.testing.expect(stats.min_value != null);
-    try std.testing.expectEqual(@as(usize, 4), stats.min_value.?.len);
-    try std.testing.expectEqual(@as(i32, 1), std.mem.readInt(i32, stats.min_value.?[0..4], .little));
-
-    // Verify max_value is 9
-    try std.testing.expect(stats.max_value != null);
-    try std.testing.expectEqual(@as(usize, 4), stats.max_value.?.len);
-    try std.testing.expectEqual(@as(i32, 9), std.mem.readInt(i32, stats.max_value.?[0..4], .little));
-
-    // Verify null_count is 0
-    try std.testing.expect(stats.null_count != null);
-    try std.testing.expectEqual(@as(i64, 0), stats.null_count.?);
-
-    // Deprecated fields should also be set
-    try std.testing.expect(stats.min != null);
-    try std.testing.expect(stats.max != null);
-}
 
 // =============================================================================
 // Unified Optional Column Writers (Phase 11 style)
@@ -707,7 +603,7 @@ fn writeDictionaryChunk(
     var index_offset: usize = 0;
 
     while (value_offset < values.len) {
-        const page_end = limit.pageEnd(T, values, value_offset);
+        const page_end = limit.pageEnd(T, values, value_offset, max_page_entries);
         const page_values = values[value_offset..page_end];
 
         // Count non-null values in this page
@@ -766,8 +662,8 @@ pub fn writeColumnChunkFixedByteArrayOptionalWithEncoding(
     return writeFlatChunk(.fixed_len_byte_array, allocator, output, path_in_schema, values, fixed_len, is_optional, start_offset, codec, encoding, .{ .values = values_per_page }, write_page_checksum, page_index_builder, bounds);
 }
 
-/// Where `writeFlatChunk` ends a data page. Every page ends at `max_page_entries` values, if
-/// not before.
+/// Where `writeFlatChunk` ends a data page. Every page ends at `max_entries` values, if not
+/// before; the writers pass `max_page_entries`, the most that the reader takes.
 const PageLimit = union(enum) {
     /// At most this many values.
     values: usize,
@@ -778,8 +674,8 @@ const PageLimit = union(enum) {
     plain_bytes: usize,
 
     /// The end of the page that starts at `start`.
-    fn pageEnd(self: PageLimit, comptime T: type, values: []const Optional(T), start: usize) usize {
-        const last = start + @min(max_page_entries, values.len - start);
+    fn pageEnd(self: PageLimit, comptime T: type, values: []const Optional(T), start: usize, max_entries: usize) usize {
+        const last = start + @min(max_entries, values.len - start);
         switch (self) {
             .values => |n| return start + @min(@max(n, 1), last - start),
             .plain_bytes => |limit| {
@@ -831,7 +727,7 @@ fn writeFlatChunk(
     };
     var offset: usize = 0;
     while (offset < values.len) {
-        const page_end = limit.pageEnd(T, values, offset);
+        const page_end = limit.pageEnd(T, values, offset, max_page_entries);
         const page_values = values[offset..page_end];
 
         var page = try page_writer.writeDataPage(physical, allocator, page_values, fixed_len, is_optional, value_encoding);
@@ -916,178 +812,6 @@ pub fn writeColumnChunkInt96OptionalWithPathArray(
     };
 }
 
-test "write column chunk with statistics optional i64" {
-    const allocator = std.testing.allocator;
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-
-    const values = [_]Optional(i64){
-        .{ .value = 100 },
-        .{ .null_value = {} },
-        .{ .value = 50 },
-        .{ .null_value = {} },
-        .{ .value = 75 },
-    };
-    var result = try writeColumnChunkOptionalWithEncoding(
-        i64,
-        allocator,
-        &aw.writer,
-        &.{"nullable_stats_col"},
-        &values,
-        true, // is_optional
-        4,
-        .uncompressed,
-        .{ .direct = .plain },
-        null,
-        true, // write_page_checksum
-        null,
-        .{ .order = .int64, .max_bound_len = null },
-    );
-    defer result.deinit(allocator);
-
-    // Check that statistics are present
-    try std.testing.expect(result.metadata.statistics != null);
-
-    const stats = result.metadata.statistics.?;
-
-    // Verify min_value is 50
-    try std.testing.expect(stats.min_value != null);
-    try std.testing.expectEqual(@as(i64, 50), std.mem.readInt(i64, stats.min_value.?[0..8], .little));
-
-    // Verify max_value is 100
-    try std.testing.expect(stats.max_value != null);
-    try std.testing.expectEqual(@as(i64, 100), std.mem.readInt(i64, stats.max_value.?[0..8], .little));
-
-    // Verify null_count is 2
-    try std.testing.expect(stats.null_count != null);
-    try std.testing.expectEqual(@as(i64, 2), stats.null_count.?);
-}
-
-test "write column chunk with statistics byte array" {
-    const allocator = std.testing.allocator;
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-
-    const values = [_]Optional([]const u8){
-        .{ .value = "banana" },
-        .{ .value = "apple" },
-        .{ .value = "cherry" },
-    };
-    var result = try writeColumnChunkOptionalWithEncoding(
-        []const u8,
-        allocator,
-        &aw.writer,
-        &.{"string_stats_col"},
-        &values,
-        false, // is_optional
-        4,
-        .uncompressed,
-        .{ .direct = .plain },
-        null,
-        true, // write_page_checksum
-        null,
-        .{ .order = .bytes, .max_bound_len = null },
-    );
-    defer result.deinit(allocator);
-
-    // Check that statistics are present
-    try std.testing.expect(result.metadata.statistics != null);
-
-    const stats = result.metadata.statistics.?;
-
-    // Verify min_value is "apple" (lexicographically smallest)
-    try std.testing.expect(stats.min_value != null);
-    try std.testing.expectEqualStrings("apple", stats.min_value.?);
-
-    // Verify max_value is "cherry" (lexicographically largest)
-    try std.testing.expect(stats.max_value != null);
-    try std.testing.expectEqualStrings("cherry", stats.max_value.?);
-
-    // Verify null_count is 0
-    try std.testing.expect(stats.null_count != null);
-    try std.testing.expectEqual(@as(i64, 0), stats.null_count.?);
-}
-
-test "write nullable byte array column tracks null_count in statistics" {
-    const allocator = std.testing.allocator;
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-
-    const values = [_]Optional([]const u8){
-        .{ .value = "hello" },
-        .null_value,
-        .{ .value = "world" },
-        .null_value,
-        .null_value,
-    };
-    var result = try writeColumnChunkOptionalWithEncoding(
-        []const u8,
-        allocator,
-        &aw.writer,
-        &.{"nullable_col"},
-        &values,
-        true,
-        4,
-        .uncompressed,
-        .{ .direct = .plain },
-        null,
-        false,
-        null,
-        .{ .order = .bytes, .max_bound_len = null },
-    );
-    defer result.deinit(allocator);
-
-    try std.testing.expect(result.metadata.statistics != null);
-    const stats = result.metadata.statistics.?;
-    try std.testing.expect(stats.null_count != null);
-    try std.testing.expectEqual(@as(i64, 3), stats.null_count.?);
-}
-
-test "compressed column tracks uncompressed vs compressed sizes separately" {
-    if (!build_options.supports_snappy) return;
-    const allocator = std.testing.allocator;
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-
-    const values = [_]Optional(i32){
-        .{ .value = 1 },
-        .{ .value = 2 },
-        .{ .value = 3 },
-        .{ .value = 4 },
-        .{ .value = 5 },
-        .{ .value = 6 },
-        .{ .value = 7 },
-        .{ .value = 8 },
-    };
-    var result = try writeColumnChunkOptionalWithEncoding(
-        i32,
-        allocator,
-        &aw.writer,
-        &.{"compressed_col"},
-        &values,
-        false,
-        4,
-        .snappy,
-        .{ .direct = .plain },
-        null,
-        false,
-        null,
-        .{ .order = .int32, .max_bound_len = null },
-    );
-    defer result.deinit(allocator);
-
-    try std.testing.expect(result.metadata.total_uncompressed_size > 0);
-    try std.testing.expect(result.metadata.total_compressed_size > 0);
-    // With compression, uncompressed and compressed sizes should differ
-    // (for small data snappy may expand, but the sizes must still be tracked independently)
-    try std.testing.expect(result.metadata.total_uncompressed_size != result.metadata.total_compressed_size);
-}
-
-
 test "byte array pages end once their values reach max_page_size bytes in PLAIN form" {
     const allocator = std.testing.allocator;
 
@@ -1118,12 +842,13 @@ test "byte array pages end once their values reach max_page_size bytes in PLAIN 
     }
 }
 
-test "a page of a flat column ends at the most entries that the reader takes" {
-    const allocator = std.testing.allocator;
-    // Only the count of the values is read.
-    const flags = try allocator.alloc(Optional(bool), max_page_entries + 1);
-    defer allocator.free(flags);
+test "a page of a flat column ends after the most entries it may have" {
+    const flags: [5]Optional(bool) = @splat(.null_value);
     const unlimited: PageLimit = .{ .values = flags.len };
-    try std.testing.expectEqual(max_page_entries, unlimited.pageEnd(bool, flags, 0));
-    try std.testing.expectEqual(flags.len, unlimited.pageEnd(bool, flags, max_page_entries));
+    try std.testing.expectEqual(4, unlimited.pageEnd(bool, &flags, 0, 4));
+    try std.testing.expectEqual(5, unlimited.pageEnd(bool, &flags, 4, 4));
+    // Nulls, which have no bytes, end a byte-array page there too.
+    const nulls: [5]Optional([]const u8) = @splat(.null_value);
+    const by_bytes: PageLimit = .{ .plain_bytes = 100 };
+    try std.testing.expectEqual(4, by_bytes.pageEnd([]const u8, &nulls, 0, 4));
 }

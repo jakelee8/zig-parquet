@@ -397,14 +397,17 @@ pub const ColumnDef = struct {
     }
 };
 
-test "decimal byte length matches types table" {
-    for (19..39) |p| {
-        const precision: i32 = @intCast(p);
-        const col = ColumnDef.decimal("x", precision, 0, false);
-        const expected = types_mod.decimalByteLengthRuntime(precision);
-        try std.testing.expectEqual(
-            @as(i32, safe.castTo(i32, expected) catch unreachable), // expected max 16
-            col.type_length.?,
-        );
+test "ColumnDef.decimal takes the smallest physical type that holds the precision" {
+    const cases = [_]struct { i32, format.PhysicalType, ?i32 }{
+        .{ 9, .int32, null },
+        .{ 10, .int64, null },
+        .{ 18, .int64, null },
+        .{ 19, .fixed_len_byte_array, 9 },
+        .{ 38, .fixed_len_byte_array, 16 },
+    };
+    for (cases) |case| {
+        const col = ColumnDef.decimal("x", case[0], 0, false);
+        try std.testing.expectEqual(case[1], col.type_);
+        try std.testing.expectEqual(case[2], col.type_length);
     }
 }
