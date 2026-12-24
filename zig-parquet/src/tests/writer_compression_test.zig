@@ -219,7 +219,7 @@ test "round-trip mixed compression (zstd and uncompressed)" {
 }
 
 test "round-trip with gzip compression" {
-    if (!build_options.enable_gzip) return;
+    if (!build_options.supports_gzip) return;
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -280,7 +280,7 @@ test "round-trip with gzip compression" {
 }
 
 test "round-trip gzip compression with byte arrays" {
-    if (!build_options.enable_gzip) return;
+    if (!build_options.supports_gzip) return;
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -463,7 +463,7 @@ test "round-trip snappy compression with byte arrays" {
 }
 
 test "round-trip with lz4_raw compression" {
-    if (!build_options.enable_lz4) return;
+    if (!build_options.supports_lz4) return;
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -524,7 +524,7 @@ test "round-trip with lz4_raw compression" {
 }
 
 test "round-trip lz4_raw compression with byte arrays" {
-    if (!build_options.enable_lz4) return;
+    if (!build_options.supports_lz4) return;
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -585,7 +585,7 @@ test "round-trip lz4_raw compression with byte arrays" {
 }
 
 test "round-trip with brotli compression" {
-    if (!build_options.enable_brotli) return;
+    if (!build_options.supports_brotli) return;
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -646,7 +646,7 @@ test "round-trip with brotli compression" {
 }
 
 test "round-trip brotli compression with byte arrays" {
-    if (!build_options.enable_brotli) return;
+    if (!build_options.supports_brotli) return;
     const allocator = std.testing.allocator;
 
     var tmp_dir = std.testing.tmpDir(.{});

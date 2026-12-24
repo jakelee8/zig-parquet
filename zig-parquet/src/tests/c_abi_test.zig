@@ -652,8 +652,17 @@ test "C ABI: version and codec support" {
     const version = std.mem.sliceTo(c_introspect.getVersion(), 0);
     try std.testing.expect(version.len > 0);
 
-    // Uncompressed is always supported
-    try std.testing.expectEqual(@as(c_int, 1), c_introspect.isCodecSupported(0));
+    // A codec is reported as supported exactly when data can be written with it
+    for (std.enums.values(parquet.format.CompressionCodec)) |codec| {
+        const supported: c_int = if (parquet.internals.compress.compress(std.testing.allocator, "data", codec)) |data| blk: {
+            std.testing.allocator.free(data);
+            break :blk 1;
+        } else |err| switch (err) {
+            error.UnsupportedCompression => 0,
+            else => return err,
+        };
+        try std.testing.expectEqual(supported, c_introspect.isCodecSupported(@intFromEnum(codec)));
+    }
 
     // Invalid codec is not supported
     try std.testing.expectEqual(@as(c_int, 0), c_introspect.isCodecSupported(99));

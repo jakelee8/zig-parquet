@@ -13,31 +13,11 @@ const SchemaNode = parquet.SchemaNode;
 const Interval = parquet.types.Interval;
 
 const ALL_CODECS = blk: {
-    var codecs: [6]parquet.format.CompressionCodec = undefined;
-    var n: usize = 0;
-    codecs[n] = .uncompressed;
-    n += 1;
-    if (build_options.supports_zstd) {
-        codecs[n] = .zstd;
-        n += 1;
+    var codecs: []const parquet.format.CompressionCodec = &.{};
+    for (std.enums.values(parquet.format.CompressionCodec)) |codec| {
+        if (parquet.internals.compress.isSupported(codec)) codecs = codecs ++ .{codec};
     }
-    if (build_options.enable_gzip) {
-        codecs[n] = .gzip;
-        n += 1;
-    }
-    if (build_options.supports_snappy) {
-        codecs[n] = .snappy;
-        n += 1;
-    }
-    if (build_options.enable_lz4) {
-        codecs[n] = .lz4_raw;
-        n += 1;
-    }
-    if (build_options.enable_brotli) {
-        codecs[n] = .brotli;
-        n += 1;
-    }
-    break :blk codecs[0..n].*;
+    break :blk codecs;
 };
 
 fn codecName(codec: parquet.format.CompressionCodec) []const u8 {
@@ -3160,7 +3140,7 @@ test "path properties with non-matching path are silently ignored" {
 }
 
 test "per-leaf compression verified in file metadata" {
-    if (!build_options.enable_gzip or !build_options.supports_snappy or !build_options.supports_zstd) return;
+    if (!build_options.supports_gzip or !build_options.supports_snappy or !build_options.supports_zstd) return;
     const allocator = std.testing.allocator;
 
     var writer = try parquet.createBufferDynamic(allocator);

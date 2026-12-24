@@ -1,8 +1,6 @@
 //! Helpers shared by tests.
 
 const std = @import("std");
-const build_options = @import("build_options");
-const format = @import("format.zig");
 const SeekableReader = @import("seekable_reader.zig").SeekableReader;
 
 /// Returns `str` repeated `n` times. Replaces the `str ** n` operator removed in Zig 0.17.
@@ -12,12 +10,12 @@ pub inline fn repeatString(comptime n: usize, comptime str: []const u8) []const 
     return @ptrCast(&buf);
 }
 
-/// A `SeekableReader` over `data` that records the offset and length of each `readAt`.
 /// A thread-safe allocator for tests that reports leaks (`deinit` returns `.leak`) but records
 /// no stack traces. Capturing a stack trace on every allocation takes most of the run time of
 /// tests that allocate many times, such as batch reads of a few rows.
 pub const LeakCheckAllocator = std.heap.DebugAllocator(.{ .stack_trace_frames = 0 });
 
+/// A `SeekableReader` over `data` that records the offset and length of each `readAt`.
 pub const RecordingSource = struct {
     data: []const u8,
     allocator: std.mem.Allocator,
@@ -53,16 +51,3 @@ pub const RecordingSource = struct {
         return self.data.len;
     }
 };
-
-/// Whether this build can read and write data of `codec`.
-pub fn codecBuilt(codec: format.CompressionCodec) bool {
-    return switch (codec) {
-        .uncompressed => true,
-        .zstd => build_options.supports_zstd,
-        .gzip => build_options.supports_gzip,
-        .snappy => build_options.supports_snappy,
-        .lz4_raw => build_options.supports_lz4,
-        .brotli => build_options.supports_brotli,
-        else => false,
-    };
-}

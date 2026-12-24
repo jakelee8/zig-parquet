@@ -1,7 +1,7 @@
 //! Cross-implementation Brotli tests
 //!
 //! Validates interoperability between C libbrotli and pure Zig Brotli implementations.
-//! Cross-impl tests run when both are compiled in: -Dcodecs=brotli,zig-brotli
+//! Cross-impl tests run when both are compiled in: -Dcodecs=c-brotli,brotli
 //! Edge-case tests always run (Zig-only round-trips) with cross-validation when available.
 
 const std = @import("std");

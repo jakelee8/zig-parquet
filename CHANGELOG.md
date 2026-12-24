@@ -56,6 +56,7 @@ All notable changes to this project will be documented in this file.
 - A decimal scale below 0 or above the precision is refused with `error.InvalidSchema` on Arrow import; the file could not be read.
 - Flat map columns take Arrow keys and values of logical types in their own formats, and flat list columns take large lists.
 - A C or WASM writer whose output refused the first write of the schema takes no new schema; it wrote a damaged file.
+- `zp_codec_supported` (C and WASM) returned 0 for gzip, LZ4 and brotli in builds that have only the Zig codecs, which read and write them.
 - The WASM TypeScript declarations of the examples give `ZP_CODEC_BROTLI`, `ZP_CODEC_ZSTD` and `ZP_CODEC_LZ4_RAW` the values 4, 6 and 7. The freestanding WASM example's module exports the library's API again.
 - `libparquet.h` says that limit errors are `ZP_ERROR_OUT_OF_MEMORY`, that buffers and callbacks must outlive open streams, that an Arrow writer takes one row group, and that the row group size has no effect on it.
 - `pqi cat` (table) dropped rows when the footer's row count was lower than the row groups', and `pqi page-index` reported a file with damaged indexes as having none.

@@ -35,6 +35,19 @@ pub const DecompressError = error{
     OutOfMemory,
 };
 
+/// Whether this build can read and write data of `codec`.
+pub fn isSupported(codec: format.CompressionCodec) bool {
+    return switch (codec) {
+        .uncompressed => true,
+        .zstd => build_options.supports_zstd,
+        .gzip => build_options.supports_gzip,
+        .snappy => build_options.supports_snappy,
+        .lz4_raw => build_options.supports_lz4,
+        .brotli => build_options.supports_brotli,
+        else => false,
+    };
+}
+
 /// Compress data based on the codec
 pub fn compress(
     allocator: std.mem.Allocator,

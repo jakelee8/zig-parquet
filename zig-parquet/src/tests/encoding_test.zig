@@ -119,7 +119,7 @@ test "read compression_zstd.parquet" {
 }
 
 test "read compression_gzip.parquet" {
-    if (!build_options.enable_gzip) return;
+    if (!build_options.supports_gzip) return;
     const allocator = std.testing.allocator;
 
     const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/compression/compression_gzip.parquet", .{}) catch |err| {
@@ -269,7 +269,7 @@ test "read compression_snappy.parquet" {
 }
 
 test "read compression_lz4.parquet" {
-    if (!build_options.enable_lz4) return;
+    if (!build_options.supports_lz4) return;
     const allocator = std.testing.allocator;
 
     const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/compression/compression_lz4.parquet", .{}) catch |err| {
