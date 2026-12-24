@@ -106,20 +106,11 @@ pub fn flattenMap(
                 num_slots = std.math.add(usize, num_slots, 1) catch return error.OutOfMemory;
             },
             .value => |entries| {
-                if (entries.len == 0) {
-                    num_slots = std.math.add(usize, num_slots, 1) catch return error.OutOfMemory;
-                } else {
-                    num_slots = std.math.add(usize, num_slots, entries.len) catch return error.OutOfMemory;
-                    num_keys = std.math.add(usize, num_keys, entries.len) catch return error.OutOfMemory;
-                    for (entries) |entry| {
-                        switch (entry.value) {
-                            .value => {
-                                num_values = std.math.add(usize, num_values, 1) catch return error.OutOfMemory;
-                            },
-                            .null_value => {},
-                        }
-                    }
-                }
+                // An empty map has one slot.
+                num_slots = std.math.add(usize, num_slots, @max(entries.len, 1)) catch return error.OutOfMemory;
+                // No more keys and values than slots, so their counts cannot overflow.
+                num_keys += entries.len;
+                for (entries) |entry| num_values += @intFromBool(entry.value == .value);
             },
         }
     }
@@ -135,27 +126,25 @@ pub fn flattenMap(
     errdefer allocator.free(rep_levels);
 
     var keys = try allocator.alloc(K, num_keys);
-    var keys_initialized: usize = 0;
+    var key_idx: usize = 0;
     errdefer {
         if (K == []const u8) {
-            for (keys[0..keys_initialized]) |k| allocator.free(k);
+            for (keys[0..key_idx]) |k| allocator.free(k);
         }
         allocator.free(keys);
     }
 
     var values = try allocator.alloc(V, num_values);
-    var values_initialized: usize = 0;
+    var value_idx: usize = 0;
     errdefer {
         if (V == []const u8) {
-            for (values[0..values_initialized]) |v| allocator.free(v);
+            for (values[0..value_idx]) |v| allocator.free(v);
         }
         allocator.free(values);
     }
 
     // Second pass: fill in levels and values
     var slot_idx: usize = 0;
-    var key_idx: usize = 0;
-    var value_idx: usize = 0;
 
     for (maps) |map_opt| {
         switch (map_opt) {
@@ -181,12 +170,7 @@ pub fn flattenMap(
 
                         // Key is always present (REQUIRED)
                         key_def_levels[slot_idx] = 2;
-                        if (K == []const u8) {
-                            keys[key_idx] = try allocator.dupe(u8, entry.key);
-                            keys_initialized += 1;
-                        } else {
-                            keys[key_idx] = entry.key;
-                        }
+                        keys[key_idx] = if (K == []const u8) try allocator.dupe(u8, entry.key) else entry.key;
                         key_idx += 1;
 
                         // Value may be null
@@ -196,12 +180,7 @@ pub fn flattenMap(
                             },
                             .value => |v| {
                                 value_def_levels[slot_idx] = value_max_def;
-                                if (V == []const u8) {
-                                    values[value_idx] = try allocator.dupe(u8, v);
-                                    values_initialized += 1;
-                                } else {
-                                    values[value_idx] = v;
-                                }
+                                values[value_idx] = if (V == []const u8) try allocator.dupe(u8, v) else v;
                                 value_idx += 1;
                             },
                         }

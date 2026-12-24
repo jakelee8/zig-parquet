@@ -15,9 +15,7 @@
 const std = @import("std");
 const safe = @import("safe.zig");
 const format = @import("format.zig");
-const thrift = @import("thrift/mod.zig");
 const page_writer = @import("page_writer.zig");
-const compress = @import("compress/mod.zig");
 const rle_encoder = @import("encoding/rle_encoder.zig");
 const statistics = @import("statistics.zig");
 const page_index_writer = @import("page_index_writer.zig");
@@ -192,116 +190,34 @@ fn Dictionary(comptime kind: Kind) type {
                 if (dict.exceedsCardinality(limits.cardinality_threshold, i)) return null;
             }
 
-            const n = dict.entries.items.len;
-            const bit_width: u5 = if (n <= 1) 0 else try safe.castTo(u5, std.math.log2_int(usize, n - 1) + 1);
+            const bit_width = try dict.bitWidth();
             const page = try page_writer.encodeValues(comptime physicalType(kind), allocator, dict.entries.items, 0, .plain);
             errdefer allocator.free(page);
             return .{
                 .indices = try dict.indices.toOwnedSlice(allocator),
                 .page = page,
-                .count = n,
+                .count = dict.entries.items.len,
                 .bit_width = bit_width,
             };
         }
     };
 }
 
-/// Writes compressed pages and counts the bytes written.
-const PageOutput = struct {
-    allocator: Allocator,
-    output: *std.Io.Writer,
-    codec: format.CompressionCodec,
-    write_page_checksum: bool,
-    compressed_bytes: usize = 0,
-    uncompressed_bytes: usize = 0,
-
-    const Page = union(enum) {
-        data: struct { num_values: usize, encoding: format.Encoding },
-        dictionary: usize,
-    };
-
-    /// Compresses and writes one page. Returns its size in the file, header included.
-    fn write(self: *PageOutput, data: []const u8, page: Page) ColumnWriteError!usize {
-        const compressed: []const u8 = if (self.codec == .uncompressed)
-            data
-        else
-            compress.compress(self.allocator, data, self.codec) catch |err| return switch (err) {
-                error.UnsupportedCompression => error.UnsupportedCompression,
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.CompressionError,
-            };
-        defer if (self.codec != .uncompressed) self.allocator.free(compressed);
-
-        const header: format.PageHeader = .{
-            .type_ = switch (page) {
-                .data => .data_page,
-                .dictionary => .dictionary_page,
-            },
-            .uncompressed_page_size = try safe.castTo(i32, data.len),
-            .compressed_page_size = try safe.castTo(i32, compressed.len),
-            .crc = if (self.write_page_checksum) column_writer.computePageCrc(compressed) else null,
-            .data_page_header = switch (page) {
-                .data => |d| .{
-                    .num_values = try safe.castTo(i32, d.num_values),
-                    .encoding = d.encoding,
-                    .definition_level_encoding = .rle,
-                    .repetition_level_encoding = .rle,
-                    .statistics = null,
-                },
-                .dictionary => null,
-            },
-            .dictionary_page_header = switch (page) {
-                .data => null,
-                .dictionary => |n| .{
-                    .num_values = try safe.castTo(i32, n),
-                    .encoding = .plain,
-                    .is_sorted = false,
-                },
-            },
-        };
-        var tw = thrift.CompactWriter.init(self.allocator);
-        defer tw.deinit();
-        header.serialize(&tw) catch return error.OutOfMemory;
-        const header_bytes = tw.getWritten();
-
-        self.output.writeAll(header_bytes) catch return error.WriteError;
-        self.output.writeAll(compressed) catch return error.WriteError;
-
-        const page_bytes = std.math.add(usize, header_bytes.len, compressed.len) catch return error.IntegerOverflow;
-        self.compressed_bytes = std.math.add(usize, self.compressed_bytes, page_bytes) catch return error.IntegerOverflow;
-        const uncompressed = std.math.add(usize, header_bytes.len, data.len) catch return error.IntegerOverflow;
-        self.uncompressed_bytes = std.math.add(usize, self.uncompressed_bytes, uncompressed) catch return error.IntegerOverflow;
-        return page_bytes;
-    }
-};
-
-/// Repetition levels, definition levels and `value_bytes` of entries `[e0, e1)`, as a data
-/// page v1 body.
-fn pageBody(allocator: Allocator, levels: Levels, e0: usize, e1: usize, value_bytes: []const []const u8) ColumnWriteError![]u8 {
+/// Repetition levels, definition levels, `prefix` and `value_bytes` of entries `[e0, e1)`, as
+/// a data page v1 body.
+fn pageBody(allocator: Allocator, levels: Levels, e0: usize, e1: usize, prefix: []const u8, value_bytes: []const u8) ColumnWriteError![]u8 {
     const rep: []const u8 = if (levels.max_rep > 0)
         try rle_encoder.encodeLevelsWithLength(allocator, levels.rep[e0..e1], levels.max_rep)
     else
         &.{};
-    defer if (levels.max_rep > 0) allocator.free(rep);
+    defer allocator.free(rep);
     const def: []const u8 = if (levels.max_def > 0)
         try rle_encoder.encodeLevelsWithLength(allocator, levels.def[e0..e1], levels.max_def)
     else
         &.{};
-    defer if (levels.max_def > 0) allocator.free(def);
+    defer allocator.free(def);
 
-    var len = rep.len + def.len;
-    for (value_bytes) |part| len += part.len;
-    const body = try allocator.alloc(u8, len);
-    var at: usize = 0;
-    for ([_][]const u8{ rep, def }) |part| {
-        @memcpy(body[at..][0..part.len], part);
-        at += part.len;
-    }
-    for (value_bytes) |part| {
-        @memcpy(body[at..][0..part.len], part);
-        at += part.len;
-    }
-    return body;
+    return std.mem.concat(allocator, u8, &.{ rep, def, prefix, value_bytes });
 }
 
 /// One column chunk being written.
@@ -340,14 +256,14 @@ fn Chunk(comptime kind: Kind) type {
                 },
             };
 
-            var out: PageOutput = .{
+            var pages: column_writer.ChunkPages = .{
                 .allocator = allocator,
                 .output = self.output,
                 .codec = self.codec,
                 .write_page_checksum = self.opts.write_page_checksum,
+                .start_offset = self.start_offset,
             };
-            if (dict) |d| _ = try out.write(d.page, .{ .dictionary = d.count });
-            const data_page_offset = self.start_offset + try safe.castTo(i64, out.compressed_bytes);
+            if (dict) |d| _ = try pages.write(d.page, .{ .dictionary = d.count });
 
             var chunk_stats: statistics.StatisticsBuilder(Elem(kind)) = .init(self.bounds.order);
 
@@ -385,21 +301,18 @@ fn Chunk(comptime kind: Kind) type {
                 }
 
                 const page_vals = vals[v0..v];
-                var value_bytes: []u8 = undefined;
-                var bit_width_byte: [1]u8 = undefined;
-                if (dict) |d| {
-                    bit_width_byte[0] = d.bit_width;
-                    value_bytes = rle_encoder.encode(allocator, d.indices[v0..v], d.bit_width) catch return error.OutOfMemory;
-                } else {
-                    value_bytes = try page_writer.encodeValues(comptime physicalType(kind), allocator, page_vals, fixed_len, value_encoding);
-                }
+                const value_bytes = if (dict) |d|
+                    rle_encoder.encode(allocator, d.indices[v0..v], d.bit_width) catch return error.OutOfMemory
+                else
+                    try page_writer.encodeValues(comptime physicalType(kind), allocator, page_vals, fixed_len, value_encoding);
                 defer allocator.free(value_bytes);
-                const parts: []const []const u8 = if (dict != null) &.{ &bit_width_byte, value_bytes } else &.{value_bytes};
-                const body = try pageBody(allocator, self.levels, e0, e, parts);
+                // Dictionary indices follow their bit width.
+                const bit_width: [1]u8 = .{if (dict) |d| d.bit_width else 0};
+                const body = try pageBody(allocator, self.levels, e0, e, bit_width[0..@intFromBool(dict != null)], value_bytes);
                 defer allocator.free(body);
 
-                const page_offset = self.start_offset + try safe.castTo(i64, out.compressed_bytes);
-                const page_bytes = try out.write(body, .{ .data = .{ .num_values = e - e0, .encoding = value_encoding } });
+                const page_offset = try pages.nextOffset();
+                const page_bytes = try pages.write(body, .{ .data = .{ .num_values = e - e0, .encoding = value_encoding } });
 
                 var page_stats: statistics.StatisticsBuilder(Elem(kind)) = .init(self.bounds.order);
                 page_stats.update(page_vals);
@@ -412,31 +325,7 @@ fn Chunk(comptime kind: Kind) type {
                 if (e0 >= num_entries) break;
             }
 
-            const path = try column_writer.dupePath(allocator, self.path_in_schema);
-            errdefer column_writer.freePath(allocator, path);
-            const encodings = if (dict != null)
-                try allocator.dupe(format.Encoding, &.{ .plain, .rle, .rle_dictionary })
-            else
-                try allocator.dupe(format.Encoding, &.{ .rle, value_encoding });
-            errdefer allocator.free(encodings);
-
-            return .{
-                .metadata = .{
-                    .type_ = physicalType(kind),
-                    .encodings = encodings,
-                    .path_in_schema = path,
-                    .codec = self.codec,
-                    .num_values = try safe.castTo(i64, num_entries),
-                    .total_uncompressed_size = try safe.castTo(i64, out.uncompressed_bytes),
-                    .total_compressed_size = try safe.castTo(i64, out.compressed_bytes),
-                    .data_page_offset = data_page_offset,
-                    .index_page_offset = null,
-                    .dictionary_page_offset = if (dict != null) self.start_offset else null,
-                    .statistics = chunk_stats.build(allocator, self.bounds.max_bound_len) catch return error.OutOfMemory,
-                },
-                .file_offset = self.start_offset,
-                .total_bytes = out.compressed_bytes,
-            };
+            return pages.finish(Elem(kind), self.path_in_schema, physicalType(kind), value_encoding, num_entries, &chunk_stats, self.bounds.max_bound_len);
         }
     };
 }

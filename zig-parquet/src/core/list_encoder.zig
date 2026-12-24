@@ -74,19 +74,10 @@ pub fn flattenList(
                 num_slots = std.math.add(usize, num_slots, 1) catch return error.OutOfMemory;
             },
             .value => |elements| {
-                if (elements.len == 0) {
-                    num_slots = std.math.add(usize, num_slots, 1) catch return error.OutOfMemory;
-                } else {
-                    num_slots = std.math.add(usize, num_slots, elements.len) catch return error.OutOfMemory;
-                    for (elements) |elem| {
-                        switch (elem) {
-                            .value => {
-                                num_values = std.math.add(usize, num_values, 1) catch return error.OutOfMemory;
-                            },
-                            .null_value => {},
-                        }
-                    }
-                }
+                // An empty list has one slot.
+                num_slots = std.math.add(usize, num_slots, @max(elements.len, 1)) catch return error.OutOfMemory;
+                // No more values than slots, so their count cannot overflow.
+                for (elements) |elem| num_values += @intFromBool(elem == .value);
             },
         }
     }
@@ -99,10 +90,10 @@ pub fn flattenList(
     errdefer allocator.free(rep_levels);
 
     var values = try allocator.alloc(T, num_values);
-    var values_initialized: usize = 0;
+    var value_idx: usize = 0;
     errdefer {
         if (T == []const u8) {
-            for (values[0..values_initialized]) |v| allocator.free(v);
+            for (values[0..value_idx]) |v| allocator.free(v);
         }
         allocator.free(values);
     }
@@ -113,7 +104,6 @@ pub fn flattenList(
 
     // Second pass: fill in levels and values
     var slot_idx: usize = 0;
-    var value_idx: usize = 0;
 
     for (lists) |list_opt| {
         switch (list_opt) {
@@ -137,12 +127,7 @@ pub fn flattenList(
                             },
                             .value => |v| {
                                 def_levels[slot_idx] = value_def;
-                                if (T == []const u8) {
-                                    values[value_idx] = try allocator.dupe(u8, v);
-                                    values_initialized += 1;
-                                } else {
-                                    values[value_idx] = v;
-                                }
+                                values[value_idx] = if (T == []const u8) try allocator.dupe(u8, v) else v;
                                 value_idx += 1;
                             },
                         }

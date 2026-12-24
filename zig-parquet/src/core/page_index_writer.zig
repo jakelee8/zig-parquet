@@ -124,16 +124,17 @@ pub const PageIndexBuilder = struct {
         const null_pages = try allocator.alloc(bool, n);
         errdefer allocator.free(null_pages);
 
+        // Filled with empty strings, so that all of them can be freed on an error.
         const mins = try allocator.alloc([]const u8, n);
-        var mins_count: usize = 0;
+        @memset(mins, "");
         errdefer {
-            for (mins[0..mins_count]) |m| allocator.free(m);
+            for (mins) |m| allocator.free(m);
             allocator.free(mins);
         }
         const maxs = try allocator.alloc([]const u8, n);
-        var maxs_count: usize = 0;
+        @memset(maxs, "");
         errdefer {
-            for (maxs[0..maxs_count]) |m| allocator.free(m);
+            for (maxs) |m| allocator.free(m);
             allocator.free(maxs);
         }
         const null_counts = try allocator.alloc(i64, n);
@@ -148,9 +149,7 @@ pub const PageIndexBuilder = struct {
                 .unknown => unreachable, // returned above
             };
             mins[i] = try allocator.dupe(u8, range.min);
-            mins_count = i + 1;
             maxs[i] = try allocator.dupe(u8, range.max);
-            maxs_count = i + 1;
             null_counts[i] = entry.null_count;
         }
 
@@ -186,7 +185,7 @@ pub const PageIndexBuilder = struct {
             previous = range;
         }
 
-        if (ascending and descending) return .ascending; // all equal — pick ascending
+        // Both hold when all pages are equal: ascending then.
         if (ascending) return .ascending;
         if (descending) return .descending;
         return .unordered;

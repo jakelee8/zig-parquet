@@ -142,43 +142,39 @@ pub const ColumnDef = struct {
 
     /// Create a MAP of STRING to INT32
     pub fn mapStringInt32(name: []const u8, value_optional: bool) ColumnDef {
-        var def = map(name, .byte_array, .int32, value_optional);
-        def.logical_type = .string; // key
-        return def;
+        return stringMap(name, .int32, value_optional);
     }
 
     /// Create a MAP of STRING to INT64
     pub fn mapStringInt64(name: []const u8, value_optional: bool) ColumnDef {
-        var def = map(name, .byte_array, .int64, value_optional);
-        def.logical_type = .string; // key
-        return def;
+        return stringMap(name, .int64, value_optional);
     }
 
     /// Create a MAP of STRING to STRING
     pub fn mapStringString(name: []const u8, value_optional: bool) ColumnDef {
-        var def = map(name, .byte_array, .byte_array, value_optional);
-        def.logical_type = .string; // key
+        var def = stringMap(name, .byte_array, value_optional);
         def.map_value_logical_type = .string;
         return def;
     }
 
     /// Create a MAP of STRING to FLOAT
     pub fn mapStringFloat32(name: []const u8, value_optional: bool) ColumnDef {
-        var def = map(name, .byte_array, .float, value_optional);
-        def.logical_type = .string; // key
-        return def;
+        return stringMap(name, .float, value_optional);
     }
 
     /// Create a MAP of STRING to DOUBLE
     pub fn mapStringFloat64(name: []const u8, value_optional: bool) ColumnDef {
-        var def = map(name, .byte_array, .double, value_optional);
-        def.logical_type = .string; // key
-        return def;
+        return stringMap(name, .double, value_optional);
     }
 
     /// Create a MAP of STRING to BOOLEAN
     pub fn mapStringBool(name: []const u8, value_optional: bool) ColumnDef {
-        var def = map(name, .byte_array, .boolean, value_optional);
+        return stringMap(name, .boolean, value_optional);
+    }
+
+    /// A map whose keys are strings.
+    fn stringMap(name: []const u8, value_type: format.PhysicalType, value_optional: bool) ColumnDef {
+        var def = map(name, .byte_array, value_type, value_optional);
         def.logical_type = .string; // key
         return def;
     }
@@ -256,30 +252,17 @@ pub const ColumnDef = struct {
         std.debug.assert(precision >= 1 and precision <= 38);
         std.debug.assert(scale >= 0 and scale <= precision);
 
-        if (precision <= 9) {
-            return .{
-                .name = name,
-                .type_ = .int32,
-                .optional = optional,
-                .logical_type = .{ .decimal = .{ .precision = precision, .scale = scale } },
-            };
-        } else if (precision <= 18) {
-            return .{
-                .name = name,
-                .type_ = .int64,
-                .optional = optional,
-                .logical_type = .{ .decimal = .{ .precision = precision, .scale = scale } },
-            };
-        } else {
-            const byte_len = safe.castTo(i32, types_mod.decimalByteLengthRuntime(precision)) catch unreachable; // max 16 for precision 1-38
-            return .{
-                .name = name,
-                .type_ = .fixed_len_byte_array,
-                .optional = optional,
-                .type_length = byte_len,
-                .logical_type = .{ .decimal = .{ .precision = precision, .scale = scale } },
-            };
-        }
+        const physical: format.PhysicalType = if (precision <= 9) .int32 else if (precision <= 18) .int64 else .fixed_len_byte_array;
+        return .{
+            .name = name,
+            .type_ = physical,
+            .optional = optional,
+            .type_length = if (physical == .fixed_len_byte_array)
+                safe.castTo(i32, types_mod.decimalByteLengthRuntime(precision)) catch unreachable // max 16 for precision 1-38
+            else
+                null,
+            .logical_type = .{ .decimal = .{ .precision = precision, .scale = scale } },
+        };
     }
 
     /// Create a UUID column (FIXED_LEN_BYTE_ARRAY(16))
@@ -295,61 +278,41 @@ pub const ColumnDef = struct {
 
     /// Create an INT8 column (INT32 with INT(8,signed) annotation)
     pub fn int8(name: []const u8, optional: bool) ColumnDef {
-        return .{
-            .name = name,
-            .type_ = .int32,
-            .optional = optional,
-            .logical_type = .{ .int = .{ .bit_width = 8, .is_signed = true } },
-        };
+        return integer(name, .int32, 8, true, optional);
     }
 
     /// Create an INT16 column (INT32 with INT(16,signed) annotation)
     pub fn int16(name: []const u8, optional: bool) ColumnDef {
-        return .{
-            .name = name,
-            .type_ = .int32,
-            .optional = optional,
-            .logical_type = .{ .int = .{ .bit_width = 16, .is_signed = true } },
-        };
+        return integer(name, .int32, 16, true, optional);
     }
 
     /// Create a UINT8 column (INT32 with INT(8,unsigned) annotation)
     pub fn uint8(name: []const u8, optional: bool) ColumnDef {
-        return .{
-            .name = name,
-            .type_ = .int32,
-            .optional = optional,
-            .logical_type = .{ .int = .{ .bit_width = 8, .is_signed = false } },
-        };
+        return integer(name, .int32, 8, false, optional);
     }
 
     /// Create a UINT16 column (INT32 with INT(16,unsigned) annotation)
     pub fn uint16(name: []const u8, optional: bool) ColumnDef {
-        return .{
-            .name = name,
-            .type_ = .int32,
-            .optional = optional,
-            .logical_type = .{ .int = .{ .bit_width = 16, .is_signed = false } },
-        };
+        return integer(name, .int32, 16, false, optional);
     }
 
     /// Create a UINT32 column (INT32 with INT(32,unsigned) annotation)
     pub fn uint32(name: []const u8, optional: bool) ColumnDef {
-        return .{
-            .name = name,
-            .type_ = .int32,
-            .optional = optional,
-            .logical_type = .{ .int = .{ .bit_width = 32, .is_signed = false } },
-        };
+        return integer(name, .int32, 32, false, optional);
     }
 
     /// Create a UINT64 column (INT64 with INT(64,unsigned) annotation)
     pub fn uint64(name: []const u8, optional: bool) ColumnDef {
+        return integer(name, .int64, 64, false, optional);
+    }
+
+    /// A column of `physical` with an INT annotation.
+    fn integer(name: []const u8, physical: format.PhysicalType, bit_width: i8, is_signed: bool, optional: bool) ColumnDef {
         return .{
             .name = name,
-            .type_ = .int64,
+            .type_ = physical,
             .optional = optional,
-            .logical_type = .{ .int = .{ .bit_width = 64, .is_signed = false } },
+            .logical_type = .{ .int = .{ .bit_width = bit_width, .is_signed = is_signed } },
         };
     }
 
