@@ -218,9 +218,10 @@ pub fn writeDataPage(
     }
 
     const encoded_values = try encodeValues(physical, allocator, non_null_values.items, fixed_len, encoding);
-    defer allocator.free(encoded_values);
+    // Without levels the values are the page.
+    defer if (is_optional) allocator.free(encoded_values);
     return .{
-        .data = try std.mem.concat(allocator, u8, &.{ def_levels, encoded_values }),
+        .data = if (is_optional) try std.mem.concat(allocator, u8, &.{ def_levels, encoded_values }) else encoded_values,
         .num_values = values.len,
         .num_non_null = non_null_values.items.len,
     };
