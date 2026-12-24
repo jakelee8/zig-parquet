@@ -326,19 +326,6 @@ fn recordFlatPage(
     return recordPage(T, chunk, page, page_index, offset, page_bytes, try safe.castTo(i64, first_row), try safe.castTo(i64, page_values.len));
 }
 
-/// Map a Zig type to Parquet physical type (comptime)
-fn typeToPhysicalType(comptime T: type) format.PhysicalType {
-    return switch (T) {
-        i32 => .int32,
-        i64 => .int64,
-        f32 => .float,
-        f64 => .double,
-        bool => .boolean,
-        []const u8 => .byte_array,
-        else => @compileError("Unsupported type for Parquet: " ++ @typeName(T)),
-    };
-}
-
 // Tests
 test "write column chunk i32 optional" {
     const allocator = std.testing.allocator;
@@ -503,7 +490,7 @@ pub fn writeColumnChunkOptionalWithEncoding(
             .{ .values = @max(1, (mps *| 8) / (if (T == bool) 1 else @bitSizeOf(T))) }
     else
         .{ .values = values.len };
-    return writeFlatChunk(comptime typeToPhysicalType(T), allocator, output, path_in_schema, values, 0, is_optional, start_offset, codec, encoding, limit, write_page_checksum, page_index_builder, bounds);
+    return writeFlatChunk(comptime page_writer.physicalTypeOf(T), allocator, output, path_in_schema, values, 0, is_optional, start_offset, codec, encoding, limit, write_page_checksum, page_index_builder, bounds);
 }
 
 /// Writes a flat column chunk as a dictionary page and RLE_DICTIONARY data pages, or in
@@ -523,7 +510,7 @@ fn writeDictionaryChunk(
     page_index_builder: ?*page_index_writer.PageIndexBuilder,
     bounds: ChunkBounds,
 ) ColumnWriteError!ColumnChunkResult {
-    const physical = comptime typeToPhysicalType(T);
+    const physical = comptime page_writer.physicalTypeOf(T);
     if (!page_writer.hasDictionary(physical)) return error.UnsupportedEncoding;
     const fallback: ValueEncoding = .{ .direct = limits.fallback };
     // An empty column has no dictionary.
@@ -560,13 +547,8 @@ fn writeDictionaryChunk(
     // Compress dictionary data if needed
     const dict_compressed: []const u8 = if (codec == .uncompressed)
         dict_data
-    else blk: {
-        break :blk compress.compress(allocator, dict_data, codec) catch |err| switch (err) {
-            error.UnsupportedCompression => return error.UnsupportedCompression,
-            error.CompressionError => return error.CompressionError,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-    };
+    else
+        try compress.compress(allocator, dict_data, codec);
     defer if (codec != .uncompressed) allocator.free(dict_compressed);
 
     // Write dictionary page header
@@ -630,40 +612,22 @@ fn writeDictionaryChunk(
         defer allocator.free(rle_data);
 
         // Optional columns always need definition levels, even when all values are non-null
-        const data_page_uncompressed = if (is_optional) blk: {
-            var page_def_levels = allocator.alloc(bool, page_values.len) catch return error.OutOfMemory;
+        const def_level_data: []const u8 = if (is_optional) blk: {
+            const page_def_levels = try allocator.alloc(bool, page_values.len);
             defer allocator.free(page_def_levels);
+            for (page_values, page_def_levels) |v, *defined| defined.* = v != .null_value;
+            break :blk try rle_encoder.encodeDefLevelsWithLength(allocator, page_def_levels);
+        } else &.{};
+        defer if (is_optional) allocator.free(def_level_data);
 
-            for (page_values, 0..) |v, i| {
-                page_def_levels[i] = v != .null_value;
-            }
-
-            const def_level_data = rle_encoder.encodeDefLevelsWithLength(allocator, page_def_levels) catch return error.OutOfMemory;
-            defer allocator.free(def_level_data);
-
-            const page_data = allocator.alloc(u8, def_level_data.len + 1 + rle_data.len) catch return error.OutOfMemory;
-            @memcpy(page_data[0..def_level_data.len], def_level_data);
-            page_data[def_level_data.len] = bit_width;
-            @memcpy(page_data[def_level_data.len + 1 ..], rle_data);
-            break :blk page_data;
-        } else blk: {
-            const page_data = allocator.alloc(u8, 1 + rle_data.len) catch return error.OutOfMemory;
-            page_data[0] = bit_width;
-            @memcpy(page_data[1..], rle_data);
-            break :blk page_data;
-        };
+        const data_page_uncompressed = try std.mem.concat(allocator, u8, &.{ def_level_data, &.{bit_width}, rle_data });
         defer allocator.free(data_page_uncompressed);
 
         // Compress data page if needed
         const data_compressed: []const u8 = if (codec == .uncompressed)
             data_page_uncompressed
-        else cblk: {
-            break :cblk compress.compress(allocator, data_page_uncompressed, codec) catch |err| switch (err) {
-                error.UnsupportedCompression => return error.UnsupportedCompression,
-                error.CompressionError => return error.CompressionError,
-                error.OutOfMemory => return error.OutOfMemory,
-            };
-        };
+        else
+            try compress.compress(allocator, data_page_uncompressed, codec);
         defer if (codec != .uncompressed) allocator.free(data_compressed);
 
         // Write data page header

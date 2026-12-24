@@ -160,10 +160,6 @@ fn mapEncodeError(e: anyerror) ColumnWriteError {
     };
 }
 
-fn encodeValues(comptime kind: Kind, allocator: Allocator, vals: []const Elem(kind), encoding: format.Encoding, fixed_len: usize) ColumnWriteError![]u8 {
-    return page_writer.encodeValues(comptime physicalType(kind), allocator, vals, fixed_len, encoding) catch |e| mapEncodeError(e);
-}
-
 /// Size of a PLAIN-encoded value in bits; used to size pages.
 fn plainBits(comptime kind: Kind, x: Elem(kind)) u64 {
     return switch (kind) {
@@ -200,7 +196,7 @@ fn Dictionary(comptime kind: Kind) type {
 
             const n = dict.entries.items.len;
             const bit_width: u5 = if (n <= 1) 0 else try safe.castTo(u5, std.math.log2_int(usize, n - 1) + 1);
-            const page = try encodeValues(kind, allocator, dict.entries.items, .plain, 0);
+            const page = try page_writer.encodeValues(comptime physicalType(kind), allocator, dict.entries.items, 0, .plain);
             errdefer allocator.free(page);
             return .{
                 .indices = try dict.indices.toOwnedSlice(allocator),
@@ -387,7 +383,7 @@ fn Chunk(comptime kind: Kind) type {
                     bit_width_byte[0] = d.bit_width;
                     value_bytes = rle_encoder.encode(allocator, d.indices[v0..v], d.bit_width) catch return error.OutOfMemory;
                 } else {
-                    value_bytes = try encodeValues(kind, allocator, page_vals, value_encoding, fixed_len);
+                    value_bytes = try page_writer.encodeValues(comptime physicalType(kind), allocator, page_vals, fixed_len, value_encoding);
                 }
                 defer allocator.free(value_bytes);
                 const parts: []const []const u8 = if (dict != null) &.{ &bit_width_byte, value_bytes } else &.{value_bytes};

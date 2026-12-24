@@ -328,6 +328,11 @@ pub const DynamicWriter = struct {
 
     // -- Schema building --
 
+    /// The path of `leaf` as `setPathProperties` takes it, in `arena`.
+    fn dottedPath(arena: Allocator, leaf: leaf_table.Leaf) error{OutOfMemory}![]const u8 {
+        return std.mem.join(arena, ".", leaf.path);
+    }
+
     /// The leaf columns that `column` will have, in `arena`.
     fn pendingLeaves(arena: Allocator, column: PendingColumn) DynamicWriterError![]const leaf_table.Leaf {
         const schema = try buildSchema(arena, &.{column});
@@ -346,7 +351,7 @@ pub const DynamicWriter = struct {
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         for (try pendingLeaves(arena.allocator(), column)) |leaf| {
-            const path = std.mem.join(arena.allocator(), ".", leaf.path) catch return error.OutOfMemory;
+            const path = try dottedPath(arena.allocator(), leaf);
             const of_path = if (self.path_properties.get(path)) |props| props.encoding else null;
             for ([_]?format.Encoding{ column.props.encoding, of_path }) |requested| {
                 const encoding = requested orelse continue;
@@ -498,16 +503,23 @@ pub const DynamicWriter = struct {
         defer arena.deinit();
         for (self.pending_columns.items) |column| {
             for (try pendingLeaves(arena.allocator(), column)) |leaf| {
-                const leaf_path = std.mem.join(arena.allocator(), ".", leaf.path) catch return error.OutOfMemory;
+                const leaf_path = try dottedPath(arena.allocator(), leaf);
                 if (!std.mem.eql(u8, leaf_path, path)) continue;
                 if (!page_writer.fits(encoding, leaf.info.element.type_.?)) return error.UnsupportedEncoding;
             }
         }
     }
 
+    /// How one leaf column is written.
+    const LeafOptions = struct {
+        codec: format.CompressionCodec,
+        /// Without the page index, which the chunk in turn gets.
+        pages: values_writer.NestedEncodingOpts,
+    };
+
     /// The options of a leaf column, the most specific first: the properties of its
     /// dot-joined path, those of its column, the writer's settings.
-    fn resolveOpts(self: *const DynamicWriter, column: *const Column, index: usize) EncodingOpts {
+    fn resolveOpts(self: *const DynamicWriter, column: *const Column, index: usize) LeafOptions {
         const cp = column.props;
         const pp: ColumnProperties = self.path_properties.get(column.paths[index]) orelse .{};
         const physical = column.leaves[index].info.element.type_.?; // a leaf element has a type
@@ -529,10 +541,12 @@ pub const DynamicWriter = struct {
         };
 
         return .{
-            .values = values,
-            .max_page_size = pp.max_page_size orelse cp.max_page_size orelse self.max_page_size,
-            .write_page_checksum = self.write_page_checksum,
             .codec = pp.compression orelse column.codec,
+            .pages = .{
+                .values = values,
+                .max_page_size = pp.max_page_size orelse cp.max_page_size orelse self.max_page_size,
+                .write_page_checksum = self.write_page_checksum,
+            },
         };
     }
 
@@ -564,7 +578,7 @@ pub const DynamicWriter = struct {
         errdefer for (columns[0..made]) |*column| column.rows.deinit(allocator);
         for (self.pending_columns.items, leaves, columns) |pending, column_leaves, *column| {
             const paths = a.alloc([]const u8, column_leaves.len) catch return error.OutOfMemory;
-            for (paths, column_leaves) |*path, leaf| path.* = std.mem.join(a, ".", leaf.path) catch return error.OutOfMemory;
+            for (paths, column_leaves) |*path, leaf| path.* = try dottedPath(a, leaf);
 
             const rows: Column.Rows = if (pending.schema_node) |node| nested: {
                 const infos = a.alloc(format.ColumnInfo, column_leaves.len) catch return error.OutOfMemory;
@@ -916,12 +930,12 @@ pub const DynamicWriter = struct {
         const writer = self.target_writer.writer();
         const offset = self.target_writer.position;
         const leaf = column.leaves[index];
-        const opts = self.resolveOpts(column, index);
+        var opts = self.resolveOpts(column, index);
         const bounds: column_writer.ChunkBounds = .{ .order = leaf.order, .max_bound_len = null };
 
         var page_index: ?page_index_writer.PageIndexBuilder = if (page_index_on) .init(allocator, leaf.order) else null;
         errdefer if (page_index) |*p| p.deinit();
-        const builder = if (page_index) |*p| p else null;
+        opts.pages.page_index = if (page_index) |*p| p else null;
 
         const result: column_writer.ColumnChunkResult = switch (column.rows) {
             .flat => |values| switch (column.type_) {
@@ -934,7 +948,6 @@ pub const DynamicWriter = struct {
                     offset,
                     !column.required,
                     opts,
-                    builder,
                     bounds,
                 ) catch |e| return mapFlushError(e),
                 .nested => return error.InvalidState,
@@ -954,12 +967,7 @@ pub const DynamicWriter = struct {
                             offset,
                             opts.codec,
                             bounds,
-                            .{
-                                .values = opts.values,
-                                .max_page_size = opts.max_page_size,
-                                .write_page_checksum = opts.write_page_checksum,
-                                .page_index = builder,
-                            },
+                            opts.pages,
                         ) catch |e| return mapFlushError(e);
                     },
                 };
@@ -967,13 +975,6 @@ pub const DynamicWriter = struct {
         };
         return .init(result, page_index);
     }
-
-    const EncodingOpts = struct {
-        values: ValueEncoding,
-        max_page_size: ?usize,
-        write_page_checksum: bool,
-        codec: format.CompressionCodec,
-    };
 
     fn mapFlushError(e: anyerror) DynamicWriterError {
         return switch (e) {
@@ -994,8 +995,7 @@ pub const DynamicWriter = struct {
         items: []const Value,
         offset: i64,
         is_optional: bool,
-        opts: EncodingOpts,
-        page_index_builder: ?*page_index_writer.PageIndexBuilder,
+        opts: LeafOptions,
         bounds: column_writer.ChunkBounds,
     ) !column_writer.ColumnChunkResult {
         const T = page_writer.Elem(physical);
@@ -1010,13 +1010,13 @@ pub const DynamicWriter = struct {
         if (physical == .fixed_len_byte_array) return column_writer.writeColumnChunkFixedByteArrayOptionalWithEncoding(
             allocator, writer, leaf.path, typed,
             try safe.castTo(u32, leaf.info.element.type_length.?), // a fixed column has a length
-            is_optional, offset, opts.codec, opts.values, opts.max_page_size, opts.write_page_checksum,
-            page_index_builder, bounds,
+            is_optional, offset, opts.codec, opts.pages.values, opts.pages.max_page_size, opts.pages.write_page_checksum,
+            opts.pages.page_index, bounds,
         );
         return column_writer.writeColumnChunkOptionalWithEncoding(
             T, allocator, writer, leaf.path, typed,
-            is_optional, offset, opts.codec, opts.values, opts.max_page_size, opts.write_page_checksum,
-            page_index_builder, bounds,
+            is_optional, offset, opts.codec, opts.pages.values, opts.pages.max_page_size, opts.pages.write_page_checksum,
+            opts.pages.page_index, bounds,
         );
     }
 

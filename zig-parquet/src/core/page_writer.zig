@@ -96,6 +96,19 @@ fn performs(encoding: format.Encoding, physical: format.PhysicalType) bool {
     };
 }
 
+/// The physical type of the values of `T`; `[]const u8` is BYTE_ARRAY.
+pub fn physicalTypeOf(comptime T: type) format.PhysicalType {
+    return switch (T) {
+        i32 => .int32,
+        i64 => .int64,
+        f32 => .float,
+        f64 => .double,
+        bool => .boolean,
+        []const u8 => .byte_array,
+        else => @compileError("Unsupported column type: " ++ @typeName(T)),
+    };
+}
+
 /// The element type of the values of `physical`.
 pub fn Elem(comptime physical: format.PhysicalType) type {
     return switch (physical) {
@@ -235,16 +248,7 @@ pub fn writeDataPageWithLevels(
     max_def_level: u8,
     max_rep_level: u8,
 ) PageWriteError!DataPageResult {
-    const physical: format.PhysicalType = switch (T) {
-        i32 => .int32,
-        i64 => .int64,
-        f32 => .float,
-        f64 => .double,
-        bool => .boolean,
-        []const u8 => .byte_array,
-        else => @compileError("Unsupported type for writeDataPageWithLevels"),
-    };
-    const encoded_values = try encodeValues(physical, allocator, values, 0, .plain);
+    const encoded_values = try encodeValues(comptime physicalTypeOf(T), allocator, values, 0, .plain);
     defer allocator.free(encoded_values);
 
     // Encode repetition levels with length prefix (if max_rep_level > 0)

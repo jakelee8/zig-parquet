@@ -194,17 +194,6 @@ pub const Writer = struct {
         }
     }
 
-    /// Map Zig type to Parquet PhysicalType at comptime
-    fn physicalTypeFor(comptime T: type) format.PhysicalType {
-        return if (T == i32) .int32
-        else if (T == i64) .int64
-        else if (T == f32) .float
-        else if (T == f64) .double
-        else if (T == bool) .boolean
-        else if (T == []const u8) .byte_array
-        else @compileError("Unsupported column type: " ++ @typeName(T));
-    }
-
     /// Write a column (non-nullable)
     /// Supports: i32, i64, f32, f64, bool, []const u8
     /// Deprecated: Use writeColumnOptional with Optional(T) instead.
@@ -236,7 +225,7 @@ pub const Writer = struct {
     /// Works for both required and optional columns (uses schema to control def levels).
     /// Supports: i32, i64, f32, f64, bool, []const u8
     pub fn writeColumnOptional(self: *Self, comptime T: type, column_index: usize, values: []const Optional(T)) WriterError!void {
-        const physical_type = comptime physicalTypeFor(T);
+        const physical_type = comptime page_writer.physicalTypeOf(T);
         const leaves = try self.validateColumnWrite(column_index, physical_type);
         const rows = try self.checkWrite(leaves, values.len);
         const leaf = leaves[0];
@@ -331,7 +320,7 @@ pub const Writer = struct {
         column_index: usize,
         lists: []const Optional([]const Optional(T)),
     ) WriterError!void {
-        const pt = comptime physicalTypeFor(T);
+        const pt = comptime page_writer.physicalTypeOf(T);
         const leaves = try self.validateListColumnWrite(column_index, pt);
         const rows = try self.checkWrite(leaves, lists.len);
         const col_def = self.columns[column_index];
@@ -395,7 +384,7 @@ pub const Writer = struct {
         values: []const ?T,
         parent_nulls: []const bool,
     ) WriterError!void {
-        const physical_type = comptime physicalTypeFor(T);
+        const physical_type = comptime page_writer.physicalTypeOf(T);
         const leaves = try self.validateStructFieldWrite(struct_col_index, field_index, physical_type);
         if (parent_nulls.len != values.len) return error.RowCountMismatch;
         const rows = try self.checkWrite(leaves, values.len);
@@ -455,8 +444,8 @@ pub const Writer = struct {
         column_index: usize,
         maps: []const Optional([]const MapEntry(K, V)),
     ) WriterError!void {
-        const key_pt = comptime zigTypeToPhysicalType(K);
-        const value_pt = comptime zigTypeToPhysicalType(V);
+        const key_pt = comptime page_writer.physicalTypeOf(K);
+        const value_pt = comptime page_writer.physicalTypeOf(V);
         const leaves = try self.validateMapColumnWrite(column_index, key_pt, value_pt);
         const rows = try self.checkWrite(leaves, maps.len);
         const col_def = self.columns[column_index];
@@ -511,16 +500,6 @@ pub const Writer = struct {
         maps: []const Optional([]const MapEntry([]const u8, i32)),
     ) WriterError!void {
         return self.writeMapColumn([]const u8, i32, column_index, maps);
-    }
-
-    fn zigTypeToPhysicalType(comptime T: type) format.PhysicalType {
-        if (T == i32) return .int32;
-        if (T == i64) return .int64;
-        if (T == f32) return .float;
-        if (T == f64) return .double;
-        if (T == bool) return .boolean;
-        if (T == []const u8) return .byte_array;
-        @compileError("Unsupported map key/value type");
     }
 
     /// Write a column using the Value type for nested data.
