@@ -16,13 +16,10 @@ const computeBitWidth = @import("../format/schema_utils.zig").computeBitWidth;
 
 /// Encode values using RLE/bit-packed hybrid encoding
 /// For simplicity, we primarily use RLE runs since definition levels often repeat.
+/// With `bit_width` 0 every value is 0; the runs then are their headers alone, which readers
+/// need to count the values.
 pub fn encode(allocator: std.mem.Allocator, values: []const u32, bit_width: u5) ![]u8 {
     if (values.len == 0) {
-        return try allocator.alloc(u8, 0);
-    }
-
-    if (bit_width == 0) {
-        // All values must be 0, encode as empty
         return try allocator.alloc(u8, 0);
     }
 
@@ -204,19 +201,10 @@ pub fn encodeDefLevelsWithLength(allocator: std.mem.Allocator, is_defined: []con
     return result;
 }
 
-/// Encode boolean values using RLE/bit-packed hybrid encoding.
-/// This is more efficient than PLAIN bit-packing for data with runs of same values.
+/// The RLE encoding of BOOLEAN values in a data page: the length of the hybrid runs in
+/// 4 bytes, then the runs.
 pub fn encodeBooleans(allocator: std.mem.Allocator, values: []const bool) ![]u8 {
-    // Convert bools to u32s (0 or 1)
-    const u32_values = try allocator.alloc(u32, values.len);
-    defer allocator.free(u32_values);
-
-    for (values, 0..) |v, i| {
-        u32_values[i] = if (v) 1 else 0;
-    }
-
-    // Encode with bit_width 1
-    return encode(allocator, u32_values, 1);
+    return encodeDefLevelsWithLength(allocator, values);
 }
 
 // Tests
@@ -354,7 +342,7 @@ test "encode booleans" {
     defer allocator.free(encoded);
 
     // Decode and verify
-    const decoded = try rle.decode(allocator, encoded, 1, 6);
+    const decoded = try rle.decode(allocator, encoded[4..], 1, 6);
     defer allocator.free(decoded);
 
     // Check decoded values match originals
@@ -379,7 +367,7 @@ test "encode booleans with runs" {
     defer allocator.free(encoded);
 
     // Decode and verify
-    const decoded = try rle.decode(allocator, encoded, 1, 20);
+    const decoded = try rle.decode(allocator, encoded[4..], 1, 20);
     defer allocator.free(decoded);
 
     for (0..10) |i| {
@@ -388,4 +376,12 @@ test "encode booleans with runs" {
     for (10..20) |i| {
         try std.testing.expectEqual(@as(u32, 0), decoded[i]);
     }
+}
+
+test "runs of width 0 keep their headers" {
+    const allocator = std.testing.allocator;
+    // The indices into a dictionary of one value: a reader counts them by the run.
+    const encoded = try encode(allocator, &.{ 0, 0, 0 }, 0);
+    defer allocator.free(encoded);
+    try std.testing.expectEqualSlices(u8, &.{3 << 1}, encoded);
 }

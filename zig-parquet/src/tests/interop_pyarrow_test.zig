@@ -845,3 +845,230 @@ test "PyArrow interop: unused bytes between column chunks" {
     try writer.writeColumn(i32, 1, &.{ 1, 2, 3 });
     try writer.close();
 }
+
+// =============================================================================
+// Encodings: every pair of type and encoding that the writers accept
+// =============================================================================
+
+const encoded_rows = 200;
+
+/// The pairs, by the column names of TestEncodings in test_interop.py.
+const encoded_pairs = [_]struct { name: []const u8, info: parquet.TypeInfo, encoding: format.Encoding }{
+    .{ .name = "int32_plain", .info = .int32, .encoding = .plain },
+    .{ .name = "int32_rle_dictionary", .info = .int32, .encoding = .rle_dictionary },
+    .{ .name = "int32_delta_binary_packed", .info = .int32, .encoding = .delta_binary_packed },
+    .{ .name = "int32_byte_stream_split", .info = .int32, .encoding = .byte_stream_split },
+    .{ .name = "int64_plain", .info = .int64, .encoding = .plain },
+    .{ .name = "int64_rle_dictionary", .info = .int64, .encoding = .rle_dictionary },
+    .{ .name = "int64_delta_binary_packed", .info = .int64, .encoding = .delta_binary_packed },
+    .{ .name = "int64_byte_stream_split", .info = .int64, .encoding = .byte_stream_split },
+    .{ .name = "float_plain", .info = .float_, .encoding = .plain },
+    .{ .name = "float_rle_dictionary", .info = .float_, .encoding = .rle_dictionary },
+    .{ .name = "float_byte_stream_split", .info = .float_, .encoding = .byte_stream_split },
+    .{ .name = "double_plain", .info = .double_, .encoding = .plain },
+    .{ .name = "double_rle_dictionary", .info = .double_, .encoding = .rle_dictionary },
+    .{ .name = "double_byte_stream_split", .info = .double_, .encoding = .byte_stream_split },
+    .{ .name = "bool_plain", .info = .bool_, .encoding = .plain },
+    .{ .name = "bool_rle", .info = .bool_, .encoding = .rle },
+    .{ .name = "bytes_plain", .info = .bytes, .encoding = .plain },
+    .{ .name = "bytes_rle_dictionary", .info = .bytes, .encoding = .rle_dictionary },
+    .{ .name = "bytes_delta_length_byte_array", .info = .bytes, .encoding = .delta_length_byte_array },
+    .{ .name = "bytes_delta_byte_array", .info = .bytes, .encoding = .delta_byte_array },
+    .{ .name = "fixed_plain", .info = .fixedBytes(4), .encoding = .plain },
+    .{ .name = "fixed_byte_stream_split", .info = .fixedBytes(4), .encoding = .byte_stream_split },
+};
+
+/// The value of row `i` of a column of `info`, or null. `text` holds its bytes.
+fn encodedValue(info: parquet.TypeInfo, i: usize, text: []u8) parquet.Value {
+    if (i % 7 == 3) return .null_val;
+    const n: i32 = @intCast(i);
+    const small = @mod(n * 31, 97) - 40;
+    const real: f32 = @as(f32, @floatFromInt(i % 50)) * 0.5 - 3;
+    return switch (info.physical) {
+        .int32 => .{ .int32_val = switch (i) {
+            1 => std.math.minInt(i32),
+            2 => std.math.maxInt(i32),
+            else => small,
+        } },
+        .int64 => .{ .int64_val = switch (i) {
+            1 => std.math.minInt(i64),
+            2 => std.math.maxInt(i64),
+            else => small,
+        } },
+        .float_ => .{ .float_val = real },
+        .double_ => .{ .double_val = @as(f64, real) * 1.5 },
+        .bool_ => .{ .bool_val = i % 3 == 0 or i > 150 },
+        .bytes => .{ .bytes_val = std.fmt.bufPrint(text, "val-{}", .{i % 20}) catch unreachable }, // at most 6 bytes
+        .fixed_bytes => .{ .bytes_val = std.fmt.bufPrint(text, "{d:0>4}", .{i % 100}) catch unreachable }, // 4 bytes
+        .nested => unreachable, // no pair is nested
+    };
+}
+
+fn saveInterop(name: []const u8, bytes: []const u8) !void {
+    try ensureOutputDir();
+    var buffer: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, output_dir ++ "/{s}", .{name});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+}
+
+/// A DynamicWriter file with one flat column for each pair, and a struct column "n" with one
+/// leaf for each pair. With `all_null`, no row has a value.
+fn writeDynamicEncodings(name: []const u8, all_null: bool) !void {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.createBufferDynamic(allocator);
+    defer writer.deinit();
+    writer.setMaxPageSize(128);
+
+    const fields = try writer.allocSchemaFields(encoded_pairs.len);
+    for (encoded_pairs, fields) |pair, *field| {
+        try writer.addColumn(pair.name, pair.info, .{ .encoding = pair.encoding });
+        const leaf = try writer.allocSchemaNode(switch (pair.info.physical) {
+            .int32 => .{ .int32 = .{} },
+            .int64 => .{ .int64 = .{} },
+            .float_ => .{ .float = .{} },
+            .double_ => .{ .double = .{} },
+            .bool_ => .{ .boolean = .{} },
+            .bytes => .{ .byte_array = .{} },
+            .fixed_bytes => .{ .fixed_len_byte_array = .{ .len = 4 } },
+            .nested => unreachable, // no pair is nested
+        });
+        field.* = .{ .name = pair.name, .node = try writer.allocSchemaNode(.{ .optional = leaf }) };
+        var path: [64]u8 = undefined;
+        try writer.setPathProperties(try std.fmt.bufPrint(&path, "n.{s}", .{pair.name}), .{ .encoding = pair.encoding });
+    }
+    try writer.addColumnNested("n", try writer.allocSchemaNode(.{ .struct_ = .{ .fields = fields } }), .{});
+    try writer.begin();
+
+    // `setValue` keeps the slices it is given until the row group is written.
+    var all_texts: [encoded_rows][encoded_pairs.len][8]u8 = undefined;
+    for (&all_texts, 0..) |*texts, i| {
+        var values: [encoded_pairs.len]parquet.Value.FieldValue = undefined;
+        for (encoded_pairs, texts, &values, 0..) |pair, *text, *value, column| {
+            value.* = .{ .name = pair.name, .value = if (all_null) .null_val else encodedValue(pair.info, i, text) };
+            try writer.setValue(column, value.value);
+        }
+        try writer.setValue(encoded_pairs.len, .{ .struct_val = &values });
+        try writer.addRow();
+    }
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    try expectEncodedRows(bytes, all_null);
+    try saveInterop(name, bytes);
+}
+
+/// Reads back the flat columns of the pairs, and the leaves of the struct column if any.
+fn expectEncodedRows(bytes: []const u8, all_null: bool) !void {
+    const allocator = std.testing.allocator;
+    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer {
+        for (rows) |row| row.deinit();
+        allocator.free(rows);
+    }
+    try std.testing.expectEqual(encoded_rows, rows.len);
+    for (rows, 0..) |row, i| {
+        for (encoded_pairs, 0..) |pair, column| {
+            var text: [8]u8 = undefined;
+            const want: parquet.Value = if (all_null) .null_val else encodedValue(pair.info, i, &text);
+            try expectValue(want, row.values[column]);
+            if (row.values.len > encoded_pairs.len)
+                try expectValue(want, row.values[encoded_pairs.len].struct_val[column].value);
+        }
+    }
+}
+
+fn expectValue(want: parquet.Value, got: parquet.Value) !void {
+    if (want.asBytes()) |expected| return std.testing.expectEqualStrings(expected, got.asBytes().?);
+    try std.testing.expectEqualDeep(want, got);
+}
+
+test "PyArrow interop: write every encoding with a DynamicWriter" {
+    try writeDynamicEncodings("encodings_dynamic.parquet", false);
+    try writeDynamicEncodings("encodings_all_null.parquet", true);
+}
+
+test "PyArrow interop: write every encoding with the typed Writer" {
+    const allocator = std.testing.allocator;
+    var columns: [encoded_pairs.len]parquet.ColumnDef = undefined;
+    for (encoded_pairs, &columns) |pair, *column| column.* = .{
+        .name = pair.name,
+        .type_ = switch (pair.info.physical) {
+            .int32 => .int32,
+            .int64 => .int64,
+            .float_ => .float,
+            .double_ => .double,
+            .bool_ => .boolean,
+            .bytes => .byte_array,
+            .fixed_bytes => .fixed_len_byte_array,
+            .nested => unreachable, // no pair is nested
+        },
+        .type_length = pair.info.type_length,
+        .optional = true,
+        .value_encoding = pair.encoding,
+    };
+    var writer = try parquet.writeToBuffer(allocator, &columns);
+    defer writer.deinit();
+    writer.max_page_size = 128;
+
+    for (encoded_pairs, 0..) |pair, column| switch (pair.info.physical) {
+        inline .int32, .int64, .float_, .double_, .bool_, .bytes, .fixed_bytes => |physical| {
+            const T = switch (physical) {
+                .int32 => i32,
+                .int64 => i64,
+                .float_ => f32,
+                .double_ => f64,
+                .bool_ => bool,
+                else => []const u8,
+            };
+            var texts: [encoded_rows][8]u8 = undefined;
+            var values: [encoded_rows]Optional(T) = undefined;
+            for (&values, &texts, 0..) |*value, *text, i| {
+                const source = encodedValue(pair.info, i, text);
+                value.* = if (source == .null_val) .null_value else .{ .value = switch (physical) {
+                    .int32 => source.int32_val,
+                    .int64 => source.int64_val,
+                    .float_ => source.float_val,
+                    .double_ => source.double_val,
+                    .bool_ => source.bool_val,
+                    else => source.bytes_val,
+                } };
+            }
+            if (physical == .fixed_bytes)
+                try writer.writeColumnFixedByteArrayOptional(column, &values)
+            else
+                try writer.writeColumnOptional(T, column, &values);
+        },
+        .nested => unreachable, // no pair is nested
+    };
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    try expectEncodedRows(bytes, false);
+    try saveInterop("encodings_typed.parquet", bytes);
+}
+
+test "PyArrow interop: write dictionaries of one value" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.createBufferDynamic(allocator);
+    defer writer.deinit();
+    try writer.addColumn("flat_int", .int32, .{});
+    try writer.addColumn("flat_string", .string, .{});
+    try writer.addColumnNested("nested_int", try writer.allocSchemaNode(.{ .int32 = .{} }), .{});
+    try writer.addColumnNested("nested_string", try writer.allocSchemaNode(.{ .byte_array = .{ .logical = .string } }), .{});
+    try writer.begin();
+    // Row groups of 100 rows and of one row.
+    writer.setRowGroupSize(100);
+    for (0..101) |_| {
+        try writer.setInt32(0, 7);
+        try writer.setBytes(1, "same");
+        try writer.setValue(2, .{ .int32_val = 7 });
+        try writer.setValue(3, .{ .bytes_val = "same" });
+        try writer.addRow();
+    }
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    try saveInterop("single_value.parquet", bytes);
+}

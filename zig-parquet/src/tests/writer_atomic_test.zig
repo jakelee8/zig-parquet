@@ -511,6 +511,75 @@ test "a struct that is built has one value for each field of its own schema node
     }
 }
 
+test "the builders open a container only where the schema has one" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    const int = try writer.allocSchemaNode(.{ .int32 = .{} });
+    const list = try writer.allocSchemaNode(.{ .list = int });
+    const map = try writer.allocSchemaNode(.{ .map = .{ .key = int, .value = list } });
+    try writer.addColumnNested("m", map, .{});
+    try writer.addColumnNested("l", list, .{});
+    try writer.begin();
+
+    const refused = error.InvalidState;
+    try testing.expectError(refused, writer.beginMap(1));
+    try testing.expectError(refused, writer.beginStruct(1));
+    try writer.beginList(1);
+    // The elements are numbers.
+    try testing.expectError(refused, writer.beginList(1));
+    try writer.endList(1);
+
+    try writer.beginMap(0);
+    // A map takes entries only.
+    try testing.expectError(refused, writer.beginMap(0));
+    try writer.beginMapEntry(0);
+    try writer.appendNestedValue(0, .{ .int32_val = 1 });
+    try writer.beginList(0);
+    try writer.appendNestedValue(0, .{ .int32_val = 2 });
+    try writer.endList(0);
+    // The entry has its key and its value: a third value has no place.
+    try testing.expectError(refused, writer.beginList(0));
+    try testing.expectError(refused, writer.beginMap(0));
+    try testing.expectError(refused, writer.beginStruct(0));
+    try writer.endMapEntry(0);
+    try writer.endMap(0);
+    try writer.addRow();
+    try writer.close();
+}
+
+test "a target error comes back from each later call" {
+    var sink: Sink = .{};
+    defer sink.deinit();
+    const Target = struct {
+        fn write(ptr: *anyopaque, data: []const u8) parquet.WriteError!void {
+            const inner: *Sink = @ptrCast(@alignCast(ptr));
+            // The first write is the magic bytes.
+            if (inner.writes > 0) return error.OutOfMemory;
+            inner.writes += 1;
+            inner.data.appendSlice(testing.allocator, data) catch return error.OutOfMemory;
+        }
+        fn close(_: *anyopaque) parquet.WriteError!void {}
+    };
+    const target: parquet.WriteTarget = .{ .ptr = &sink, .vtable = &.{ .write = Target.write, .close = Target.close } };
+
+    var dynamic = parquet.DynamicWriter.init(testing.allocator, target);
+    defer dynamic.deinit();
+    try dynamic.addColumn("a", .int32, .{});
+    try dynamic.begin();
+    try dynamic.setInt32(0, 1);
+    try dynamic.addRow();
+    try testing.expectError(error.OutOfMemory, dynamic.flush());
+    try testing.expectError(error.OutOfMemory, dynamic.flush());
+    try testing.expectError(error.OutOfMemory, dynamic.close());
+
+    sink.writes = 0;
+    var typed = try parquet.Writer.initWithTarget(testing.allocator, target, &.{.{ .name = "a", .type_ = .int32 }});
+    defer typed.deinit();
+    try testing.expectError(error.OutOfMemory, typed.writeColumn(i32, 0, &.{1}));
+    try testing.expectError(error.OutOfMemory, typed.writeColumn(i32, 0, &.{1}));
+    try testing.expectError(error.OutOfMemory, typed.close());
+}
+
 test "the builders refuse what has no place, and keep what is open" {
     var writer = try parquet.createBufferDynamic(testing.allocator);
     defer writer.deinit();

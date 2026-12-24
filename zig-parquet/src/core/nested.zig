@@ -19,8 +19,8 @@ const max_nesting_depth: u32 = 64;
 
 /// Whether the writers accept the schema: at most 64 levels of lists, maps, structs and
 /// optional nodes, at least one field in each struct, fields of different names in each struct
-/// (a `Value` addresses them by name), and a length from 1 to `maxInt(i32)` for each
-/// fixed-length leaf.
+/// (a `Value` addresses them by name), no optional node as a map key (the format requires
+/// keys), and a length from 1 to `maxInt(i32)` for each fixed-length leaf.
 pub fn schemaSupported(node: *const SchemaNode) bool {
     return schemaSupportedFrom(node, 0);
 }
@@ -29,7 +29,8 @@ fn schemaSupportedFrom(node: *const SchemaNode, depth: u32) bool {
     if (depth > max_nesting_depth) return false;
     return switch (node.*) {
         .optional, .list => |child| schemaSupportedFrom(child, depth + 1),
-        .map => |m| schemaSupportedFrom(m.key, depth + 1) and schemaSupportedFrom(m.value, depth + 1),
+        .map => |m| m.key.* != .optional and
+            schemaSupportedFrom(m.key, depth + 1) and schemaSupportedFrom(m.value, depth + 1),
         .struct_ => |s| s.fields.len > 0 and for (s.fields, 0..) |f, i| {
             if (!schemaSupportedFrom(f.node, depth + 1)) break false;
             for (s.fields[0..i]) |earlier| if (std.mem.eql(u8, earlier.name, f.name)) return false;
@@ -191,8 +192,11 @@ pub const SplitColumn = struct {
                 },
                 .struct_ => |s| {
                     const fields = if (value == .struct_val) value.struct_val else return error.TypeMismatch;
-                    for (s.fields) |schema_field| {
-                        const field_value: Value = for (fields) |f| {
+                    for (s.fields, 0..) |schema_field, i| {
+                        // Fields in schema order are found at their position.
+                        const field_value: Value = if (i < fields.len and std.mem.eql(u8, fields[i].name, schema_field.name))
+                            fields[i].value
+                        else for (fields) |f| {
                             if (std.mem.eql(u8, f.name, schema_field.name)) break f.value;
                         } else .null_val;
                         try self.split(schema_field.node, field_value, def, rep, repeated);

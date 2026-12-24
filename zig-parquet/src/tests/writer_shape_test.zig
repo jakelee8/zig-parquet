@@ -298,3 +298,13 @@ test "addRow adds nothing when an allocation fails, at each allocation in turn" 
         if (!failed) break;
     }
 }
+
+test "both writers refuse an optional map key" {
+    const int: SchemaNode = .{ .int32 = .{} };
+    const optional: SchemaNode = .{ .optional = &int };
+    const map: SchemaNode = .{ .map = .{ .key = &optional, .value = &int } };
+    try expectRefused(ColumnDef.fromNode("m", &map));
+    var dynamic = try parquet.createBufferDynamic(testing.allocator);
+    defer dynamic.deinit();
+    try testing.expectError(error.InvalidArgument, dynamic.addColumnNested("m", &map, .{}));
+}

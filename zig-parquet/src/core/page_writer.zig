@@ -4,7 +4,7 @@
 //! For V1 data pages, the format is:
 //!   - Repetition levels (RLE encoded, with 4-byte length prefix) - not used for flat schemas
 //!   - Definition levels (RLE encoded, with 4-byte length prefix)
-//!   - Values (PLAIN encoded)
+//!   - Values (in the encoding the page header names)
 
 const std = @import("std");
 const format = @import("format.zig");
@@ -43,91 +43,155 @@ pub const DataPageResult = struct {
 };
 
 // =============================================================================
-// Byte Array Data Pages (non-generic encoding)
+// Value encodings
 // =============================================================================
 
-/// Write a data page for Optional fixed-length byte array values with a specific encoding.
-pub fn writeDataPageFixedByteArrayOptionalWithEncoding(
+/// The default size limit of a chunk's dictionary.
+pub const default_dictionary_size_limit = 1_048_576; // as Arrow and parquet-go
+
+/// How the values of a column chunk are written.
+pub const ValueEncoding = union(enum) {
+    /// In a dictionary, or in `fallback` when the dictionary exceeds a limit.
+    dictionary: Dictionary,
+    /// In the data pages, in this encoding.
+    direct: format.Encoding,
+
+    pub const Dictionary = struct {
+        fallback: format.Encoding = .plain,
+        size_limit: ?usize = default_dictionary_size_limit,
+        cardinality_threshold: ?f32 = null,
+    };
+
+    /// What a request for `encoding` asks for: `.rle_dictionary` asks for a dictionary.
+    pub fn of(encoding: format.Encoding) ValueEncoding {
+        return if (encoding == .rle_dictionary) .{ .dictionary = .{} } else .{ .direct = encoding };
+    }
+};
+
+/// Whether the writers build a dictionary for values of `physical`.
+pub fn hasDictionary(physical: format.PhysicalType) bool {
+    return switch (physical) {
+        .int32, .int64, .float, .double, .byte_array => true,
+        .boolean, .int96, .fixed_len_byte_array => false,
+    };
+}
+
+/// Whether a column of `physical` can be asked for `encoding`.
+pub fn fits(encoding: format.Encoding, physical: format.PhysicalType) bool {
+    return if (encoding == .rle_dictionary) hasDictionary(physical) else performs(encoding, physical);
+}
+
+/// Whether `encodeValues` writes values of `physical` in `encoding`.
+fn performs(encoding: format.Encoding, physical: format.PhysicalType) bool {
+    return switch (encoding) {
+        .plain => physical != .int96,
+        .rle => physical == .boolean,
+        .delta_binary_packed => physical == .int32 or physical == .int64,
+        .byte_stream_split => switch (physical) {
+            .int32, .int64, .float, .double, .fixed_len_byte_array => true,
+            .boolean, .int96, .byte_array => false,
+        },
+        .delta_length_byte_array, .delta_byte_array => physical == .byte_array,
+        .plain_dictionary, .rle_dictionary, .bit_packed => false,
+    };
+}
+
+/// The element type of the values of `physical`.
+pub fn Elem(comptime physical: format.PhysicalType) type {
+    return switch (physical) {
+        .int32 => i32,
+        .int64 => i64,
+        .float => f32,
+        .double => f64,
+        .boolean => bool,
+        .byte_array, .fixed_len_byte_array => []const u8,
+        .int96 => @compileError("INT96 values have their own page writer"),
+    };
+}
+
+/// The bytes of `values` in `encoding`, which `performs` for `physical`; any other returns
+/// `error.UnsupportedEncoding`, so a page holds what its header names. `fixed_len` is the
+/// value length of a FIXED_LEN_BYTE_ARRAY column and is not read for other types.
+pub fn encodeValues(
+    comptime physical: format.PhysicalType,
     allocator: std.mem.Allocator,
-    values: []const Optional([]const u8),
+    values: []const Elem(physical),
+    fixed_len: usize,
+    encoding: format.Encoding,
+) PageWriteError![]u8 {
+    switch (encoding) {
+        inline else => |known| {
+            if (comptime !performs(known, physical)) return error.UnsupportedEncoding;
+            const encoded = switch (known) {
+                .plain => switch (physical) {
+                    .int32 => plain_encoder.encodeInt32(allocator, values),
+                    .int64 => plain_encoder.encodeInt64(allocator, values),
+                    .float => plain_encoder.encodeFloat(allocator, values),
+                    .double => plain_encoder.encodeDouble(allocator, values),
+                    .boolean => plain_encoder.encodeBooleans(allocator, values),
+                    .byte_array => plain_encoder.encodeByteArrays(allocator, values),
+                    .fixed_len_byte_array => plain_encoder.encodeFixedByteArrays(allocator, values, fixed_len),
+                    .int96 => comptime unreachable,
+                },
+                .rle => rle_encoder.encodeBooleans(allocator, values),
+                .delta_binary_packed => if (physical == .int32)
+                    delta_binary_packed_encoder.encodeInt32(allocator, values)
+                else
+                    delta_binary_packed_encoder.encodeInt64(allocator, values),
+                .byte_stream_split => switch (physical) {
+                    .int32 => byte_stream_split_encoder.encodeInt32(allocator, values),
+                    .int64 => byte_stream_split_encoder.encodeInt64(allocator, values),
+                    .float => byte_stream_split_encoder.encodeFloat32(allocator, values),
+                    .double => byte_stream_split_encoder.encodeFloat64(allocator, values),
+                    .fixed_len_byte_array => byte_stream_split_encoder.encodeFixedByteArray(allocator, values, fixed_len),
+                    else => comptime unreachable,
+                },
+                .delta_length_byte_array => delta_length_byte_array_encoder.encode(allocator, values),
+                .delta_byte_array => delta_byte_array_encoder.encode(allocator, values),
+                .plain_dictionary, .rle_dictionary, .bit_packed => comptime unreachable,
+            };
+            return encoded catch |e| switch (@as(anyerror, e)) {
+                error.InvalidArgument, error.InvalidFixedLength => error.InvalidFixedLength,
+                error.ValueTooLarge => error.ValueTooLarge,
+                error.IntegerOverflow => error.IntegerOverflow,
+                else => error.OutOfMemory,
+            };
+        },
+    }
+}
+
+// =============================================================================
+// Data pages of flat columns
+// =============================================================================
+
+/// The data page of `values`: definition levels for an optional column, then the non-null
+/// values in `encoding`. `fixed_len` is as for `encodeValues`.
+pub fn writeDataPage(
+    comptime physical: format.PhysicalType,
+    allocator: std.mem.Allocator,
+    values: []const Optional(Elem(physical)),
     fixed_len: usize,
     is_optional: bool,
     encoding: format.Encoding,
 ) PageWriteError!DataPageResult {
-    var non_null_values: std.ArrayList([]const u8) = .empty;
+    var non_null_values: std.ArrayList(Elem(physical)) = try .initCapacity(allocator, values.len);
     defer non_null_values.deinit(allocator);
+    const is_defined = try allocator.alloc(bool, values.len);
+    defer allocator.free(is_defined);
 
-    var is_defined: std.ArrayList(bool) = .empty;
-    defer is_defined.deinit(allocator);
-
-    for (values) |v| {
-        const defined = v != .null_value;
-        try is_defined.append(allocator, defined);
-        if (defined) {
-            if (v.value.len != fixed_len) return error.InvalidFixedLength;
-            try non_null_values.append(allocator, v.value);
-        }
+    for (values, is_defined) |v, *defined| {
+        defined.* = v != .null_value;
+        if (!defined.*) continue;
+        if (physical == .fixed_len_byte_array and v.value.len != fixed_len) return error.InvalidFixedLength;
+        non_null_values.appendAssumeCapacity(v.value);
     }
 
     if (!is_optional and non_null_values.items.len != values.len) return error.NullInRequiredColumn;
 
-    const encoded_values = try encodeFixedByteArraysWithEncoding(allocator, non_null_values.items, fixed_len, encoding);
+    const encoded_values = try encodeValues(physical, allocator, non_null_values.items, fixed_len, encoding);
+    if (!is_optional) return .{ .data = encoded_values, .num_values = values.len, .num_non_null = values.len };
     defer allocator.free(encoded_values);
-
-    if (!is_optional) {
-        const result = try allocator.dupe(u8, encoded_values);
-        return .{
-            .data = result,
-            .num_values = values.len,
-            .num_non_null = values.len,
-        };
-    }
-    return combineDefLevelsAndValues(allocator, is_defined.items, encoded_values, values.len);
-}
-
-/// Internal generic function to write a typed data page
-fn writeDataPageTyped(
-    allocator: std.mem.Allocator,
-    comptime T: type,
-    values: []const T,
-    is_defined: ?[]const bool,
-    is_optional: bool,
-) PageWriteError!DataPageResult {
-    // Encode values based on type
-    const encoded_values = switch (T) {
-        i32 => try plain_encoder.encodeInt32(allocator, values),
-        i64 => try plain_encoder.encodeInt64(allocator, values),
-        f32 => try plain_encoder.encodeFloat(allocator, values),
-        f64 => try plain_encoder.encodeDouble(allocator, values),
-        bool => try plain_encoder.encodeBooleans(allocator, values),
-        else => @compileError("Unsupported type for writeDataPageTyped: " ++ @typeName(T)),
-    };
-    defer allocator.free(encoded_values);
-
-    const total_values = if (is_defined) |def| def.len else values.len;
-
-    if (!is_optional) {
-        // No definition levels needed
-        const result = try allocator.dupe(u8, encoded_values);
-        return .{
-            .data = result,
-            .num_values = values.len,
-            .num_non_null = values.len,
-        };
-    }
-
-    // Create definition levels
-    const def_levels = if (is_defined) |def|
-        def
-    else blk: {
-        // All values are defined
-        const all_defined = try allocator.alloc(bool, values.len);
-        @memset(all_defined, true);
-        break :blk all_defined;
-    };
-    defer if (is_defined == null) allocator.free(def_levels);
-
-    return combineDefLevelsAndValues(allocator, def_levels, encoded_values, total_values);
+    return combineDefLevelsAndValues(allocator, is_defined, encoded_values, values.len);
 }
 
 /// Combine definition levels and values into a data page
@@ -171,16 +235,16 @@ pub fn writeDataPageWithLevels(
     max_def_level: u8,
     max_rep_level: u8,
 ) PageWriteError!DataPageResult {
-    // Encode values based on type
-    const encoded_values = switch (T) {
-        i32 => try plain_encoder.encodeInt32(allocator, values),
-        i64 => try plain_encoder.encodeInt64(allocator, values),
-        f32 => try plain_encoder.encodeFloat(allocator, values),
-        f64 => try plain_encoder.encodeDouble(allocator, values),
-        bool => try plain_encoder.encodeBooleans(allocator, values),
-        []const u8 => try plain_encoder.encodeByteArrays(allocator, values),
+    const physical: format.PhysicalType = switch (T) {
+        i32 => .int32,
+        i64 => .int64,
+        f32 => .float,
+        f64 => .double,
+        bool => .boolean,
+        []const u8 => .byte_array,
         else => @compileError("Unsupported type for writeDataPageWithLevels"),
     };
+    const encoded_values = try encodeValues(physical, allocator, values, 0, .plain);
     defer allocator.free(encoded_values);
 
     // Encode repetition levels with length prefix (if max_rep_level > 0)
@@ -225,216 +289,6 @@ pub fn writeDataPageWithLevels(
         .data = result,
         .num_values = def_levels.len, // Total slots
         .num_non_null = values.len, // Actual values
-    };
-}
-
-// =============================================================================
-// Encoding-aware Data Page Writers
-// =============================================================================
-
-/// Write a data page with a specific value encoding
-pub fn writeDataPageWithEncoding(
-    allocator: std.mem.Allocator,
-    comptime T: type,
-    values: []const T,
-    is_optional: bool,
-    encoding: format.Encoding,
-) PageWriteError!DataPageResult {
-    return writeDataPageTypedWithEncoding(allocator, T, values, null, is_optional, encoding);
-}
-
-/// Internal function to write a typed data page with encoding
-fn writeDataPageTypedWithEncoding(
-    allocator: std.mem.Allocator,
-    comptime T: type,
-    values: []const T,
-    is_defined: ?[]const bool,
-    is_optional: bool,
-    encoding: format.Encoding,
-) PageWriteError!DataPageResult {
-    // Encode values based on type and encoding
-    const encoded_values = try encodeValuesWithEncoding(allocator, T, values, encoding);
-    defer allocator.free(encoded_values);
-
-    const total_values = if (is_defined) |def| def.len else values.len;
-
-    if (!is_optional) {
-        // No definition levels needed
-        const result = try allocator.dupe(u8, encoded_values);
-        return .{
-            .data = result,
-            .num_values = values.len,
-            .num_non_null = values.len,
-        };
-    }
-
-    // Create definition levels
-    const def_levels = if (is_defined) |def|
-        def
-    else blk: {
-        // All values are defined
-        const all_defined = try allocator.alloc(bool, values.len);
-        @memset(all_defined, true);
-        break :blk all_defined;
-    };
-    defer if (is_defined == null) allocator.free(def_levels);
-
-    return combineDefLevelsAndValues(allocator, def_levels, encoded_values, total_values);
-}
-
-/// Encode values with the specified encoding
-pub fn encodeValuesWithEncoding(
-    allocator: std.mem.Allocator,
-    comptime T: type,
-    values: []const T,
-    encoding: format.Encoding,
-) ![]u8 {
-    return switch (encoding) {
-        .byte_stream_split => blk: {
-            if (T == f32) {
-                break :blk byte_stream_split_encoder.encodeFloat32(allocator, values) catch return error.OutOfMemory;
-            } else if (T == f64) {
-                break :blk byte_stream_split_encoder.encodeFloat64(allocator, values) catch return error.OutOfMemory;
-            } else if (T == i32) {
-                break :blk byte_stream_split_encoder.encodeInt32(allocator, values) catch return error.OutOfMemory;
-            } else if (T == i64) {
-                break :blk byte_stream_split_encoder.encodeInt64(allocator, values) catch return error.OutOfMemory;
-            } else if (T == f16) {
-                break :blk byte_stream_split_encoder.encodeFloat16(allocator, values) catch return error.OutOfMemory;
-            } else {
-                return error.UnsupportedEncoding;
-            }
-        },
-        .delta_binary_packed => blk: {
-            if (T == i32) {
-                break :blk delta_binary_packed_encoder.encodeInt32(allocator, values) catch return error.OutOfMemory;
-            } else if (T == i64) {
-                break :blk delta_binary_packed_encoder.encodeInt64(allocator, values) catch return error.OutOfMemory;
-            } else {
-                return error.UnsupportedEncoding;
-            }
-        },
-        .rle => blk: {
-            if (T == bool) {
-                break :blk rle_encoder.encodeBooleans(allocator, values) catch return error.OutOfMemory;
-            } else {
-                return error.UnsupportedEncoding;
-            }
-        },
-        else => try encodePlain(allocator, T, values),
-    };
-}
-
-/// Encode values using PLAIN encoding
-fn encodePlain(allocator: std.mem.Allocator, comptime T: type, values: []const T) ![]u8 {
-    return switch (T) {
-        i32 => try plain_encoder.encodeInt32(allocator, values),
-        i64 => try plain_encoder.encodeInt64(allocator, values),
-        f32 => try plain_encoder.encodeFloat(allocator, values),
-        f64 => try plain_encoder.encodeDouble(allocator, values),
-        bool => try plain_encoder.encodeBooleans(allocator, values),
-        else => @compileError("Unsupported type for encodePlain: " ++ @typeName(T)),
-    };
-}
-
-// =============================================================================
-// Unified Optional Data Page Writers (Phase 11 style)
-// =============================================================================
-
-/// Write a data page with Optional(T) values and a specific encoding.
-/// This is the unified function that handles both nullable and non-nullable cases.
-pub fn writeDataPageOptionalWithEncoding(
-    allocator: std.mem.Allocator,
-    comptime T: type,
-    values: []const Optional(T),
-    is_optional: bool,
-    encoding: format.Encoding,
-) PageWriteError!DataPageResult {
-    // Separate into non-null values and definition mask
-    var non_null_values: std.ArrayList(T) = .empty;
-    defer non_null_values.deinit(allocator);
-
-    var is_defined: std.ArrayList(bool) = .empty;
-    defer is_defined.deinit(allocator);
-
-    for (values) |v| {
-        const defined = v != .null_value;
-        try is_defined.append(allocator, defined);
-        if (defined) {
-            try non_null_values.append(allocator, v.value);
-        }
-    }
-
-    if (!is_optional and non_null_values.items.len != values.len) return error.NullInRequiredColumn;
-
-    return writeDataPageTypedWithEncoding(
-        allocator,
-        T,
-        non_null_values.items,
-        is_defined.items,
-        is_optional,
-        encoding,
-    );
-}
-
-/// Write a byte array data page with a specific encoding
-pub fn writeDataPageByteArrayWithEncoding(
-    allocator: std.mem.Allocator,
-    values: []const []const u8,
-    is_optional: bool,
-    encoding: format.Encoding,
-) PageWriteError!DataPageResult {
-    // Encode byte arrays with specified encoding
-    const encoded_values = try encodeByteArraysWithEncoding(allocator, values, encoding);
-    defer allocator.free(encoded_values);
-
-    if (!is_optional) {
-        const result = try allocator.dupe(u8, encoded_values);
-        return .{
-            .data = result,
-            .num_values = values.len,
-            .num_non_null = values.len,
-        };
-    }
-
-    // For optional, create all-defined mask
-    const is_defined = try allocator.alloc(bool, values.len);
-    defer allocator.free(is_defined);
-    @memset(is_defined, true);
-
-    return combineDefLevelsAndValues(allocator, is_defined, encoded_values, values.len);
-}
-
-/// Encode byte arrays with the specified encoding
-pub fn encodeByteArraysWithEncoding(
-    allocator: std.mem.Allocator,
-    values: []const []const u8,
-    encoding: format.Encoding,
-) ![]u8 {
-    return switch (encoding) {
-        .delta_length_byte_array => delta_length_byte_array_encoder.encode(allocator, values) catch return error.OutOfMemory,
-        .delta_byte_array => delta_byte_array_encoder.encode(allocator, values) catch return error.OutOfMemory,
-        else => try plain_encoder.encodeByteArrays(allocator, values),
-    };
-}
-
-/// Encode fixed-length byte arrays with the specified encoding
-pub fn encodeFixedByteArraysWithEncoding(
-    allocator: std.mem.Allocator,
-    values: []const []const u8,
-    fixed_len: usize,
-    encoding: format.Encoding,
-) PageWriteError![]u8 {
-    return switch (encoding) {
-        .byte_stream_split => byte_stream_split_encoder.encodeFixedByteArray(allocator, values, fixed_len) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidArgument => return error.InvalidFixedLength,
-        },
-        else => plain_encoder.encodeFixedByteArrays(allocator, values, fixed_len) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidFixedLength => return error.InvalidFixedLength,
-            error.ValueTooLarge => return error.ValueTooLarge,
-        },
     };
 }
 
@@ -489,46 +343,6 @@ pub fn writeDataPageInt96Optional(
             .data = result,
             .num_values = values.len,
             .num_non_null = non_null_values.items.len,
-        };
-    }
-    return combineDefLevelsAndValues(allocator, is_defined.items, encoded_values, values.len);
-}
-
-/// Write a byte array data page with Optional values and a specific encoding.
-/// Unified function for byte arrays (Phase 11 style).
-/// Definition levels are written based on is_optional (schema), not data content.
-pub fn writeDataPageByteArrayOptionalWithEncoding(
-    allocator: std.mem.Allocator,
-    values: []const Optional([]const u8),
-    is_optional: bool,
-    encoding: format.Encoding,
-) PageWriteError!DataPageResult {
-    var non_null_values: std.ArrayList([]const u8) = .empty;
-    defer non_null_values.deinit(allocator);
-
-    var is_defined: std.ArrayList(bool) = .empty;
-    defer is_defined.deinit(allocator);
-
-    for (values) |v| {
-        const defined = v != .null_value;
-        try is_defined.append(allocator, defined);
-        if (defined) {
-            try non_null_values.append(allocator, v.value);
-        }
-    }
-
-    if (!is_optional and non_null_values.items.len != values.len) return error.NullInRequiredColumn;
-
-    // Encode the non-null values with specified encoding
-    const encoded_values = try encodeByteArraysWithEncoding(allocator, non_null_values.items, encoding);
-    defer allocator.free(encoded_values);
-
-    if (!is_optional) {
-        const result = try allocator.dupe(u8, encoded_values);
-        return .{
-            .data = result,
-            .num_values = values.len,
-            .num_non_null = values.len,
         };
     }
     return combineDefLevelsAndValues(allocator, is_defined.items, encoded_values, values.len);

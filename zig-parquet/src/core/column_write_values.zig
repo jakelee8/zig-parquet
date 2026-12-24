@@ -24,6 +24,7 @@ const column_writer = @import("column_writer.zig");
 
 const Allocator = std.mem.Allocator;
 const ChunkBounds = column_writer.ChunkBounds;
+const ValueEncoding = page_writer.ValueEncoding;
 pub const ColumnWriteError = column_writer.ColumnWriteError;
 pub const ColumnChunkResult = column_writer.ColumnChunkResult;
 
@@ -52,14 +53,10 @@ pub fn LeafEntries(comptime T: type) type {
 
 /// Encoding options for nested column writing.
 pub const NestedEncodingOpts = struct {
-    use_dictionary: bool = false,
-    encoding: ?format.Encoding = null,
-    int_encoding: format.Encoding = .plain,
-    float_encoding: format.Encoding = .plain,
+    /// A leaf of a type without a dictionary takes `.direct` only.
+    values: ValueEncoding = .{ .direct = .plain },
     /// Target size of a data page's encoded values, in bytes. Null writes one data page.
     max_page_size: ?usize = null,
-    dictionary_size_limit: ?usize = 1_048_576,
-    dictionary_cardinality_threshold: ?f32 = null,
     write_page_checksum: bool = true,
     /// Receives one entry per data page.
     page_index: ?*page_index_writer.PageIndexBuilder = null,
@@ -79,18 +76,7 @@ pub const Kind = enum { int32, int64, float, double, boolean, byte_array, fixed_
 
 /// The element type of a column of `kind`.
 pub fn Elem(comptime kind: Kind) type {
-    return switch (kind) {
-        .int32 => i32,
-        .int64 => i64,
-        .float => f32,
-        .double => f64,
-        .boolean => bool,
-        .byte_array, .fixed_len_byte_array => []const u8,
-    };
-}
-
-fn isBytes(comptime kind: Kind) bool {
-    return kind == .byte_array or kind == .fixed_len_byte_array;
+    return page_writer.Elem(physicalType(kind));
 }
 
 /// The kind of a column whose values have Zig type `T`. `[]const u8` is a BYTE_ARRAY column.
@@ -151,26 +137,6 @@ pub fn writeLeafChunk(
     return chunk.write();
 }
 
-/// Value encoding of the data pages, or null for dictionary encoding.
-fn chosenEncoding(comptime kind: Kind, opts: NestedEncodingOpts) ?format.Encoding {
-    return switch (kind) {
-        .int32, .int64 => opts.encoding orelse if (opts.use_dictionary) null else opts.int_encoding,
-        .float, .double => opts.encoding orelse if (opts.use_dictionary) null else opts.float_encoding,
-        .byte_array => opts.encoding orelse if (opts.use_dictionary) null else .plain,
-        .fixed_len_byte_array => opts.encoding orelse .plain,
-        .boolean => .plain,
-    };
-}
-
-/// Encoding used when the dictionary exceeds its size or cardinality limit.
-fn fallbackEncoding(comptime kind: Kind, opts: NestedEncodingOpts) format.Encoding {
-    return switch (kind) {
-        .int32, .int64 => opts.int_encoding,
-        .float, .double => opts.float_encoding,
-        else => .plain,
-    };
-}
-
 fn physicalType(comptime kind: Kind) format.PhysicalType {
     return switch (kind) {
         .int32 => .int32,
@@ -195,14 +161,7 @@ fn mapEncodeError(e: anyerror) ColumnWriteError {
 }
 
 fn encodeValues(comptime kind: Kind, allocator: Allocator, vals: []const Elem(kind), encoding: format.Encoding, fixed_len: usize) ColumnWriteError![]u8 {
-    return switch (kind) {
-        .byte_array => page_writer.encodeByteArraysWithEncoding(allocator, vals, encoding),
-        .fixed_len_byte_array => if (vals.len == 0)
-            allocator.alloc(u8, 0)
-        else
-            page_writer.encodeFixedByteArraysWithEncoding(allocator, vals, fixed_len, encoding),
-        else => page_writer.encodeValuesWithEncoding(allocator, Elem(kind), vals, encoding),
-    } catch |e| mapEncodeError(e);
+    return page_writer.encodeValues(comptime physicalType(kind), allocator, vals, fixed_len, encoding) catch |e| mapEncodeError(e);
 }
 
 /// Size of a PLAIN-encoded value in bits; used to size pages.
@@ -230,14 +189,13 @@ fn Dictionary(comptime kind: Kind) type {
             allocator.free(self.page);
         }
 
-        /// Builds the dictionary, or returns null when it exceeds the size or cardinality
-        /// limit in `opts`.
-        fn build(allocator: Allocator, vals: []const Elem(kind), opts: NestedEncodingOpts) ColumnWriteError!?@This() {
+        /// Builds the dictionary, or returns null when it exceeds a limit of `limits`.
+        fn build(allocator: Allocator, vals: []const Elem(kind), limits: ValueEncoding.Dictionary) ColumnWriteError!?@This() {
             var dict = try column_writer.DictBuilder(Elem(kind)).init(allocator, vals.len);
             defer dict.deinit(allocator);
             for (vals, 0..) |v, i| {
-                if (!try dict.add(allocator, v, opts.dictionary_size_limit)) return null;
-                if (dict.exceedsCardinality(opts.dictionary_cardinality_threshold, i)) return null;
+                if (!try dict.add(allocator, v, limits.size_limit)) return null;
+                if (dict.exceedsCardinality(limits.cardinality_threshold, i)) return null;
             }
 
             const n = dict.entries.items.len;
@@ -377,16 +335,16 @@ fn Chunk(comptime kind: Kind) type {
                 if (fixed_len == 0) return error.InvalidFixedLength;
             };
 
-            const chosen = chosenEncoding(kind, self.opts);
-            var dict: ?Dictionary(kind) = if (chosen == null and vals.len > 0)
-                try Dictionary(kind).build(allocator, vals, self.opts)
-            else
-                null;
+            var dict: ?Dictionary(kind) = null;
             defer if (dict) |*d| d.deinit(allocator);
-            const value_encoding: format.Encoding = if (dict != null)
-                .rle_dictionary
-            else
-                chosen orelse fallbackEncoding(kind, self.opts);
+            const value_encoding: format.Encoding = switch (self.opts.values) {
+                .direct => |encoding| encoding,
+                .dictionary => |limits| chosen: {
+                    if (comptime !page_writer.hasDictionary(physicalType(kind))) return error.UnsupportedEncoding;
+                    if (vals.len > 0) dict = try Dictionary(kind).build(allocator, vals, limits);
+                    break :chosen if (dict != null) .rle_dictionary else limits.fallback;
+                },
+            };
 
             var out: PageOutput = .{
                 .allocator = allocator,
