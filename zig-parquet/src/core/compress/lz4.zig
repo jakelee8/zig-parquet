@@ -41,11 +41,6 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
 
 /// Decompress LZ4 raw block format (pure Zig)
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
-
-    if (uncompressed_size == 0) {
-        return allocator.alloc(u8, 0) catch return error.OutOfMemory;
-    }
-
     const dst = allocator.alloc(u8, uncompressed_size) catch return error.OutOfMemory;
     errdefer allocator.free(dst);
 

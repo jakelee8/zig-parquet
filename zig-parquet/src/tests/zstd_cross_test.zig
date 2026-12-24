@@ -87,6 +87,30 @@ test "cross-impl: Zig compress, C decompress" {
     try std.testing.expectEqualStrings(original, decompressed);
 }
 
+test "cross-impl: text in pages of many blocks, at random sizes" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2e9);
+    const random = prng.random();
+    const words = [_][]const u8{ "Christina ", "invoice ", "the ", "of ", "Parquet column ", "\n", "2024-01-", ", " };
+    const buf = try allocator.alloc(u8, 1 << 20);
+    defer allocator.free(buf);
+
+    for (0..24) |_| {
+        const data = buf[0..random.intRangeAtMost(usize, 20_000, buf.len)];
+        var w: std.Io.Writer = .fixed(data);
+        // Words, padded numbers and runs of one byte, so that a block can start with a match at
+        // distance 1 while the block before it ended with another distance.
+        while (w.end < data.len) {
+            (switch (random.uintLessThan(u8, 8)) {
+                0 => w.splatByteAll("-0 "[random.uintLessThan(usize, 3)], random.intRangeAtMost(usize, 5, 60)),
+                1 => w.print("{d:0>12}", .{random.uintLessThan(u32, 100_000)}),
+                else => w.writeAll(words[random.uintLessThan(usize, words.len)]),
+            }) catch break; // the buffer is full
+        }
+        try crossRoundTrip(allocator, data);
+    }
+}
+
 test "cross-impl: bidirectional round-trip (all 4 combinations)" {
     if (!both_enabled) return;
     const allocator = std.testing.allocator;

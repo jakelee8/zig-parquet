@@ -360,9 +360,8 @@ pub const DynamicReader = struct {
         const rg = &self.metadata.row_groups[row_group_index];
         const num_rows = try safeRowCount(rg.num_rows);
         const num_leaf_columns = rg.columns.len;
-        if (num_rows == 0 or num_leaf_columns == 0) {
-            return try self.allocator.alloc(Row, 0);
-        }
+        // With nothing to skip, the full read checks the columns against the row count.
+        if (num_rows == 0 or num_leaf_columns == 0) return self.readRowsInternal(row_group_index, null, null);
 
         // Validate filter column indices.
         for (filters) |f| {
@@ -481,12 +480,11 @@ pub const DynamicReader = struct {
         // group holds; the rows are allocated from this count.
         if (num_rows > rg_rows) return error.InvalidPageIndex;
 
-        if (num_rows == 0 or num_leaf_columns == 0) {
-            return try self.allocator.alloc(Row, 0);
-        }
         const schema = self.metadata.schema;
         const leaves = try format.leafColumns(self.allocator, schema);
         defer self.allocator.free(leaves);
+        // Without a column in the schema, no column can disagree with the row count.
+        if (leaves.len == 0) return try self.allocator.alloc(Row, 0);
         const src: RowSource = .{ .row_group_index = row_group_index, .filter = filter, .leaves = leaves };
         const num_top: usize = if (schema.len > 0)
             safe.castTo(usize, schema[0].num_children orelse 0) catch 0
@@ -544,7 +542,7 @@ pub const DynamicReader = struct {
         };
         try parallel.forEach(self.decode_io, self.allocator, num_out, &columns, RowColumnTask.run);
         const all_values = try row_values.get(self);
-        for (slots, 0..) |*slot, out_idx| try self.finishColumn(slot, all_values[out_idx..], num_out, num_rows);
+        for (slots, 0..) |*slot, out_idx| try self.finishColumn(slot, try row_values.column(self, out_idx), num_out, num_rows);
 
         const rows = try self.allocator.alloc(Row, num_rows);
         for (rows, 0..) |*row, r| {
@@ -572,6 +570,13 @@ pub const DynamicReader = struct {
             const values = try reader.rowAllocator().alloc(Value, len);
             self.values = values;
             return values;
+        }
+
+        /// The block from the first value of output column `i` on. A read of no rows has an
+        /// empty block, shorter than its columns are many.
+        fn column(self: *RowValues, reader: *Self, i: usize) std.mem.Allocator.Error![]Value {
+            const values = try self.get(reader);
+            return values[@min(i, values.len)..];
         }
     };
 
@@ -696,7 +701,7 @@ pub const DynamicReader = struct {
                 slot.node = node.?;
                 slot.leaves = try self.decodeNodeLeaves(node.?);
             }
-            if (self.in_task) try r.finishColumn(slot, (try self.values.get(r))[i..], self.values.num_out, self.values.num_rows);
+            if (self.in_task) try r.finishColumn(slot, try self.values.column(r, i), self.values.num_out, self.values.num_rows);
         }
 
         /// Decodes leaf `leaf_idx` and writes its values to every `num_out`-th entry of
@@ -708,7 +713,7 @@ pub const DynamicReader = struct {
             errdefer rl.leaf.deinit(r.allocator);
             if (rl.rowCount() != self.values.num_rows) return error.InvalidRowCount;
             const view = rl.view();
-            try leaf_decoder.writeValues(&view, rl.element, (try self.values.get(r))[i..], self.values.num_out);
+            try leaf_decoder.writeValues(&view, rl.element, try self.values.column(r, i), self.values.num_out);
             if (rl.bytes) return rl;
             rl.leaf.deinit(r.allocator);
             return null;

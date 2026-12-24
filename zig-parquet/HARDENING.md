@@ -13,7 +13,7 @@ Both reading and writing handle untrusted data:
 
 The goal is to **return context-aware errors instead of panicking** for any malformed input, regardless of source.
 
-## Safe Casting Module (`src/safe.zig`)
+## Safe Casting Module (`src/core/safe.zig`)
 
 Centralized module replacing all `@intCast` on external data:
 
@@ -56,8 +56,8 @@ const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable;
 
 ### Bounds Checks Before Slicing/Indexing
 
-**Boolean decoding** (`src/encoding/plain.zig`):
-Check `byte_idx < data.len` before accessing bool bit. Returns `EndOfData`.
+**Boolean decoding** (`src/core/encoding/plain.zig`, `src/core/leaf_decoder.zig`):
+The data must hold the bit before it is read. Returns `EndOfData`.
 
 **Level decoding** (`src/core/leaf_decoder.zig`):
 Bounds checks before reading rep/def level length prefixes and data slices. Returns `EndOfData`.
@@ -65,19 +65,17 @@ Bounds checks before reading rep/def level length prefixes and data slices. Retu
 **Value sections** (`src/core/leaf_decoder.zig`):
 A value section shorter than the page's non-null entries need, or a delta-encoded page with fewer values than non-null entries, returns `EndOfData`. A dictionary index outside the dictionary, or a dictionary-encoded page without a dictionary, returns `InvalidPageData`. A dictionary bit width above 31 returns `InvalidBitWidth`.
 
-**Page size underflow** (`src/reader/dynamic_reader.zig`):
-Check `uncompressed_size >= rep_len + def_len` before subtraction. Returns `EndOfData`.
-
-**Uuid/Interval slice-to-array conversion** (`src/reader/row_reader.zig`):
-Call sites convert `[]const u8` from column decoder to fixed-size arrays (`[16]u8` for Uuid, `[12]u8` for Interval). Added length checks before the conversion to prevent out-of-bounds access on short data.
+**Page size underflow** (`src/core/leaf_decoder.zig`):
+A V2 page whose uncompressed size is below its level sections returns `EndOfData` before the subtraction.
 
 ### Counts From the Footer and Page Headers
 
 A count from the file sizes an allocation only after a check against the data:
 
-- **Rows** (`src/core/dynamic_reader.zig`, `src/core/arrow_batch.zig`): the row block is allocated once a decoded column has the row group's row count, and batch lists grow with the rows decoded. In the row API, `readColumns` and batches with `read_ahead`, a column with another number of rows returns `InvalidRowCount`.
-- **Decoded entries** (`src/core/leaf_decoder.zig`): run-length levels and dictionary indices expand without bound, so `AllocationLimits.max_decoded_size` limits the decoded bytes held for a column and `max_row_values` the values (rows times columns) of a row read. Both return `AllocationLimitExceeded`. No limit covers the decoded bytes of all columns of a read together.
+- **Rows** (`src/core/dynamic_reader.zig`, `src/core/arrow_batch.zig`): the row block is allocated once a decoded column has the row group's row count, and batch lists grow with the rows decoded. In the row API, `readColumns` and batches with `read_ahead`, a column with another number of rows returns `InvalidRowCount`, also when the footer claims none.
+- **Decoded entries** (`src/core/leaf_decoder.zig`): run-length levels and dictionary indices expand without bound, so `AllocationLimits.max_decoded_size` limits the decoded bytes held for a column and `max_row_values` the values (rows times columns, without the elements inside nested values) of a row read. Both return `AllocationLimitExceeded`. No limit covers the decoded bytes of all columns of a read together.
 - **Schema children** (`format.topLevelIndices`, `src/core/schema_tree.zig`, `src/core/schema.zig`): a child count above the elements left returns `InvalidSchema`, and each recursion has a depth limit.
+- **Page sizes** (`src/core/leaf_decoder.zig`): `max_page_size` limits every page, data or dictionary, compressed or not, before it is decompressed. A page stored uncompressed counts with its body when the header declares less.
 - **Dictionary values, page index blobs, Thrift lists**: checked against the page, the file and the bytes left.
 - **Footer structs** (`parseFooter` in `src/core/parquet_reader.zig`): a list element of one byte parses to a struct of hundreds of bytes, so the parsed metadata is limited to 16 MiB plus 64 times the footer's size. More returns `FooterTooLarge`.
 
@@ -92,27 +90,27 @@ An `errdefer` beside an allocation frees it on every error return, so no error p
 **Safe casting helpers** (`src/core/dynamic_reader.zig`):
 - `safeRowCount(count) -> !usize` — validates i64 row count to usize
 
-**Thrift reader** (`src/thrift/compact.zig`):
+**Thrift reader** (`src/core/thrift/compact.zig`):
 Length validation before `@intCast` in `readBinary` and `skip`. Bit-masking uses `@truncate` where semantically correct.
 
-**RLE/Delta encoding** (`src/encoding/rle.zig`, `src/encoding/delta_binary_packed.zig`):
+**RLE/Delta encoding** (`src/core/encoding/rle.zig`, `src/core/encoding/delta_binary_packed.zig`):
 Shift amount validation in `readVarInt` (check before use). `std.math.cast` for header values. Bit width validation before shift operations.
 
 ### Type Conversion Safety
 
-**Decimal.fromBytes** (`src/types.zig`):
-Explicit bounds check that `raw_bytes.len <= 16` before copying into the fixed-size byte array. Returns `InvalidDecimalLength`. Previously assumed the caller would never pass more than 16 bytes — the subtraction `16 - raw_bytes.len` would underflow and `@memcpy` would write out of bounds.
+**Decimal.fromBytes** (`src/core/types.zig`):
+More than 16 bytes return `InvalidDecimalLength` before the copy into the fixed-size array.
 
-**Int96.fromNanos Julian day** (`src/types.zig`):
-Extreme nanosecond values produce day counts outside i32 range. Replaced `catch unreachable` with saturating `std.math.cast` that clamps to `maxInt(i32)` / `minInt(i32)`.
+**Int96.fromNanos Julian day** (`src/core/types.zig`):
+Extreme nanosecond values produce day counts outside the i32 range; the day is clamped to `maxInt(i32)` / `minInt(i32)`.
 
 ### Decompression Safety
 
-Each decoder in `src/core/compress/` writes at most the page's declared size and returns `DecompressionError` for more. The Zig decoders return data that is shorter than declared, because some files declare too much (`large_string_map.brotli.parquet`); the C bindings refuse it. The gzip and zstd decoders check the checksums that the data holds. The C gzip binding refuses a page that declares more than 1032 times its compressed size, deflate's best ratio, before it allocates the output.
+Each decoder in `src/core/compress/` returns `DecompressionError` for data that holds more than the page's declared size. The output does not grow past that size, except that the Zig zstd decoder decodes the whole block that passes it, at most 128 KiB more, before it refuses. The Zig decoders return data that is shorter than declared, because some files declare too much (`large_string_map.brotli.parquet`); the C bindings refuse it. The gzip and zstd decoders check the checksums that the data holds. The C gzip binding refuses a page that declares more than 1032 times its compressed size, deflate's best ratio, before it allocates the output.
 
-`malformed_input_test.zig` decodes damaged output of each encoder. What the C library accepts, the Zig decoder must decode to the same bytes.
+`malformed_input_test.zig` decodes damaged output of each encoder with both decoders of a codec, from a fixed random seed, and requires the Zig decoder to return the C library's bytes for each of these inputs that the C library accepts. This does not hold for all damaged data: std's zstd decoder refuses some damaged streams that libzstd accepts, and can decode a damaged frame without a checksum to other bytes than libzstd does.
 
-**Concatenated gzip** (`src/compress/gzip.zig`):
+**Concatenated gzip** (`src/core/compress/gzip.zig`):
 Iterative decompression handles multiple concatenated gzip streams.
 
 ### Hashing Written Values
@@ -150,7 +148,9 @@ The dictionary encoder (`DictBuilder` in `src/core/column_writer.zig`) uses a ke
 | `InvalidBitWidth` | Bit width value > 31 |
 | `InvalidPageSize` | Negative or overflow page size |
 | `InvalidDecimalLength` | Decimal bytes exceed 16-byte limit |
-| `SchemaParseError` | Invalid or unsupported schema structure |
+| `InvalidPhysicalType` | Unknown physical type in the footer |
+| `InvalidSchema` | Invalid or unsupported schema structure |
+| `DecompressionError` | Compressed data is damaged or holds more than declared |
 | `PageChecksumMismatch` | Page CRC checksum verification failed |
 | `UnsupportedCompression` | Compression codec not implemented |
 
@@ -206,7 +206,6 @@ std.math.sub(usize, a, b) catch return error.Underflow;
 
 ### Auditing
 ```bash
-rg "@intCast" src/ --type zig -c    # Should be 0 outside tests
 rg "catch unreachable" src/ --type zig  # Each should have an invariant comment
 rg "\[.*\.\.\]\[0\.\." src/ --type zig  # Check for unchecked slicing
 rg "@alignCast\(.*buffers" src/core --type zig  # Should only appear in tests (caller buffers use align(1))

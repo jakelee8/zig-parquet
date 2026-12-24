@@ -40,7 +40,8 @@ pub const AllocationLimits = struct {
     /// Maximum dictionary size in bytes (default: 64MB)
     max_dictionary_size: usize = 64 * 1024 * 1024,
 
-    /// Maximum page size in bytes (default: 128MB)
+    /// Maximum size of a page in bytes, data or dictionary page, compressed or not
+    /// (default: 128MB)
     max_page_size: usize = 128 * 1024 * 1024,
 
     /// Maximum string length in bytes (default: 16MB)
@@ -55,7 +56,8 @@ pub const AllocationLimits = struct {
     /// Maximum values one row-API read returns, rows times columns (default: 256 Mi, which
     /// take 6 GiB). A value takes 24 bytes, a decoded boolean one bit, and many columns can
     /// point to the same page, so neither the file's size nor the size of a decoded column
-    /// bounds the values.
+    /// bounds the values. The elements of lists, structs and maps inside a value do not count
+    /// here; only `max_decoded_size` bounds them.
     max_row_values: usize = 256 * 1024 * 1024,
 
     /// Check if a dictionary size is within limits
@@ -136,8 +138,7 @@ pub fn parseFooter(allocator: std.mem.Allocator, source: SeekableReader) ReaderE
 
     // Read the last 8 bytes to get footer size and validate trailing magic
     var tail: [8]u8 = undefined;
-    const tail_read = source.readAt(file_size - 8, &tail) catch return error.InputOutput;
-    if (tail_read != 8) return error.InputOutput;
+    try readExact(source, file_size - 8, &tail);
 
     // Validate trailing magic
     if (!std.mem.eql(u8, tail[4..8], format.PARQUET_MAGIC)) {
@@ -155,13 +156,11 @@ pub fn parseFooter(allocator: std.mem.Allocator, source: SeekableReader) ReaderE
     // Read footer data
     const footer_data = a.alloc(u8, footer_size) catch return error.OutOfMemory;
 
-    const footer_read = source.readAt(file_size - 8 - footer_size, footer_data) catch return error.InputOutput;
-    if (footer_read != footer_size) return error.InputOutput;
+    try readExact(source, file_size - 8 - footer_size, footer_data);
 
     // Validate leading magic
     var head: [4]u8 = undefined;
-    const head_read = source.readAt(0, &head) catch return error.InputOutput;
-    if (head_read != 4) return error.InputOutput;
+    try readExact(source, 0, &head);
     if (!std.mem.eql(u8, &head, format.PARQUET_MAGIC)) {
         return error.InvalidMagic;
     }
@@ -176,6 +175,14 @@ pub fn parseFooter(allocator: std.mem.Allocator, source: SeekableReader) ReaderE
         .metadata = metadata,
         .arena = arena,
     };
+}
+
+/// Fills `buf` from `offset` of `source`. An empty `buf` is not read: its address is not one a
+/// read callback can use, which on WebAssembly is outside the memory.
+fn readExact(source: SeekableReader, offset: u64, buf: []u8) error{InputOutput}!void {
+    if (buf.len == 0) return;
+    const n = source.readAt(offset, buf) catch return error.InputOutput;
+    if (n != buf.len) return error.InputOutput;
 }
 
 /// Read raw page data for a column chunk from a SeekableReader.
@@ -198,8 +205,7 @@ pub fn readColumnChunkData(
     const data = allocator.alloc(u8, size) catch return error.OutOfMemory;
     errdefer allocator.free(data);
 
-    const bytes_read = source.readAt(range.start, data) catch return error.InputOutput;
-    if (bytes_read != size) return error.InputOutput;
+    try readExact(source, range.start, data);
 
     return data;
 }

@@ -619,9 +619,10 @@ pub const ColumnCursor = struct {
             const header = try pages.next();
             if (header.dictionary_page_header) |dph| {
                 defer parquet_reader.freePageHeaderContents(allocator, &header);
+                const uncompressed = try pageSize(&pages, header, meta.codec);
+                try options.limits.checkPageSize(uncompressed);
                 const body = try pages.body();
                 try checkCrc(options.checksum, header, body);
-                const uncompressed = safe.cast(header.uncompressed_page_size) catch return error.InvalidPageSize;
                 const count = safe.cast(dph.num_values) catch return error.InvalidPageSize;
                 try dec.dict_set.initFromPageWithLimits(body, count, physical, info.element.type_length, meta.codec, uncompressed, options.limits);
                 try dec.buildDictView();
@@ -792,6 +793,7 @@ pub const ColumnCursor = struct {
             self.pages.skip();
             return false;
         }
+        try self.dec.limits.checkPageSize(try pageSize(&self.pages, header, self.dec.codec));
         const body = try self.pages.body();
         try checkCrc(self.checksum, header, body);
 
@@ -808,6 +810,16 @@ pub const ColumnCursor = struct {
         return self.first != null or !self.pages.done();
     }
 };
+
+/// The size of the page whose header `pages` returned last: what the header declares, or the
+/// size of the body when that is stored as it is and larger. `AllocationLimits.max_page_size`
+/// limits it, before the body is read.
+fn pageSize(pages: *const PageReader, header: format.PageHeader, codec: format.CompressionCodec) !usize {
+    const declared = safe.cast(header.uncompressed_page_size) catch return error.InvalidPageSize;
+    const stored = codec == .uncompressed or
+        (if (header.data_page_header_v2) |v2| !v2.is_compressed else false);
+    return if (stored) @max(declared, pages.body_size) else declared;
+}
 
 fn checkCrc(options: parquet_reader.ChecksumOptions, header: format.PageHeader, body: []const u8) !void {
     if (!options.validate_page_checksum) return;
@@ -1211,7 +1223,6 @@ const ChunkDecoder = struct {
 
         const decompressed = if (self.codec != .uncompressed) blk: {
             const size = safe.cast(header.uncompressed_page_size) catch return error.InvalidPageSize;
-            try self.limits.checkPageSize(size);
             break :blk compress.decompress(self.allocator, body, self.codec, size) catch return error.DecompressionError;
         } else body;
         defer if (self.codec != .uncompressed) self.allocator.free(decompressed);
@@ -1262,10 +1273,10 @@ const ChunkDecoder = struct {
         var allocated = false;
         const data = if (v2.is_compressed and self.codec != .uncompressed) blk: {
             const total = safe.cast(header.uncompressed_page_size) catch return error.InvalidPageSize;
-            try self.limits.checkPageSize(total);
             if (total < levels_len) return error.EndOfData;
             const size = total - levels_len;
-            if (size == 0 or values_raw.len == 0) break :blk values_raw;
+            // Without a value to decompress there is none, whatever the body holds.
+            if (size == 0 or values_raw.len == 0) break :blk "";
             allocated = true;
             break :blk compress.decompress(self.allocator, values_raw, self.codec, size) catch return error.DecompressionError;
         } else values_raw;

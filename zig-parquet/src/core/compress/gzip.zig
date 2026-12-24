@@ -240,190 +240,175 @@ const HuffmanNode = struct {
     right: ?usize = null,
 };
 
-const HuffmanTree = struct {
-    freq: std.ArrayList(u32),
-    code: std.ArrayList(u32),
-    len: std.ArrayList(u5),
-    allocator: std.mem.Allocator,
+/// The Huffman code of an alphabet of `symbols` symbols.
+fn HuffmanTree(comptime symbols: usize) type {
+    return struct {
+        const Tree = @This();
 
-    fn init(allocator: std.mem.Allocator, max_symbols: usize) !HuffmanTree {
-        var tree: HuffmanTree = .{
-            .freq = .empty,
-            .code = .empty,
-            .len = .empty,
-            .allocator = allocator,
-        };
-        try tree.freq.resize(allocator, max_symbols);
-        try tree.code.resize(allocator, max_symbols);
-        try tree.len.resize(allocator, max_symbols);
-        @memset(tree.freq.items, 0);
-        @memset(tree.len.items, 0);
-        return tree;
-    }
+        freq: [symbols]u32 = @splat(0),
+        code: [symbols]u32 = @splat(0),
+        len: [symbols]u5 = @splat(0),
 
-    fn deinit(self: *HuffmanTree) void {
-        self.freq.deinit(self.allocator);
-        self.code.deinit(self.allocator);
-        self.len.deinit(self.allocator);
-    }
+        fn findMinPos(nodes: []const HuffmanNode, heap: []const usize) usize {
+            var min_pos: usize = 0;
+            for (1..heap.len) |i| {
+                if (nodes[heap[i]].freq < nodes[heap[min_pos]].freq) {
+                    min_pos = i;
+                }
+            }
+            return min_pos;
+        }
 
-    fn findMinPos(nodes: []const HuffmanNode, heap: []const usize) usize {
-        var min_pos: usize = 0;
-        for (1..heap.len) |i| {
-            if (nodes[heap[i]].freq < nodes[heap[min_pos]].freq) {
-                min_pos = i;
+        fn build(self: *Tree, allocator: std.mem.Allocator, max_bits: u5) !void {
+            var nodes: std.ArrayList(HuffmanNode) = .empty;
+            defer nodes.deinit(allocator);
+
+            // Create leaf nodes for non-zero frequencies
+            var heap: std.ArrayList(usize) = .empty;
+            defer heap.deinit(allocator);
+
+            for (self.freq, 0..) |f, i| {
+                if (f > 0) {
+                    try nodes.append(allocator, .{ .freq = f, .symbol = i });
+                    try heap.append(allocator, nodes.items.len - 1);
+                }
+            }
+
+            // Ensure at least 2 nodes (pkzip requirement)
+            const max_sym = symbols;
+            if (heap.items.len == 0) {
+                try nodes.append(allocator, .{ .freq = 1, .symbol = max_sym });
+                try heap.append(allocator, 0);
+            }
+            if (heap.items.len == 1) {
+                try nodes.append(allocator, .{ .freq = 1, .symbol = max_sym });
+                try heap.append(allocator, nodes.items.len - 1);
+            }
+
+            // Build tree via min-heap merging (correct heap extraction)
+            while (heap.items.len > 1) {
+                // Extract minimum 1
+                const p1 = findMinPos(nodes.items, heap.items);
+                const left = heap.items[p1];
+                heap.items[p1] = heap.items[heap.items.len - 1];
+                _ = heap.pop();
+
+                // Extract minimum 2 (heap is now 1 shorter)
+                const p2 = findMinPos(nodes.items, heap.items);
+                const right = heap.items[p2];
+                heap.items[p2] = heap.items[heap.items.len - 1];
+                _ = heap.pop();
+
+                // Merge and push parent
+                try nodes.append(allocator, .{
+                    .freq = nodes.items[left].freq +| nodes.items[right].freq,
+                    .left = left,
+                    .right = right,
+                });
+                try heap.append(allocator, nodes.items.len - 1);
+            }
+
+            self.assignLengths(nodes.items, heap.items[0], 0, max_bits);
+            self.limitLengths(max_bits);
+        }
+
+        /// Makes the code complete again after `assignLengths` cut depths to `max_bits`.
+        fn limitLengths(self: *Tree, max_bits: u5) void {
+            // A code of `len` bits takes `1 << (max_bits - len)` of the `1 << max_bits` slots.
+            var len_count: [16]u32 = @splat(0);
+            var slots: u32 = 0;
+            for (self.len) |len| {
+                if (len == 0) continue;
+                len_count[len] += 1;
+                slots += @as(u32, 1) << (max_bits - len);
+            }
+            const limit = @as(u32, 1) << max_bits;
+            if (slots <= limit) return;
+
+            // As zlib's gen_bitlen: a leaf above the bottom moves one level down and takes a leaf
+            // of the bottom level as its sibling. Each step frees one slot.
+            while (slots > limit) : (slots -= 1) {
+                var bits = max_bits - 1;
+                while (len_count[bits] == 0) bits -= 1;
+                len_count[bits] -= 1;
+                len_count[bits + 1] += 2;
+                len_count[max_bits] -= 1;
+            }
+
+            // Give the longest codes to the rarest symbols.
+            var used: [symbols]u16 = undefined;
+            var count: usize = 0;
+            for (self.len, 0..) |len, symbol| {
+                if (len == 0) continue;
+                used[count] = @intCast(symbol);
+                count += 1;
+            }
+            std.mem.sort(u16, used[0..count], @as([]const u32, &self.freq), struct {
+                fn lessThan(freq: []const u32, a: u16, b: u16) bool {
+                    return freq[a] < freq[b];
+                }
+            }.lessThan);
+            var bits = max_bits;
+            for (used[0..count]) |symbol| {
+                while (len_count[bits] == 0) bits -= 1;
+                self.len[symbol] = bits;
+                len_count[bits] -= 1;
             }
         }
-        return min_pos;
-    }
 
-    fn build(self: *HuffmanTree, max_bits: u5) !void {
-        var nodes: std.ArrayList(HuffmanNode) = .empty;
-        defer nodes.deinit(self.allocator);
+        fn assignLengths(self: *Tree, nodes: []const HuffmanNode, node_idx: usize, depth: u32, max_bits: u5) void {
+            const node = nodes[node_idx];
+            const left = node.left orelse {
+                // A leaf. `build` adds leaves for no symbol when fewer than two symbols are used.
+                if (node.symbol < symbols) self.len[node.symbol] = @intCast(@min(depth, max_bits));
+                return;
+            };
+            self.assignLengths(nodes, left, depth + 1, max_bits);
+            self.assignLengths(nodes, node.right.?, depth + 1, max_bits); // a node has both or neither
+        }
 
-        // Create leaf nodes for non-zero frequencies
-        var heap: std.ArrayList(usize) = .empty;
-        defer heap.deinit(self.allocator);
+        fn genCodes(self: *Tree) void {
+            // RFC 1951 §3.2.2 canonical Huffman code assignment
+            // Step 1: count symbols per bit-length
+            var bl_count: [16]u32 = @splat(0);
+            for (self.len) |len| {
+                if (len > 0) bl_count[len] += 1;
+            }
 
-        for (self.freq.items, 0..) |f, i| {
-            if (f > 0) {
-                try nodes.append(self.allocator, .{ .freq = f, .symbol = i });
-                try heap.append(self.allocator, nodes.items.len - 1);
+            // Step 2: compute starting code for each bit-length
+            var next_code: [16]u32 = @splat(0);
+            var code: u32 = 0;
+            for (1..16) |bits| {
+                code = (code + bl_count[bits - 1]) << 1;
+                next_code[bits] = code;
+            }
+
+            // Step 3: assign canonical codes, bit-reversed for LSB-first deflate
+            for (self.len, 0..) |len, i| {
+                if (len > 0) {
+                    self.code[i] = bitReverse(next_code[len], len);
+                    next_code[len] += 1;
+                } else {
+                    self.code[i] = 0;
+                }
             }
         }
 
-        // Ensure at least 2 nodes (pkzip requirement)
-        const max_sym = self.len.items.len;
-        if (heap.items.len == 0) {
-            try nodes.append(self.allocator, .{ .freq = 1, .symbol = max_sym });
-            try heap.append(self.allocator, 0);
-        }
-        if (heap.items.len == 1) {
-            try nodes.append(self.allocator, .{ .freq = 1, .symbol = max_sym });
-            try heap.append(self.allocator, nodes.items.len - 1);
-        }
-
-        // Build tree via min-heap merging (correct heap extraction)
-        while (heap.items.len > 1) {
-            // Extract minimum 1
-            const p1 = findMinPos(nodes.items, heap.items);
-            const left = heap.items[p1];
-            heap.items[p1] = heap.items[heap.items.len - 1];
-            _ = heap.pop();
-
-            // Extract minimum 2 (heap is now 1 shorter)
-            const p2 = findMinPos(nodes.items, heap.items);
-            const right = heap.items[p2];
-            heap.items[p2] = heap.items[heap.items.len - 1];
-            _ = heap.pop();
-
-            // Merge and push parent
-            try nodes.append(self.allocator, .{
-                .freq = nodes.items[left].freq +| nodes.items[right].freq,
-                .left = left,
-                .right = right,
-            });
-            try heap.append(self.allocator, nodes.items.len - 1);
-        }
-
-        self.assignLengths(nodes.items, heap.items[0], 0, max_bits);
-        self.limitLengths(max_bits);
-    }
-
-    /// Makes the code complete again after `assignLengths` cut depths to `max_bits`.
-    fn limitLengths(self: *HuffmanTree, max_bits: u5) void {
-        // A code of `len` bits takes `1 << (max_bits - len)` of the `1 << max_bits` slots.
-        var len_count: [16]u32 = @splat(0);
-        var slots: u32 = 0;
-        for (self.len.items) |len| {
-            if (len == 0) continue;
-            len_count[len] += 1;
-            slots += @as(u32, 1) << (max_bits - len);
-        }
-        const limit = @as(u32, 1) << max_bits;
-        if (slots <= limit) return;
-
-        // As zlib's gen_bitlen: a leaf above the bottom moves one level down and takes a leaf
-        // of the bottom level as its sibling. Each step frees one slot.
-        while (slots > limit) : (slots -= 1) {
-            var bits = max_bits - 1;
-            while (len_count[bits] == 0) bits -= 1;
-            len_count[bits] -= 1;
-            len_count[bits + 1] += 2;
-            len_count[max_bits] -= 1;
-        }
-
-        // Give the longest codes to the rarest symbols.
-        var symbols: [LIT_LEN_CODES]u16 = undefined;
-        var count: usize = 0;
-        for (self.len.items, 0..) |len, symbol| {
-            if (len == 0) continue;
-            symbols[count] = @intCast(symbol);
-            count += 1;
-        }
-        std.mem.sort(u16, symbols[0..count], self.freq.items, struct {
-            fn lessThan(freq: []const u32, a: u16, b: u16) bool {
-                return freq[a] < freq[b];
+        fn bitReverse(val: u32, nbits: u5) u32 {
+            var result: u32 = 0;
+            var v = val;
+            var n = nbits;
+            while (n > 0) : (n -= 1) {
+                result = (result << 1) | (v & 1);
+                v >>= 1;
             }
-        }.lessThan);
-        var bits = max_bits;
-        for (symbols[0..count]) |symbol| {
-            while (len_count[bits] == 0) bits -= 1;
-            self.len.items[symbol] = bits;
-            len_count[bits] -= 1;
+            return result;
         }
-    }
+    };
+}
 
-    fn assignLengths(self: *HuffmanTree, nodes: []const HuffmanNode, node_idx: usize, depth: u32, max_bits: u5) void {
-        const node = nodes[node_idx];
-        const left = node.left orelse {
-            // A leaf. `build` adds leaves for no symbol when fewer than two symbols are used.
-            if (node.symbol < self.len.items.len) self.len.items[node.symbol] = @intCast(@min(depth, max_bits));
-            return;
-        };
-        self.assignLengths(nodes, left, depth + 1, max_bits);
-        self.assignLengths(nodes, node.right.?, depth + 1, max_bits); // a node has both or neither
-    }
-
-    fn genCodes(self: *HuffmanTree) void {
-        // RFC 1951 §3.2.2 canonical Huffman code assignment
-        // Step 1: count symbols per bit-length
-        var bl_count: [16]u32 = @splat(0);
-        for (self.len.items) |len| {
-            if (len > 0) bl_count[len] += 1;
-        }
-
-        // Step 2: compute starting code for each bit-length
-        var next_code: [16]u32 = @splat(0);
-        var code: u32 = 0;
-        for (1..16) |bits| {
-            code = (code + bl_count[bits - 1]) << 1;
-            next_code[bits] = code;
-        }
-
-        // Step 3: assign canonical codes, bit-reversed for LSB-first deflate
-        for (self.len.items, 0..) |len, i| {
-            if (len > 0) {
-                self.code.items[i] = bitReverse(next_code[len], len);
-                next_code[len] += 1;
-            } else {
-                self.code.items[i] = 0;
-            }
-        }
-    }
-
-
-    fn bitReverse(val: u32, nbits: u5) u32 {
-        var result: u32 = 0;
-        var v = val;
-        var n = nbits;
-        while (n > 0) : (n -= 1) {
-            result = (result << 1) | (v & 1);
-            v >>= 1;
-        }
-        return result;
-    }
-};
+const LitLenTree = HuffmanTree(LIT_LEN_CODES);
+const DistanceTree = HuffmanTree(DISTANCES);
 
 // =========================================================================
 // LZ77 Lazy Matcher
@@ -621,16 +606,16 @@ const BL_ORDER = [19]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 
 fn sendAllTrees(
     allocator: std.mem.Allocator,
     bw: *BitWriter,
-    lit_tree: *HuffmanTree,
-    dist_tree: *HuffmanTree,
+    lit_tree: *const LitLenTree,
+    dist_tree: *const DistanceTree,
     nlit: usize,
     ndist: usize,
 ) !void {
     // 1. Collect all bit-lengths to RLE-encode
     var lens = std.ArrayList(u8).empty;
     defer lens.deinit(allocator);
-    for (lit_tree.len.items[0..nlit]) |l| try lens.append(allocator, l);
-    for (dist_tree.len.items[0..ndist]) |l| try lens.append(allocator, l);
+    for (lit_tree.len[0..nlit]) |l| try lens.append(allocator, l);
+    for (dist_tree.len[0..ndist]) |l| try lens.append(allocator, l);
 
     // 2. RLE encode into (code, extra_bits, extra_val) triples
     const RleEntry = struct { code: u8, extra_bits: u5, extra_val: u32 };
@@ -681,17 +666,16 @@ fn sendAllTrees(
     }
 
     // 3. Count CL symbol frequencies and build bl_tree
-    var bl_tree = try HuffmanTree.init(allocator, BL_CODES);
-    defer bl_tree.deinit();
-    for (rle.items) |e| bl_tree.freq.items[e.code] += 1;
-    try bl_tree.build(MAX_BL_BITS);
+    var bl_tree: HuffmanTree(BL_CODES) = .{};
+    for (rle.items) |e| bl_tree.freq[e.code] += 1;
+    try bl_tree.build(allocator, MAX_BL_BITS);
     bl_tree.genCodes();
 
     // 4. Determine HCLEN: last non-zero in BL_ORDER (minimum 4)
     var nblcodes: usize = 4;
     var k: usize = BL_CODES;
     while (k > 4) : (k -= 1) {
-        if (bl_tree.len.items[BL_ORDER[k - 1]] > 0) {
+        if (bl_tree.len[BL_ORDER[k - 1]] > 0) {
             nblcodes = k;
             break;
         }
@@ -700,13 +684,13 @@ fn sendAllTrees(
     // 5. Write HCLEN and the CL alphabet lengths
     try bw.writeBits(@intCast(nblcodes - 4), 4);
     for (BL_ORDER[0..nblcodes]) |sym| {
-        try bw.writeBits(bl_tree.len.items[sym], 3);
+        try bw.writeBits(bl_tree.len[sym], 3);
     }
 
     // 6. Write RLE-encoded bit-length sequences
     for (rle.items) |e| {
-        const code_val = bl_tree.code.items[e.code];
-        const code_bits = bl_tree.len.items[e.code];
+        const code_val = bl_tree.code[e.code];
+        const code_bits = bl_tree.len[e.code];
         try bw.writeBits(code_val, code_bits);
         if (e.extra_bits > 0) {
             try bw.writeBits(e.extra_val, e.extra_bits);
@@ -720,50 +704,37 @@ fn sendAllTrees(
 
 fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Token, is_final: bool) !void {
     // Count frequencies
-    var lit_freq: std.ArrayList(u32) = .empty;
-    defer lit_freq.deinit(allocator);
-    try lit_freq.resize(allocator, LIT_LEN_CODES);
-    @memset(lit_freq.items, 0);
-
-    var dist_freq: std.ArrayList(u32) = .empty;
-    defer dist_freq.deinit(allocator);
-    try dist_freq.resize(allocator, DISTANCES);
-    @memset(dist_freq.items, 0);
+    var lit_tree: LitLenTree = .{};
+    var dist_tree: DistanceTree = .{};
 
     for (tokens) |token| {
         switch (token) {
             .literal => |lit| {
-                lit_freq.items[lit] += 1;
+                lit_tree.freq[lit] += 1;
             },
             .match => |m| {
                 const len_code = lengthCode(m.length);
                 const dist_code = distanceCode(m.distance);
-                lit_freq.items[len_code] += 1;
-                dist_freq.items[dist_code] += 1;
+                lit_tree.freq[len_code] += 1;
+                dist_tree.freq[dist_code] += 1;
             },
         }
     }
 
     // Ensure at least one code
-    lit_freq.items[END_BLOCK] += 1;
+    lit_tree.freq[END_BLOCK] += 1;
 
     // Build trees
-    var lit_tree = try HuffmanTree.init(allocator, LIT_LEN_CODES);
-    defer lit_tree.deinit();
-    @memcpy(lit_tree.freq.items, lit_freq.items);
-    try lit_tree.build(15);
+    try lit_tree.build(allocator, 15);
     lit_tree.genCodes();
 
-    var dist_tree = try HuffmanTree.init(allocator, DISTANCES);
-    defer dist_tree.deinit();
-    @memcpy(dist_tree.freq.items, dist_freq.items);
     // Guard: ensure at least one distance symbol (RFC 1951 requires HDIST >= 0, so >= 1 code)
     var dist_sum: u32 = 0;
-    for (dist_freq.items) |f| dist_sum += f;
+    for (dist_tree.freq) |f| dist_sum += f;
     if (dist_sum == 0) {
-        dist_tree.freq.items[0] = 1;
+        dist_tree.freq[0] = 1;
     }
-    try dist_tree.build(15);
+    try dist_tree.build(allocator, 15);
     dist_tree.genCodes();
 
     // Compute nlit and ndist: highest used code indices (minimum required counts)
@@ -771,7 +742,7 @@ fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Tok
     {
         var j: usize = LIT_LEN_CODES;
         while (j > 257) : (j -= 1) {
-            if (lit_tree.len.items[j - 1] > 0) {
+            if (lit_tree.len[j - 1] > 0) {
                 nlit = j;
                 break;
             }
@@ -782,7 +753,7 @@ fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Tok
     {
         var j: usize = DISTANCES;
         while (j > 1) : (j -= 1) {
-            if (dist_tree.len.items[j - 1] > 0) {
+            if (dist_tree.len[j - 1] > 0) {
                 ndist = j;
                 break;
             }
@@ -802,14 +773,14 @@ fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Tok
     for (tokens) |token| {
         switch (token) {
             .literal => |lit| {
-                const code = lit_tree.code.items[lit];
-                const len = lit_tree.len.items[lit];
+                const code = lit_tree.code[lit];
+                const len = lit_tree.len[lit];
                 try bw.writeBits(code, len);
             },
             .match => |m| {
                 const len_code = lengthCode(m.length);
-                const len_code_val = lit_tree.code.items[len_code];
-                const len_code_bits = lit_tree.len.items[len_code];
+                const len_code_val = lit_tree.code[len_code];
+                const len_code_bits = lit_tree.len[len_code];
                 try bw.writeBits(len_code_val, len_code_bits);
 
                 const extra_len_bits = lengthExtra(len_code);
@@ -819,8 +790,8 @@ fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Tok
                 }
 
                 const dist_code = distanceCode(m.distance);
-                const dist_code_val = dist_tree.code.items[dist_code];
-                const dist_code_bits = dist_tree.len.items[dist_code];
+                const dist_code_val = dist_tree.code[dist_code];
+                const dist_code_bits = dist_tree.len[dist_code];
                 try bw.writeBits(dist_code_val, dist_code_bits);
 
                 const extra_dist_bits = distanceExtra(dist_code);
@@ -833,8 +804,8 @@ fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Tok
     }
 
     // End of block
-    const eob_code = lit_tree.code.items[END_BLOCK];
-    const eob_bits = lit_tree.len.items[END_BLOCK];
+    const eob_code = lit_tree.code[END_BLOCK];
+    const eob_bits = lit_tree.len[END_BLOCK];
     try bw.writeBits(eob_code, eob_bits);
 }
 
@@ -927,20 +898,19 @@ fn streamAtMost(r: *std.Io.Reader, w: *std.Io.Writer, max: usize) Error!void {
 // =========================================================================
 
 test "a Huffman code cut to the depth limit is complete" {
-    var tree = try HuffmanTree.init(std.testing.allocator, LIT_LEN_CODES);
-    defer tree.deinit();
+    var tree: LitLenTree = .{};
     for ([_]u5{ 7, 15 }) |max_bits| for (2..40) |count| {
         var a: u32 = 1;
         var b: u32 = 1;
-        @memset(tree.freq.items, 0);
-        @memset(tree.len.items, 0);
-        for (tree.freq.items[0..count]) |*freq| {
+        @memset(&tree.freq, 0);
+        @memset(&tree.len, 0);
+        for (tree.freq[0..count]) |*freq| {
             freq.* = a;
             a, b = .{ b, a +| b };
         }
-        try tree.build(max_bits);
+        try tree.build(std.testing.allocator, max_bits);
         var slots: u32 = 0;
-        for (tree.len.items[0..count]) |len| {
+        for (tree.len[0..count]) |len| {
             try std.testing.expect(len >= 1 and len <= max_bits);
             slots += @as(u32, 1) << (max_bits - len);
         }
