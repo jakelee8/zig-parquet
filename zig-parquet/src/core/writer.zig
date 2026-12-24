@@ -6,9 +6,9 @@
 //! ```zig
 //! const parquet = @import("parquet");
 //!
-//! var writer = try parquet.Writer.init(allocator, file, &.{
-//!     .{ .name = "id", .type = .int64, .optional = true },
-//!     .{ .name = "name", .type = .byte_array, .optional = true },
+//! var writer = try parquet.writeToFile(allocator, file, io, &.{
+//!     .{ .name = "id", .type_ = .int64, .optional = true },
+//!     .{ .name = "name", .type_ = .byte_array, .optional = true },
 //! });
 //! defer writer.deinit();
 //!
@@ -253,7 +253,7 @@ pub const Writer = struct {
             true, // write_page_checksum
             builder,
             bounds,
-        ) catch |e| return self.columnError(e);
+        ) catch |e| return self.target_writer.failure orelse e;
 
         var chunk: WrittenChunk = .init(result, page_index);
         if (T == []const u8) chunk.bbox = boundingBox(col_def, values);
@@ -298,7 +298,7 @@ pub const Writer = struct {
             true, // write_page_checksum
             if (page_index) |*p| p else null,
             self.chunkBounds(leaf),
-        ) catch |e| return self.columnError(e);
+        ) catch |e| return self.target_writer.failure orelse e;
 
         var chunk: WrittenChunk = .init(result, page_index);
         chunk.bbox = boundingBox(col_def, values);
@@ -522,7 +522,7 @@ pub const Writer = struct {
     /// const list_node = SchemaNode{ .list = &struct_node };
     ///
     /// const columns = [_]ColumnDef{ColumnDef.fromNode("items", &list_node)};
-    /// var writer = try Writer.init(allocator, file, &columns);
+    /// var writer = try parquet.writeToFile(allocator, file, io, &columns);
     ///
     /// // Write data as Value
     /// const row_values = [_]Value{...};  // Array of list values, one per row
@@ -1263,24 +1263,8 @@ pub const Writer = struct {
                 .max_page_size = self.max_page_size,
                 .page_index = if (page_index) |*p| p else null,
             },
-        ) catch |e| return self.columnError(e);
+        ) catch |e| return self.target_writer.failure orelse e;
         return .init(result, page_index);
-    }
-
-    /// A refused write returns the target's error, which the column writers do not see.
-    fn columnError(self: *const Self, e: column_writer.ColumnWriteError) WriterError {
-        if (self.target_writer.failure) |failure| return failure;
-        return switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.WriteError => error.WriteError,
-            error.InvalidFixedLength => error.InvalidFixedLength,
-            error.CompressionError => error.CompressionError,
-            error.UnsupportedCompression => error.UnsupportedCompression,
-            error.IntegerOverflow => error.IntegerOverflow,
-            error.ValueTooLarge => error.ValueTooLarge,
-            error.NullInRequiredColumn => error.NullInRequiredColumn,
-            error.UnsupportedEncoding => error.UnsupportedEncoding,
-        };
     }
 };
 

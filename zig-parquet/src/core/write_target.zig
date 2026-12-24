@@ -1,7 +1,7 @@
 //! Write Target Interface
 //!
 //! Provides a vtable-based interface for writing Parquet data to different backends.
-//! This abstraction allows Writer and RowWriter to be backend-agnostic.
+//! This abstraction allows Writer and DynamicWriter to be backend-agnostic.
 
 const std = @import("std");
 

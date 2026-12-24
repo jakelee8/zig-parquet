@@ -750,3 +750,33 @@ test "a row holds no memory of the caller, and a copy that fails leaves it as it
         out.written(),
     );
 }
+
+test "DynamicWriter reports a codec that it cannot write, and writes the rows with another" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    writer.setCompression(.lzo);
+    try writer.addColumn("flat", .int32, .{});
+    try writer.addColumnNested("list", try writer.allocSchemaNode(.{
+        .list = try writer.allocSchemaNode(.{ .int32 = .{} }),
+    }), .{});
+    try writer.begin();
+    try writer.setInt32(0, 7);
+    try writer.setValue(1, .{ .list_val = &.{.{ .int32_val = 8 }} });
+    try writer.addRow();
+
+    try testing.expectError(error.UnsupportedCompression, writer.flush());
+    try writer.setColumnCompression(0, .uncompressed);
+    try testing.expectError(error.UnsupportedCompression, writer.flush());
+    try writer.setColumnCompression(1, .uncompressed);
+    try writer.close();
+
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(rows);
+    try testing.expectEqual(1, rows.len);
+    try testing.expectEqual(7, rows[0].values[0].int32_val);
+    try testing.expectEqual(8, rows[0].values[1].list_val[0].int32_val);
+}

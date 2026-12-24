@@ -385,6 +385,7 @@ test "C ABI: error code mapping" {
     try std.testing.expectEqual(c_err.ZP_ERROR_OUT_OF_MEMORY, c_err.mapError(error.OutOfMemory));
     try std.testing.expectEqual(c_err.ZP_ERROR_UNSUPPORTED, c_err.mapError(error.UnsupportedCompression));
     try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, c_err.mapError(error.InvalidColumnIndex));
+    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, c_err.mapError(error.NullInRequiredColumn));
     try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_STATE, c_err.mapError(error.InvalidState));
     try std.testing.expectEqual(c_err.ZP_ERROR_CHECKSUM, c_err.mapError(error.PageChecksumMismatch));
     try std.testing.expectEqual(c_err.ZP_ERROR_SCHEMA, c_err.mapError(error.InvalidSchema));
@@ -514,7 +515,7 @@ test "C ABI: a writer without a schema has no file to close" {
     try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_STATE, c_writer.zp_writer_close(handle));
 }
 
-test "C ABI: writer handle unusable after transport error" {
+test "C ABI: writer handle unusable after a write that the output refused" {
     const allocator = std.testing.allocator;
 
     // Read source data to get Arrow arrays for writing
@@ -571,9 +572,9 @@ test "C ABI: writer handle unusable after transport error" {
     const close_rc = c_writer.zp_writer_close(handle);
     try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_STATE, close_rc);
 
-    // Error message should indicate transport failure
+    // The message names the cause
     const msg = c_writer.zp_writer_error_message(handle);
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(msg, 0), "transport") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(msg, 0), "refused") != null);
 
     c_writer.zp_writer_free(handle);
 }
@@ -1072,6 +1073,20 @@ test "C ABI nested: list<int32> roundtrip" {
 
     // No more rows
     try std.testing.expectEqual(c_err.ZP_ROW_END, c_row_reader.zp_row_reader_next(r_handle));
+}
+
+test "C ABI: a row writer reports a codec that it cannot write" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&handle));
+    defer c_row_writer.zp_row_writer_free(handle);
+    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(handle, "id", c_err.ZP_TYPE_INT32));
+    const lzo = 3;
+    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_compression(handle, lzo));
+    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(handle));
+    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(handle, 0, 7));
+    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(handle));
+    try std.testing.expectEqual(c_err.ZP_ERROR_UNSUPPORTED, c_row_writer.zp_row_writer_flush(handle));
+    try std.testing.expectEqual(c_err.ZP_ERROR_UNSUPPORTED, c_row_writer.zp_row_writer_close(handle));
 }
 
 test "C ABI nested: struct roundtrip" {

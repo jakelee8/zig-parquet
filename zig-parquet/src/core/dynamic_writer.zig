@@ -11,7 +11,7 @@
 //! ```zig
 //! const parquet = @import("parquet");
 //!
-//! var writer = try parquet.createFileDynamic(allocator, file, .{});
+//! var writer = try parquet.createFileDynamic(allocator, file, io);
 //! defer writer.deinit();
 //!
 //! try writer.addColumn("id", .int32, .{});
@@ -258,17 +258,12 @@ const RowGroupMeta = struct {
     num_rows: i64,
 };
 
-pub const DynamicWriterError = error{
+pub const DynamicWriterError = column_writer.ColumnWriteError || error{
     InvalidState,
     InvalidArgument,
-    WriteError,
-    OutOfMemory,
-    IntegerOverflow,
     InvalidData,
     TooManyValues,
-    InvalidFixedLength,
     DuplicateColumnName,
-    UnsupportedEncoding,
 };
 
 /// Writes rows to a schema that is defined at runtime.
@@ -1016,7 +1011,7 @@ pub const DynamicWriter = struct {
 
         const result: column_writer.ColumnChunkResult = switch (column.rows) {
             .flat => |values| switch (column.type_) {
-                inline .bool_, .int32, .int64, .float_, .double_, .bytes, .fixed_bytes => |type_| flushFlat(
+                inline .bool_, .int32, .int64, .float_, .double_, .bytes, .fixed_bytes => |type_| try flushFlat(
                     comptime type_.toPhysicalType().?,
                     allocator,
                     writer,
@@ -1026,7 +1021,7 @@ pub const DynamicWriter = struct {
                     !column.required,
                     opts,
                     bounds,
-                ) catch |e| return mapFlushError(e),
+                ),
                 .nested => return error.InvalidState,
             },
             .nested => |*split| blk: {
@@ -1034,7 +1029,7 @@ pub const DynamicWriter = struct {
                 break :blk switch (entries.entries) {
                     inline else => |_, kind| nested: {
                         const committed = entries.committed(kind);
-                        break :nested values_writer.writeLeafChunk(
+                        break :nested try values_writer.writeLeafChunk(
                             kind,
                             allocator,
                             writer,
@@ -1045,22 +1040,12 @@ pub const DynamicWriter = struct {
                             opts.codec,
                             bounds,
                             opts.pages,
-                        ) catch |e| return mapFlushError(e);
+                        );
                     },
                 };
             },
         };
         return .init(result, page_index);
-    }
-
-    fn mapFlushError(e: anyerror) DynamicWriterError {
-        return switch (e) {
-            error.UnsupportedEncoding => error.UnsupportedEncoding,
-            error.OutOfMemory => error.OutOfMemory,
-            // A value of another type than its column.
-            error.InvalidData => error.InvalidData,
-            else => error.WriteError,
-        };
     }
 
     /// Writes the column chunk of a flat column of `physical` from the values of its rows.
@@ -1074,13 +1059,13 @@ pub const DynamicWriter = struct {
         is_optional: bool,
         opts: LeafOptions,
         bounds: column_writer.ChunkBounds,
-    ) !column_writer.ColumnChunkResult {
+    ) DynamicWriterError!column_writer.ColumnChunkResult {
         const T = page_writer.Elem(physical);
         const typed = try allocator.alloc(types.Optional(T), items.len);
         defer allocator.free(typed);
         for (items, typed) |v, *out| {
             out.* = if (v.isNull()) .null_value else .{
-                .value = extractTyped(T, v) orelse return error.InvalidData,
+                .value = extractTyped(T, v) orelse return error.InvalidData, // of another type than its column
             };
         }
 

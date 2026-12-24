@@ -608,6 +608,7 @@ pqi size data.parquet
 
 # Column detail across row groups; a nested column is named by its dotted path
 pqi column data.parquet price quantity address.city
+pqi column data.parquet '[2]'    # by the number that `pqi rowgroups` prints
 
 # Validate file integrity
 pqi validate data.parquet

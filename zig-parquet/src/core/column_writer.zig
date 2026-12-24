@@ -897,7 +897,7 @@ pub fn writeColumnChunkInt96OptionalWithPathArray(
     // Serialize header
     var header_serializer = thrift.CompactWriter.init(allocator);
     defer header_serializer.deinit();
-    page_header.serialize(&header_serializer) catch return error.WriteError;
+    page_header.serialize(&header_serializer) catch return error.OutOfMemory;
     const header_bytes = header_serializer.getWritten();
 
     // Write header + data

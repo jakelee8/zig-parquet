@@ -87,7 +87,7 @@ pub export fn zp_writer_set_schema(
     handle.err_ctx.setOk();
 
     if (handle.outputRefused()) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
+        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "the output refused an earlier write");
         return handle.err_ctx.code;
     }
 
@@ -179,7 +179,7 @@ pub export fn zp_writer_write_row_group(
     handle.err_ctx.setOk();
 
     if (handle.outputRefused()) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
+        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "the output refused an earlier write");
         return handle.err_ctx.code;
     }
 
@@ -246,7 +246,7 @@ pub export fn zp_writer_close(handle_ptr: ?*anyopaque) callconv(.c) c_int {
     handle.err_ctx.setOk();
 
     if (handle.outputRefused()) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
+        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "the output refused an earlier write");
         return handle.err_ctx.code;
     }
 

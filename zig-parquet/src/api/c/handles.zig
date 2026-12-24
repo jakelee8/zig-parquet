@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ErrorContext = @import("error.zig").ErrorContext;
 
+const handle_helpers = @import("../handle_helpers.zig");
 const format = @import("../../core/format.zig");
 const arrow = @import("../../core/arrow.zig");
 const arrow_batch = @import("../../core/arrow_batch.zig");
@@ -17,7 +18,6 @@ const core_writer = @import("../../core/writer.zig");
 const column_def_mod = @import("../../core/column_def.zig");
 const core_dynamic = @import("../../core/dynamic_reader.zig");
 const value_mod = @import("../../core/value.zig");
-const safe = @import("../../core/safe.zig");
 
 const BufferReader = @import("../../io/buffer_reader.zig").BufferReader;
 const CallbackReader = @import("../../io/callback_reader.zig").CallbackReader;
@@ -409,8 +409,7 @@ pub const RowReaderHandle = struct {
     reader: core_dynamic.DynamicReader,
     current_rows: ?[]value_mod.Row = null,
     cursor: usize = 0,
-    col_names: [][:0]u8 = &.{},
-    num_top_columns: usize = 0,
+    col_names: [][:0]u8,
     auto_rg_index: usize = 0,
     err_ctx: ErrorContext = .{},
 
@@ -463,38 +462,14 @@ pub const RowReaderHandle = struct {
         return finishInit(allocator, dr);
     }
 
-    fn finishInit(allocator: Allocator, dr: core_dynamic.DynamicReader) !*RowReaderHandle {
-        const handle = allocator.create(RowReaderHandle) catch |e| {
-            var dr_mut = dr;
-            dr_mut.deinit();
-            return e;
-        };
-        handle.* = .{ .allocator = allocator, .reader = dr };
-        handle.cacheColumnNames() catch |e| {
-            handle.reader.deinit();
-            allocator.destroy(handle);
-            return e;
-        };
+    fn finishInit(allocator: Allocator, reader: core_dynamic.DynamicReader) !*RowReaderHandle {
+        var owned = reader;
+        errdefer owned.deinit();
+        const col_names = try handle_helpers.columnNames(allocator, owned.metadata.schema);
+        errdefer handle_helpers.freeColumnNames(allocator, col_names);
+        const handle = try allocator.create(RowReaderHandle);
+        handle.* = .{ .allocator = allocator, .reader = owned, .col_names = col_names };
         return handle;
-    }
-
-    fn cacheColumnNames(self: *RowReaderHandle) !void {
-        const schema = self.reader.metadata.schema;
-        const indices = try format.topLevelIndices(self.allocator, schema);
-        defer self.allocator.free(indices);
-
-        const names = try self.allocator.alloc([:0]u8, indices.len);
-        var filled: usize = 0;
-        errdefer {
-            for (names[0..filled]) |name| self.allocator.free(name);
-            self.allocator.free(names);
-        }
-        for (names, indices) |*name, idx| {
-            name.* = try self.allocator.dupeSentinel(u8, schema[idx].name, 0);
-            filled += 1;
-        }
-        self.col_names = names;
-        self.num_top_columns = names.len;
     }
 
     pub fn freeCurrentRows(self: *RowReaderHandle) void {
@@ -551,8 +526,7 @@ pub const RowReaderHandle = struct {
 
     pub fn close(self: *RowReaderHandle) void {
         self.freeCurrentRows();
-        for (self.col_names) |name| self.allocator.free(name);
-        if (self.col_names.len > 0) self.allocator.free(self.col_names);
+        handle_helpers.freeColumnNames(self.allocator, self.col_names);
         self.reader.deinit();
         self.allocator.destroy(self);
     }

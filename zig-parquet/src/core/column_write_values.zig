@@ -149,17 +149,6 @@ fn physicalType(comptime kind: Kind) format.PhysicalType {
     };
 }
 
-fn mapEncodeError(e: anyerror) ColumnWriteError {
-    return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.UnsupportedEncoding => error.UnsupportedEncoding,
-        error.InvalidFixedLength => error.InvalidFixedLength,
-        error.ValueTooLarge => error.ValueTooLarge,
-        error.IntegerOverflow => error.IntegerOverflow,
-        else => error.WriteError,
-    };
-}
-
 /// Size of a PLAIN-encoded value in bits; used to size pages.
 fn plainBits(comptime kind: Kind, x: Elem(kind)) u64 {
     return switch (kind) {
@@ -281,12 +270,12 @@ const PageOutput = struct {
 /// page v1 body.
 fn pageBody(allocator: Allocator, levels: Levels, e0: usize, e1: usize, value_bytes: []const []const u8) ColumnWriteError![]u8 {
     const rep: []const u8 = if (levels.max_rep > 0)
-        rle_encoder.encodeLevelsWithLength(allocator, levels.rep[e0..e1], levels.max_rep) catch |e| return mapEncodeError(e)
+        try rle_encoder.encodeLevelsWithLength(allocator, levels.rep[e0..e1], levels.max_rep)
     else
         &.{};
     defer if (levels.max_rep > 0) allocator.free(rep);
     const def: []const u8 = if (levels.max_def > 0)
-        rle_encoder.encodeLevelsWithLength(allocator, levels.def[e0..e1], levels.max_def) catch |e| return mapEncodeError(e)
+        try rle_encoder.encodeLevelsWithLength(allocator, levels.def[e0..e1], levels.max_def)
     else
         &.{};
     defer if (levels.max_def > 0) allocator.free(def);

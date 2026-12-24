@@ -10,7 +10,7 @@
 //!
 //! ## Example
 //! ```zig
-//! var reader = try DynamicReader.init(allocator, file);
+//! var reader = try parquet.openFileDynamic(allocator, file, io, .{});
 //! defer reader.deinit();
 //!
 //! for (0..reader.getNumRowGroups()) |rg_idx| {

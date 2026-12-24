@@ -31,7 +31,7 @@ pub const ColumnDef = struct {
     converted_type: ?i32 = null,
     codec: format.CompressionCodec = .uncompressed,
     /// The encoding of every leaf column's values (defaults to PLAIN). It must fit each leaf,
-    /// or `Writer.init` returns `error.UnsupportedEncoding`:
+    /// or `Writer.initWithTarget` returns `error.UnsupportedEncoding`:
     /// .plain: every type
     /// .rle_dictionary (a dictionary, PLAIN beyond 1 MiB of it): INT32, INT64, FLOAT, DOUBLE,
     /// BYTE_ARRAY

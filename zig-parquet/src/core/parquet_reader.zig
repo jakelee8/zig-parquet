@@ -1,7 +1,7 @@
 //! Shared Parquet reading utilities
 //!
 //! Common code for parsing Parquet file structure using SeekableReader.
-//! This eliminates code duplication across Reader, DynamicReader, and RowReader.
+//! This eliminates code duplication across the row, Arrow and C readers.
 
 const std = @import("std");
 const safe = @import("safe.zig");
@@ -131,7 +131,7 @@ pub const FooterInfo = struct {
 /// FileMetaData into an arena, which the caller owns (`FooterInfo.arena`). On error the arena
 /// is freed, so a malformed footer leaks nothing whichever field it breaks or repeats.
 ///
-/// This is the shared implementation used by Reader, DynamicReader, and RowReader.
+/// This is the shared implementation used by the row, Arrow and C readers.
 pub fn parseFooter(allocator: std.mem.Allocator, source: SeekableReader) ReaderError!FooterInfo {
     const file_size = source.size();
     if (file_size < 12) return error.FileTooSmall; // 4 (magic) + 4 (footer size) + 4 (magic)

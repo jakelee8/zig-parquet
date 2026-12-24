@@ -5,7 +5,8 @@
 //!   pqi column <file> <col1> [col2...]    -- detailed view for named columns
 //!
 //! A nested column is named by its dotted path, such as `address.city`; its own name (`city`)
-//! serves when no other column has it.
+//! serves when no other column has it. `[2]` names a column by the number that `pqi rowgroups`
+//! and the message for an ambiguous name print.
 
 const std = @import("std");
 const parquet = @import("parquet");
@@ -55,23 +56,34 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
 }
 
 /// The column that `name` names: the one with that dotted path, or else the one whose own name
-/// it is. Exits with an error when no column or several have it.
+/// it is, or else the one of that number in brackets. Exits with an error when no column or
+/// several have it.
 fn selectLeaf(stderr: *std.Io.Writer, leaves: *const helpers.Leaves, name: []const u8) !usize {
     var matches: Matches = .{ .leaves = leaves, .name = name, .by_path = for (0..leaves.columns.len) |index| {
         if (leaves.path(index).eql(name)) break true;
     } else false };
     if (matches.next()) |first| {
         var other = matches.next() orelse return first;
-        try stderr.print("Error: Column name '{f}' is ambiguous. Columns with it:\n  {f}\n", .{ helpers.text(name), leaves.path(first) });
+        try stderr.print("Error: Column name '{f}' is ambiguous. Columns with it:\n  [{}] {f}\n", .{ helpers.text(name), first, leaves.path(first) });
         while (true) {
-            try stderr.print("  {f}\n", .{leaves.path(other)});
+            try stderr.print("  [{}] {f}\n", .{ other, leaves.path(other) });
             other = matches.next() orelse break;
         }
+        try stderr.writeAll("Name one by its number, such as '[0]'.\n");
+    } else if (numberedLeaf(leaves, name)) |index| {
+        return index;
     } else {
         try stderr.print("Error: Column '{f}' not found\n", .{helpers.text(name)});
     }
     try stderr.flush();
     std.process.exit(1);
+}
+
+/// The column that `name` gives by number, such as `[2]`; null when it gives none.
+fn numberedLeaf(leaves: *const helpers.Leaves, name: []const u8) ?usize {
+    if (name.len < 2 or name[0] != '[' or name[name.len - 1] != ']') return null;
+    const index = std.fmt.parseUnsigned(usize, name[1 .. name.len - 1], 10) catch return null;
+    return if (index < leaves.columns.len) index else null;
 }
 
 /// The indices of the columns whose dotted path, or else whose own name, is `name`.

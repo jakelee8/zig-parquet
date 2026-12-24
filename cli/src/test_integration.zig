@@ -371,7 +371,23 @@ test "pqi column selects a leaf by its dotted path or by a name that only one ha
     defer allocator.free(footer);
     const twice = try writeTemp("ambiguous_name.parquet", footer);
     defer allocator.free(twice);
-    try expectFails(&.{ "column", twice, "id" }, "ambiguous. Columns with it:\n  a.id\n  b.id\n");
+    try expectFails(&.{ "column", twice, "id" }, "ambiguous. Columns with it:\n  [0] a.id\n  [1] b.id\n");
+
+    // A top-level column and a struct field with the same dotted path.
+    var dotted_schema = [_]parquet.format.SchemaElement{
+        .{ .name = "root", .num_children = 2 },
+        .{ .name = "a.id", .type_ = .int64, .repetition_type = .required },
+        .{ .name = "a", .num_children = 1, .repetition_type = .required },
+        .{ .name = "id", .type_ = .int32, .repetition_type = .required },
+    };
+    const dotted_footer = try footerOnlyFile(&.{ .version = 1, .schema = &dotted_schema });
+    defer allocator.free(dotted_footer);
+    const dotted = try writeTemp("dotted_name.parquet", dotted_footer);
+    defer allocator.free(dotted);
+    try expectFails(&.{ "column", dotted, "a.id" }, "  [0] a.id\n  [1] a.id\n");
+    try expectPrints(&.{ "column", dotted, "[0]" }, 0, &.{"INT64"});
+    try expectPrints(&.{ "column", dotted, "[1]" }, 0, &.{"INT32"});
+    try expectFails(&.{ "column", dotted, "[2]" }, "Column '[2]' not found");
 }
 
 test "pq cat and head print unsigned and nested values" {

@@ -37,7 +37,8 @@ extern "C" {
                                         read allows. The data may be sound; raise
                                         the limit or read less at once. */
 #define ZP_ERROR_UNSUPPORTED     5   /* Unsupported codec or encoding */
-#define ZP_ERROR_INVALID_ARGUMENT 6  /* Bad argument (null ptr, bad index) */
+#define ZP_ERROR_INVALID_ARGUMENT 6  /* Bad argument (null ptr, bad index, a value
+                                        that its column does not take) */
 #define ZP_ERROR_INVALID_STATE   7   /* Wrong lifecycle state */
 #define ZP_ERROR_CHECKSUM        8   /* Page checksum mismatch */
 #define ZP_ERROR_SCHEMA          9   /* Schema-level error */
@@ -460,7 +461,13 @@ int zp_writer_set_row_group_size(zp_writer_t handle,
  *
  * After a data error the file holds nothing of the batch, and the call can be
  * repeated. Bytes that were already written stay in the output, unused.
- * Transport errors may corrupt the output (handle becomes unusable).
+ *
+ * A write that the output refuses is final: ZP_ERROR_IO of a file or callback,
+ * or ZP_ERROR_OUT_OF_MEMORY of a memory writer whose buffer could not grow.
+ * Each later write and zp_writer_close() then returns ZP_ERROR_INVALID_STATE,
+ * and the output is not a valid file. ZP_ERROR_OUT_OF_MEMORY of an allocation
+ * outside the output buffer is not final; the result of a repeated call tells
+ * the two apart.
  */
 int zp_writer_write_row_group(zp_writer_t handle,
                               const struct ArrowArray* batch,
@@ -1072,13 +1079,20 @@ int zp_row_writer_end_map(zp_row_writer_t handle, int col_index);
  * is an error for a nested column whose schema is not optional.
  * Must be called after begin().
  * An error means that the row was not added and stays current, so the call can
- * be repeated.
+ * be repeated, except after a write that the output refused (see
+ * zp_row_writer_flush()).
  */
 int zp_row_writer_add_row(zp_row_writer_t handle);
 
 /**
  * Write buffered rows as a row group.
  * Does nothing if no rows are buffered.
+ * After an error the rows stay buffered, and the call can be repeated. Only a
+ * write that the output refuses is final: ZP_ERROR_IO of a file or callback, or
+ * ZP_ERROR_OUT_OF_MEMORY of a memory writer whose buffer could not grow. Every
+ * later flush of rows, zp_row_writer_close() and zp_row_writer_add_row() to a
+ * full row group then returns the same error, and the output is not a valid
+ * file.
  */
 int zp_row_writer_flush(zp_row_writer_t handle);
 
@@ -1086,6 +1100,7 @@ int zp_row_writer_flush(zp_row_writer_t handle);
  * Flush remaining rows, write the Parquet footer, and close the output.
  * After this, get_buffer() returns the complete file (memory backend).
  * The handle must still be freed with zp_row_writer_free().
+ * Errors are as for zp_row_writer_flush().
  */
 int zp_row_writer_close(zp_row_writer_t handle);
 

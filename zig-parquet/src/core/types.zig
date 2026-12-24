@@ -1,8 +1,7 @@
 //! Core types used across the parquet library
 //!
 //! This module contains shared types like Optional(T) that are used
-//! by both the reader and writer, as well as logical type wrappers
-//! for the RowWriter API.
+//! by both the reader and writer, as well as wrappers for values of logical types.
 
 const std = @import("std");
 const safe = @import("safe.zig");
@@ -16,11 +15,10 @@ fn saturatingMul(a: i64, b: i64) i64 {
 }
 
 // ============================================================================
-// Logical Type Wrappers for RowWriter
+// Logical Type Wrappers
 // ============================================================================
-// These wrapper types allow users to specify Parquet logical types when using
-// RowWriter(T). The RowWriter detects these types at comptime and emits the
-// appropriate logical type annotations in the schema.
+// Each type holds a value in its Parquet representation, converts it, and names the Parquet
+// type that annotates it in a schema.
 
 /// Re-export TimeUnit for convenience
 pub const TimeUnit = parquet_format.TimeUnit;
@@ -34,7 +32,7 @@ pub fn Timestamp(comptime unit: TimeUnit) type {
 
         const Self = @This();
 
-        /// Parquet logical type marker (detected by RowWriter at comptime)
+        /// The Parquet logical type of these values
         pub const parquet_logical_type: parquet_format.LogicalType = .{
             .timestamp = .{
                 .is_adjusted_to_utc = true,
@@ -304,22 +302,10 @@ pub const Int96 = struct {
 /// TimestampInt96 wrapper type for user structs
 /// Use this when you need to write timestamps in the legacy INT96 format
 /// for compatibility with older systems like Impala or Spark 2.x.
-///
-/// ## Example
-/// ```zig
-/// const Record = struct {
-///     event_time: types.TimestampInt96,
-/// };
-///
-/// var writer = try RowWriter(Record).init(allocator, file, .{});
-/// try writer.writeRow(.{
-///     .event_time = types.TimestampInt96.fromNanos(timestamp_nanos),
-/// });
-/// ```
 pub const TimestampInt96 = struct {
     value: i64, // nanoseconds since epoch
 
-    /// Physical type marker (detected by RowWriter at comptime)
+    /// The Parquet physical type of these values
     pub const parquet_physical_type = parquet_format.PhysicalType.int96;
     /// INT96 has no logical type annotation
     pub const parquet_logical_type: ?parquet_format.LogicalType = null;
@@ -351,8 +337,8 @@ pub const TimestampInt96 = struct {
 };
 
 /// Runtime Decimal type with arbitrary precision up to 38 digits.
-/// Used by RowReader when precision/scale are discovered from the file schema at runtime.
-/// For RowWriter, use the parameterized `Decimal(precision, scale)` instead.
+/// Holds a decimal whose precision and scale come from a file's schema; `Decimal(precision,
+/// scale)` holds one whose precision and scale are known at comptime.
 /// The bytes are big-endian two's complement representation.
 pub const DecimalValue = struct {
     /// Raw bytes (big-endian two's complement), up to 16 bytes for 38 digits
@@ -364,7 +350,7 @@ pub const DecimalValue = struct {
     /// Number of digits after decimal point
     scale: u8,
 
-    /// Parquet logical type marker (detected by RowReader at comptime)
+    /// The Parquet logical type of these values
     /// This prevents DecimalValue from being treated as a nested struct
     pub const parquet_logical_type: parquet_format.LogicalType = .{
         .decimal = .{
@@ -445,23 +431,8 @@ pub fn decimalByteLengthRuntime(precision: i32) usize {
     return table[idx];
 }
 
-/// Parameterized Decimal type for RowWriter.
-/// Precision and scale are baked in at comptime for schema inference.
+/// Decimal type whose precision and scale are known at comptime.
 /// Stored as FIXED_LEN_BYTE_ARRAY with DECIMAL logical type.
-///
-/// ## Example
-/// ```zig
-/// const Record = struct {
-///     price: types.Decimal(9, 2),
-///     amount: ?types.Decimal(18, 4),
-/// };
-///
-/// var writer = try RowWriter(Record).init(allocator, file, .{});
-/// try writer.writeRow(.{
-///     .price = types.Decimal(9, 2).fromUnscaled(12345), // 123.45
-///     .amount = types.Decimal(18, 4).fromF64(99.99),
-/// });
-/// ```
 pub fn Decimal(comptime precision: comptime_int, comptime scale: comptime_int) type {
     if (precision < 1 or precision > 38) @compileError("Decimal precision must be 1-38");
     if (scale < 0 or scale > precision) @compileError("Decimal scale must be 0..precision");
@@ -578,24 +549,12 @@ pub fn Decimal(comptime precision: comptime_int, comptime scale: comptime_int) t
 ///
 /// Note: INTERVAL uses ConvertedType (21), not LogicalType (reserved but undefined).
 /// Statistics should NOT be written for INTERVAL (sort order is undefined per spec).
-///
-/// ## Example
-/// ```zig
-/// const Record = struct {
-///     duration: types.Interval,
-/// };
-///
-/// var writer = try RowWriter(Record).init(allocator, file, .{});
-/// try writer.writeRow(.{
-///     .duration = types.Interval.fromComponents(1, 15, 3600000), // 1 month, 15 days, 1 hour
-/// });
-/// ```
 pub const Interval = struct {
     months: u32,
     days: u32,
     millis: u32,
 
-    /// Marker for RowWriter detection (uses converted_type, not logical_type)
+    /// The converted type of these values; INTERVAL has no logical type
     /// ConvertedType.INTERVAL = 21
     pub const parquet_converted_type: i32 = 21;
 
@@ -695,23 +654,8 @@ pub const Interval = struct {
     }
 };
 
-/// Map entry type for RowWriter/RowReader map fields.
+/// An entry of a map.
 /// Keys are always required; values are always optional (standard Parquet convention).
-///
-/// ## Example
-/// ```zig
-/// const Record = struct {
-///     attributes: ?[]const MapEntry([]const u8, i32),
-/// };
-///
-/// var writer = try RowWriter(Record).init(allocator, file, .{});
-/// try writer.writeRow(.{
-///     .attributes = &[_]MapEntry([]const u8, i32){
-///         .{ .key = "color", .value = 42 },
-///         .{ .key = "size", .value = null },
-///     },
-/// });
-/// ```
 pub fn MapEntry(comptime K: type, comptime V: type) type {
     return struct {
         pub const is_parquet_map_entry = true;
@@ -963,7 +907,6 @@ test "Interval convenience constructors" {
 }
 
 test "Interval parquet_converted_type marker" {
-    // Verify the marker is correctly set for RowWriter detection
     try std.testing.expectEqual(@as(i32, 21), Interval.parquet_converted_type);
 }
 

@@ -18,6 +18,7 @@ export fn main() i32 {
 const err = @import("../../api/c/error.zig");
 const introspect = @import("../../api/c/introspect.zig");
 const arrow_batch = @import("../../core/arrow_batch.zig");
+const handle_helpers = @import("../handle_helpers.zig");
 const stream_options = @import("../stream_options.zig");
 const safe = @import("../../core/safe.zig");
 const format = @import("../../core/format.zig");
@@ -228,13 +229,13 @@ export fn zp_reader_read_row_group(
         return handle.err_ctx.code;
     };
 
-    const wrapper = handles.wrapColumnsAsStruct(handle.allocator, result.arrays, &result.schema) catch |e| {
+    const wrapper = handle_helpers.wrapColumns(handle.allocator, result.arrays) catch |e| {
         result.deinit();
         handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
         return handle.err_ctx.code;
     };
 
-    a_out.* = wrapper.array;
+    a_out.* = wrapper;
     s_out.* = result.schema;
     handle.allocator.free(result.arrays);
     return ZP_OK;
@@ -562,7 +563,7 @@ export fn zp_writer_set_schema(
     handle.err_ctx.setOk();
 
     if (handle.outputRefused()) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
+        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "the output refused an earlier write");
         return handle.err_ctx.code;
     }
 
@@ -633,7 +634,7 @@ export fn zp_writer_write_row_group(
     handle.err_ctx.setOk();
 
     if (handle.outputRefused()) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
+        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "the output refused an earlier write");
         return handle.err_ctx.code;
     }
 
@@ -689,7 +690,7 @@ export fn zp_writer_close(handle_ptr: ?*anyopaque) i32 {
     handle.err_ctx.setOk();
 
     if (handle.outputRefused()) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
+        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "the output refused an earlier write");
         return handle.err_ctx.code;
     }
 
@@ -768,7 +769,7 @@ export fn zp_row_reader_get_num_rows(handle_ptr: ?*anyopaque, count_out: ?*i64) 
 export fn zp_row_reader_get_column_count(handle_ptr: ?*anyopaque, count_out: ?*i32) i32 {
     const handle = castHandle(RowReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    out.* = safe.castTo(i32, handle.num_top_columns) catch {
+    out.* = safe.castTo(i32, handle.col_names.len) catch {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "column count too large");
         return handle.err_ctx.code;
     };
@@ -1899,8 +1900,6 @@ export fn zp_codec_supported(codec: i32) i32 {
 // Internal helpers
 // ============================================================================
 
-pub const wrapColumnsAsStruct = handles.wrapColumnsAsStruct;
-
 fn castHandle(comptime T: type, ptr: ?*anyopaque) ?*T {
     return if (ptr) |p| @ptrCast(@alignCast(p)) else null;
 }
@@ -1979,12 +1978,12 @@ const end_of_stream: ArrowArray = .{
 /// Wraps a read's column arrays in one struct array for `get_next`. The caller gets the
 /// schema from `get_schema`, so the read's schema is released. On error, frees `result`.
 fn wrapStreamBatch(handle: *ReaderHandle, result: *arrow_batch.ReadResult, array_out: *ArrowArray) i32 {
-    const wrapper = handles.wrapColumnsAsStruct(handle.allocator, result.arrays, &result.schema) catch |e| {
+    const wrapper = handle_helpers.wrapColumns(handle.allocator, result.arrays) catch |e| {
         result.deinit();
         handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
         return handle.err_ctx.code;
     };
-    array_out.* = wrapper.array;
+    array_out.* = wrapper;
     // The wrapper owns the column arrays; only the slice is freed.
     result.schema.doRelease();
     handle.allocator.free(result.arrays);
