@@ -189,8 +189,9 @@ test "a batch that an allocation failure ended can be written again" {
         failing.resize_fail_index = std.math.maxInt(usize);
         if (result) |_| {} else |e| {
             if (writer.target_writer.failure != null) {
-                // The buffer behind the writer had no memory, which is a refused write.
-                try testing.expectError(error.WriteError, writer.close());
+                // The buffer behind the writer could not grow, which is a refused write.
+                try testing.expectEqual(error.OutOfMemory, e);
+                try testing.expectError(error.OutOfMemory, writer.close());
                 continue;
             }
             try testing.expectEqual(error.OutOfMemory, e);

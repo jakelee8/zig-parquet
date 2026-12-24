@@ -360,7 +360,7 @@ pub const DynamicWriter = struct {
             error.InvalidSchema => return error.InvalidArgument,
         };
         const leaves = arena.alloc(PendingLeaf, table[0].len) catch return error.OutOfMemory;
-        for (leaves, table[0]) |*leaf, from| leaf.* = .{ .path = try dottedPath(arena, from), .physical = from.info.element.type_.? };
+        for (leaves, table[0]) |*leaf, from| leaf.* = .{ .path = try dottedPath(arena, from), .physical = from.info.physicalType() };
         return leaves;
     }
 
@@ -545,7 +545,7 @@ pub const DynamicWriter = struct {
         const cp = column.props;
         const pp: ColumnProperties = self.path_properties.get(column.paths[index]) orelse .{};
         const levels = [_]ColumnProperties{ pp, cp };
-        const physical = column.leaves[index].info.element.type_.?; // a leaf element has a type
+        const physical = column.leaves[index].info.physicalType();
 
         const setting = switch (physical) {
             .int32, .int64 => self.int_encoding,

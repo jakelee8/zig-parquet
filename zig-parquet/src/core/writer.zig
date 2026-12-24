@@ -162,7 +162,7 @@ pub const Writer = struct {
         const schema = try buildSchema(schema_arena.allocator(), columns);
         const leaves = try leaf_table.build(schema_arena.allocator(), schema);
         for (columns, leaves) |column, column_leaves| for (column_leaves) |leaf| {
-            if (!page_writer.fits(column.value_encoding, leaf.info.element.type_.?)) return error.UnsupportedEncoding;
+            if (!page_writer.fits(column.value_encoding, leaf.info.physicalType())) return error.UnsupportedEncoding;
         };
         const slots = allocator.alloc(?WrittenChunk, leaf_table.count(leaves)) catch return error.OutOfMemory;
         errdefer allocator.free(slots);

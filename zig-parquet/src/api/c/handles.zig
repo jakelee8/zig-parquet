@@ -358,7 +358,8 @@ pub const WriterHandle = struct {
         const w = try allocator.create(Writer);
         errdefer allocator.destroy(w);
         w.* = Writer.initWithTarget(allocator, self.getTarget(), col_defs) catch |e| {
-            // The targets of a handle refuse a write with this error only.
+            // A file or a callback refuses a write with this error only. A memory buffer that
+            // could not grow has taken nothing of the magic, so another Writer can start in it.
             if (e == error.WriteError) self.state = .refused;
             return e;
         };

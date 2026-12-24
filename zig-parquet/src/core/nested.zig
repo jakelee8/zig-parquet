@@ -80,7 +80,7 @@ pub const SplitColumn = struct {
     pub fn init(allocator: Allocator, node: *const SchemaNode, infos: []const format.ColumnInfo) error{OutOfMemory}!SplitColumn {
         const leaves = try allocator.alloc(Leaf, infos.len);
         for (leaves, infos) |*leaf, info| {
-            const physical = info.element.type_.?; // a leaf element has a type
+            const physical = info.physicalType();
             leaf.* = .{
                 .max_def = info.max_def_level,
                 .entries = switch (physical) {
