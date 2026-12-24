@@ -418,10 +418,11 @@ fn splitReference(arena: Allocator, json_text: []const u8) ![]ReferenceFile {
 }
 
 /// Compares every file of `reference` with PyArrow's reading of it (`compareFileWithReference`).
-/// The files are compared as tasks, so several at a time; leaks fail the comparison of the file
-/// that leaked.
+/// The files are compared as tasks of `std.testing.io`, so several at a time; leaks fail the
+/// comparison of the file that leaked.
 fn compareAllFiles(reference: []const ReferenceFile, batch_rows: ?usize, large: bool, decode_io: ?std.Io, read_ahead: usize) !NestedTotals {
     const allocator = std.testing.allocator;
+    const io = std.testing.io;
     const FileJob = struct {
         file: ReferenceFile,
         totals: NestedTotals = .{},
@@ -444,10 +445,6 @@ fn compareAllFiles(reference: []const ReferenceFile, batch_rows: ?usize, large: 
     var jobs: std.ArrayList(FileJob) = .empty;
     defer jobs.deinit(allocator);
     for (reference) |file| try jobs.append(allocator, .{ .file = file });
-    // Few files at a time: the decoded columns of each are held while it is compared.
-    var files_io: std.Io.Threaded = .init(allocator, .{ .async_limit = .limited(3) });
-    defer files_io.deinit();
-    const io = files_io.io();
     var group: std.Io.Group = .init;
     for (jobs.items) |*job| group.async(io, FileJob.run, .{ job, batch_rows, large, decode_io, read_ahead });
     try group.await(io);

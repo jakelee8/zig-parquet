@@ -78,19 +78,19 @@ fn freeSchemaNode(allocator: Allocator, node: *const SchemaNode) void {
     allocator.destroy(node);
 }
 
-/// The format of a schema that a caller passed in. A dictionary-encoded array holds indices
-/// into its dictionary, which the writers do not decode, so its schema is refused.
-pub fn formatOf(schema: *const ArrowSchema) error{UnsupportedType}![]const u8 {
-    if (schema.dictionary != null) return error.UnsupportedType;
-    return std.mem.sliceTo(schema.format, 0);
-}
-
 /// Frees the schema nodes and the names of struct fields.
 fn freeFields(allocator: Allocator, fields: []const SchemaNode.Field) void {
     for (fields) |field| {
         freeSchemaNode(allocator, field.node);
         allocator.free(field.name);
     }
+}
+
+/// The format of a schema that a caller passed in. A dictionary-encoded array holds indices
+/// into its dictionary, which the writers do not decode, so its schema is refused.
+pub fn formatOf(schema: *const ArrowSchema) error{UnsupportedType}![]const u8 {
+    if (schema.dictionary != null) return error.UnsupportedType;
+    return std.mem.sliceTo(schema.format, 0);
 }
 
 /// The name of a schema; one without a name has the empty name.

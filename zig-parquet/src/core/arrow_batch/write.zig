@@ -98,7 +98,6 @@ fn writeColumns(
     }
 }
 
-
 /// How an Arrow format lays out its buffers. The null format has none and no column holds it.
 const ArrowLayout = union(enum) {
     bits,
