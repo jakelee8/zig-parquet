@@ -240,6 +240,31 @@ test "pq commands do not crash on malformed footers" {
     }
 }
 
+test "pq prints unsigned min and max values as unsigned" {
+    const allocator = testing.allocator;
+    var writer = try parquet.createBufferDynamic(allocator);
+    defer writer.deinit();
+    writer.write_page_index = true;
+    try writer.addColumn("u", parquet.TypeInfo.uint32, .{});
+    try writer.begin();
+    for ([_]u32{ 5, 4294967294 }) |value| {
+        try writer.setInt32(0, @bitCast(value));
+        try writer.addRow();
+    }
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    const path = try writeTemp("unsigned_bounds.parquet", bytes);
+    defer allocator.free(path);
+
+    const commands = [_][]const []const u8{ &.{ "stats", path }, &.{ "page-index", path }, &.{ "rowgroups", path }, &.{ "column", path, "u" } };
+    for (commands) |command| {
+        const out = try expectExit(command, 0);
+        defer allocator.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "4294967294") != null);
+    }
+}
+
 test "pq stats names the leaf columns of a nested file" {
     const allocator = testing.allocator;
     const out = try expectExit(&.{ "stats", "../test-files-arrow/nested/struct_nested.parquet" }, 0);

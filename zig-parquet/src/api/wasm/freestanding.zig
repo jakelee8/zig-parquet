@@ -1455,7 +1455,7 @@ export fn zp_row_writer_add_column_geography(handle_id: i32, name: ?[*:0]const u
 
 export fn zp_row_writer_set_compression(handle_id: i32, codec: i32) i32 {
     const handle = getRowWriterHandle(handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    if (handle.writer.began) {
+    if (handle.writer.hasBegun()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "cannot set compression after begin");
         return handle.err_ctx.code;
     }
@@ -1469,7 +1469,7 @@ export fn zp_row_writer_set_compression(handle_id: i32, codec: i32) i32 {
 
 export fn zp_row_writer_set_column_codec(handle_id: i32, col_index: i32, codec: i32) i32 {
     const handle = getRowWriterHandle(handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    if (handle.writer.began) {
+    if (handle.writer.hasBegun()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "cannot set column codec after begin");
         return handle.err_ctx.code;
     }

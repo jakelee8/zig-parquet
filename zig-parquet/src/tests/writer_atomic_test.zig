@@ -1,0 +1,516 @@
+//! An operation of a writer takes effect whole or not at all, so that it can be repeated after
+//! an error, and no accepted value is lost. Only a write that the target refused is final.
+
+const std = @import("std");
+const parquet = @import("../lib.zig");
+const format = parquet.format;
+const thrift = @import("../core/thrift/mod.zig");
+const MapEntry = @import("../core/map_encoder.zig").MapEntry;
+const Properties = parquet.internals.writer.ColumnProperties;
+
+const Allocator = std.mem.Allocator;
+const ColumnDef = parquet.ColumnDef;
+const Optional = parquet.Optional;
+const SchemaNode = parquet.SchemaNode;
+const Value = parquet.Value;
+const testing = std.testing;
+const FailingAllocator = testing.FailingAllocator;
+
+/// A target that keeps the output. Write number `refused` takes half of its data and then
+/// fails.
+const Sink = struct {
+    data: std.ArrayList(u8) = .empty,
+    writes: usize = 0,
+    refused: ?usize = null,
+
+    fn target(self: *Sink) parquet.WriteTarget {
+        return .{ .ptr = self, .vtable = &.{ .write = write, .close = close } };
+    }
+
+    fn deinit(self: *Sink) void {
+        self.data.deinit(testing.allocator);
+    }
+
+    fn write(ptr: *anyopaque, data: []const u8) parquet.WriteError!void {
+        const self: *Sink = @ptrCast(@alignCast(ptr));
+        defer self.writes += 1;
+        const refuse = self.refused == self.writes;
+        self.data.appendSlice(testing.allocator, if (refuse) data[0 .. data.len / 2] else data) catch return error.OutOfMemory;
+        if (refuse) return error.WriteError;
+    }
+
+    fn close(_: *anyopaque) parquet.WriteError!void {}
+};
+
+/// Makes the calls of a test, and repeats the one that an injected allocation failure ended.
+const Calls = struct {
+    failing: *FailingAllocator,
+
+    fn Payload(comptime function: anytype) type {
+        return @typeInfo(@typeInfo(@TypeOf(function)).@"fn".return_type.?).error_union.payload;
+    }
+
+    fn call(self: Calls, comptime function: anytype, args: anytype) !Payload(function) {
+        return @call(.auto, function, args) catch |err| {
+            if (!self.failing.has_induced_failure) return err;
+            try testing.expectEqual(error.OutOfMemory, @as(anyerror, err));
+            self.failing.fail_index = std.math.maxInt(usize);
+            self.failing.resize_fail_index = std.math.maxInt(usize);
+            return @call(.auto, function, args);
+        };
+    }
+};
+
+fn failingAt(fail_index: usize) FailingAllocator {
+    return .init(testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = fail_index });
+}
+
+fn freeRows(rows: []parquet.Row) void {
+    for (rows) |row| row.deinit();
+    testing.allocator.free(rows);
+}
+
+/// The rows of every row group, and the footer and page indexes with the offsets taken out.
+/// Two files that differ only in where their parts lie give equal strings.
+fn contents(arena: Allocator, bytes: []const u8) ![]const u8 {
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var pages = parquet.PageIndexReader.init(testing.allocator, reader.getSource());
+
+    const row_groups = try arena.dupe(format.RowGroup, reader.metadata.row_groups);
+    for (row_groups, 0..) |*row_group, i| {
+        const rows = try reader.readAllRows(i);
+        defer freeRows(rows);
+        for (rows) |row| for (row.values) |value| try printValue(&out.writer, value);
+
+        row_group.file_offset = 0;
+        const columns = try arena.dupe(format.ColumnChunk, row_group.columns);
+        for (columns) |*chunk| {
+            var column_index = try pages.readColumnIndex(chunk);
+            if (column_index) |*index| {
+                defer index.deinit(testing.allocator);
+                var tw = thrift.CompactWriter.init(arena);
+                try index.serialize(&tw);
+                try out.writer.writeAll(tw.getWritten());
+            }
+            try out.writer.print("[{}{}]", .{ chunk.offset_index_offset != null, chunk.column_index_offset != null });
+            chunk.file_offset = 0;
+            chunk.offset_index_offset = null;
+            chunk.offset_index_length = null;
+            chunk.column_index_offset = null;
+            chunk.column_index_length = null;
+            chunk.meta_data.?.data_page_offset = 0;
+            if (chunk.meta_data.?.dictionary_page_offset != null) chunk.meta_data.?.dictionary_page_offset = 0;
+        }
+        row_group.columns = columns;
+    }
+    var metadata = reader.metadata;
+    metadata.row_groups = row_groups;
+    var tw = thrift.CompactWriter.init(arena);
+    try metadata.serialize(&tw);
+    try out.writer.writeAll(tw.getWritten());
+    return out.written();
+}
+
+fn printValue(writer: *std.Io.Writer, value: Value) !void {
+    switch (value) {
+        .list_val => |items| {
+            try writer.writeAll("[");
+            for (items) |item| try printValue(writer, item);
+            try writer.writeAll("]");
+        },
+        .map_val => |entries| {
+            try writer.writeAll("{");
+            for (entries) |entry| {
+                try printValue(writer, entry.key);
+                try printValue(writer, entry.value);
+            }
+            try writer.writeAll("}");
+        },
+        .struct_val => |fields| {
+            try writer.writeAll("(");
+            for (fields) |field| try printValue(writer, field.value);
+            try writer.writeAll(")");
+        },
+        .bytes_val, .fixed_bytes_val => |b| try writer.print("\"{x}\",", .{b}),
+        inline else => |v| try writer.print("{any},", .{v}),
+    }
+}
+
+const codec: format.CompressionCodec = if (@import("build_options").supports_zstd) .zstd else .uncompressed;
+
+const element_node: SchemaNode = .{ .int32 = .{} };
+const string_node: SchemaNode = .{ .byte_array = .{ .logical = .string } };
+const entry_node: SchemaNode = .{ .struct_ = .{ .fields = &.{
+    .{ .name = "x", .node = &element_node },
+    .{ .name = "y", .node = &string_node },
+} } };
+const entries_node: SchemaNode = .{ .list = &entry_node };
+
+const typed_columns = [_]ColumnDef{
+    .{ .name = "flat", .type_ = .int32, .codec = codec },
+    .{ .name = "fixed", .type_ = .fixed_len_byte_array, .type_length = 4 },
+    ColumnDef.listInt32("list", true),
+    ColumnDef.struct_("struct", &.{.{ .name = "a", .type_ = .int64 }}, true),
+    ColumnDef.mapStringInt32("map", true),
+    ColumnDef.fromNode("nested", &entries_node),
+    .{ .name = "geometry", .type_ = .byte_array, .logical_type = .{ .geometry = .{} } },
+    ColumnDef.string("text", false),
+};
+
+/// WKB Point(1, 2)
+const point = [_]u8{ 1, 1, 0, 0, 0 } ++ @as([8]u8, @bitCast(@as(f64, 1))) ++ @as([8]u8, @bitCast(@as(f64, 2)));
+
+/// Writes three rows to every column of `typed_columns`, one call per column.
+fn writeTyped(calls: Calls, sink: *Sink) !void {
+    const allocator = calls.failing.allocator();
+    var writer = try calls.call(parquet.Writer.initWithTarget, .{ allocator, sink.target(), &typed_columns });
+    defer writer.deinit();
+    writer.max_page_size = 8;
+    writer.write_page_index = true;
+    writer.key_value_metadata = &.{.{ .key = "k", .value = "v" }};
+
+    const W = parquet.Writer;
+    try calls.call(W.writeColumn, .{ &writer, i32, 0, &[_]i32{ 1, 2, 3 } });
+    try calls.call(W.writeColumnFixedByteArray, .{ &writer, 1, &[_][]const u8{ "aaaa", "bbbb", "cccc" } });
+    try calls.call(W.writeListColumn, .{ &writer, i32, 2, &[_]Optional([]const Optional(i32)){
+        .{ .value = &.{ .{ .value = 1 }, .null_value } }, .null_value, .{ .value = &.{} },
+    } });
+    try calls.call(W.writeStructField, .{ &writer, i64, 3, 0, &[_]?i64{ 1, null, 3 }, &[_]bool{ false, false, true } });
+    try calls.call(W.writeMapColumn, .{ &writer, []const u8, i32, 4, &[_]Optional([]const MapEntry([]const u8, i32)){
+        .{ .value = &.{ .{ .key = "a", .value = .{ .value = 1 } }, .{ .key = "b", .value = .null_value } } }, .null_value, .{ .value = &.{} },
+    } });
+    const entry: Value = .{ .struct_val = &.{ .{ .name = "x", .value = .{ .int32_val = 1 } }, .{ .name = "y", .value = .{ .bytes_val = "y" } } } };
+    try calls.call(W.writeNestedColumn, .{ &writer, 5, &[_]Value{ .{ .list_val = &.{ entry, entry } }, .{ .list_val = &.{} }, .{ .list_val = &.{entry} } } });
+    try calls.call(W.writeColumn, .{ &writer, []const u8, 6, &[_][]const u8{ &point, &point, &point } });
+    try calls.call(W.writeColumn, .{ &writer, []const u8, 7, &[_][]const u8{ "one", "two", "one" } });
+    try calls.call(W.close, .{&writer});
+}
+
+/// Writes four rows in row groups of three through the value builders.
+fn writeDynamic(calls: Calls, sink: *Sink) !void {
+    const allocator = calls.failing.allocator();
+    const D = parquet.DynamicWriter;
+    var writer = D.init(allocator, sink.target());
+    defer writer.deinit();
+    writer.write_page_index = true;
+    writer.setMaxPageSize(8);
+    writer.setRowGroupSize(3);
+
+    const int = try calls.call(D.allocSchemaNode, .{ &writer, element_node });
+    const string = try calls.call(D.allocSchemaNode, .{ &writer, string_node });
+    const tags = try calls.call(D.allocSchemaNode, .{ &writer, SchemaNode{ .list = string } });
+    const counts = try calls.call(D.allocSchemaNode, .{ &writer, SchemaNode{ .map = .{ .key = string, .value = int } } });
+    const fields = try calls.call(D.allocSchemaFields, .{ &writer, 1 });
+    fields[0] = .{ .name = "a", .node = int };
+    const record = try calls.call(D.allocSchemaNode, .{ &writer, SchemaNode{ .struct_ = .{ .fields = fields } } });
+
+    try calls.call(D.addColumn, .{ &writer, "id", parquet.TypeInfo.int32, Properties{} });
+    try calls.call(D.addColumn, .{ &writer, "s", parquet.TypeInfo.string, Properties{} });
+    try calls.call(D.addColumnNested, .{ &writer, "tags", tags, Properties{} });
+    try calls.call(D.addColumnNested, .{ &writer, "counts", counts, Properties{} });
+    try calls.call(D.addColumnNested, .{ &writer, "record", record, Properties{} });
+    try calls.call(D.setPathProperties, .{ &writer, "tags.list.element", Properties{ .compression = codec, .use_dictionary = false } });
+    try calls.call(D.setPathProperties, .{ &writer, "s", Properties{ .use_dictionary = false } });
+    try calls.call(D.setKvMetadata, .{ &writer, "k", "first" });
+    try calls.call(D.setKvMetadata, .{ &writer, "k", "second" });
+    try calls.call(D.begin, .{&writer});
+    try calls.call(D.setColumnCompression, .{ &writer, 0, codec });
+
+    for (0..4) |row| {
+        try calls.call(D.setInt32, .{ &writer, 0, @as(i32, @intCast(row)) });
+        try calls.call(D.setBytes, .{ &writer, 1, "text" });
+
+        try calls.call(D.beginList, .{ &writer, 2 });
+        try calls.call(D.appendNestedBytes, .{ &writer, 2, "a" });
+        try calls.call(D.appendNestedBytes, .{ &writer, 2, "b" });
+        try calls.call(D.endList, .{ &writer, 2 });
+
+        try calls.call(D.beginMap, .{ &writer, 3 });
+        for (0..2) |_| {
+            try calls.call(D.beginMapEntry, .{ &writer, 3 });
+            try calls.call(D.appendNestedBytes, .{ &writer, 3, "key" });
+            try calls.call(D.appendNestedValue, .{ &writer, 3, Value{ .int32_val = 7 } });
+            try calls.call(D.endMapEntry, .{ &writer, 3 });
+        }
+        try calls.call(D.endMap, .{ &writer, 3 });
+
+        try calls.call(D.beginStruct, .{ &writer, 4 });
+        try calls.call(D.setStructField, .{ &writer, 4, 0, Value{ .int32_val = 9 } });
+        try calls.call(D.endStruct, .{ &writer, 4 });
+        try calls.call(D.addRow, .{&writer});
+    }
+    try calls.call(D.close, .{&writer});
+}
+
+test "each operation of both writers can be repeated after an allocation failure" {
+    for ([_]*const fn (Calls, *Sink) anyerror!void{ writeTyped, writeDynamic }) |write| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var reference: Sink = .{};
+        defer reference.deinit();
+        var none = failingAt(std.math.maxInt(usize));
+        try write(.{ .failing = &none }, &reference);
+        const expected = try contents(arena.allocator(), reference.data.items);
+
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            errdefer std.debug.print("fail_index {}\n", .{fail_index});
+            var failing = failingAt(fail_index);
+            var sink: Sink = .{};
+            defer sink.deinit();
+            try write(.{ .failing = &failing }, &sink);
+            if (!failing.has_induced_failure) break;
+            var file_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer file_arena.deinit();
+            try testing.expectEqualStrings(expected, try contents(file_arena.allocator(), sink.data.items));
+        }
+        try testing.expect(fail_index > 50);
+    }
+}
+
+test "every write call after a refused write returns the error, and nothing more reaches the target" {
+    var none = failingAt(std.math.maxInt(usize));
+    const calls: Calls = .{ .failing = &none };
+    var refused: usize = 0;
+    while (true) : (refused += 1) {
+        var sink: Sink = .{ .refused = refused };
+        defer sink.deinit();
+        writeTyped(calls, &sink) catch |err| {
+            try testing.expectEqual(error.WriteError, err);
+            try testing.expectEqual(refused + 1, sink.writes);
+            continue;
+        };
+        try testing.expectEqual(refused, sink.writes);
+        break;
+    }
+
+    // The typed writer's later calls.
+    var sink: Sink = .{ .refused = 1 };
+    defer sink.deinit();
+    var writer = try parquet.Writer.initWithTarget(testing.allocator, sink.target(), &.{
+        .{ .name = "a", .type_ = .int32 },
+        .{ .name = "b", .type_ = .int32 },
+    });
+    defer writer.deinit();
+    try testing.expectError(error.WriteError, writer.writeColumn(i32, 0, &.{1}));
+    try testing.expectError(error.WriteError, writer.writeColumn(i32, 0, &.{1}));
+    try testing.expectError(error.WriteError, writer.writeColumn(i32, 1, &.{1}));
+    try testing.expectError(error.ColumnNotWritten, writer.close());
+    try testing.expectEqual(2, sink.writes);
+}
+
+/// Adds the rows 0 to 9 in row groups of three, repeats an `addRow` that failed once, and
+/// closes. Returns the first error that came back twice.
+fn writeRows(allocator: Allocator, sink: *Sink, failing: ?*FailingAllocator) !void {
+    var writer = parquet.DynamicWriter.init(allocator, sink.target());
+    defer writer.deinit();
+    writer.setRowGroupSize(3);
+    try writer.addColumn("id", .int32, .{});
+    writer.begin() catch |err| {
+        if (failing == null) {
+            try testing.expectError(err, writer.begin());
+            return err;
+        }
+        try testing.expectEqual(error.OutOfMemory, err);
+        failing.?.fail_index = std.math.maxInt(usize);
+        failing.?.resize_fail_index = std.math.maxInt(usize);
+        try writer.begin();
+    };
+    for (0..10) |row| {
+        try writer.setInt32(0, @intCast(row));
+        writer.addRow() catch |err| {
+            if (failing) |f| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                f.fail_index = std.math.maxInt(usize);
+                f.resize_fail_index = std.math.maxInt(usize);
+                try writer.addRow();
+            } else {
+                // The target refused a write: the row stays current, and so does the error.
+                try testing.expectError(err, writer.addRow());
+                try testing.expectError(err, writer.flush());
+                try testing.expectError(err, writer.close());
+                return err;
+            }
+        };
+    }
+    writer.close() catch |err| {
+        if (failing) |f| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            f.fail_index = std.math.maxInt(usize);
+            f.resize_fail_index = std.math.maxInt(usize);
+            try writer.close();
+        } else {
+            try testing.expectError(err, writer.close());
+            return err;
+        }
+    };
+}
+
+fn expectTenRows(bytes: []const u8) !void {
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    var next: i32 = 0;
+    for (0..reader.getNumRowGroups()) |i| {
+        const rows = try reader.readAllRows(i);
+        defer freeRows(rows);
+        try testing.expectEqual(@as(usize, if (i < 3) 3 else 1), rows.len);
+        for (rows) |row| {
+            try testing.expectEqual(next, row.getColumn(0).?.asInt32().?);
+            next += 1;
+        }
+    }
+    try testing.expectEqual(10, next);
+}
+
+test "with a row limit, every row is in the file once after allocation failures" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        errdefer std.debug.print("fail_index {}\n", .{fail_index});
+        var failing = failingAt(std.math.maxInt(usize));
+        var sink: Sink = .{};
+        defer sink.deinit();
+        // `init` and `addColumn` are not under test here.
+        failing.fail_index = fail_index + 1;
+        failing.resize_fail_index = fail_index;
+        writeRows(failing.allocator(), &sink, &failing) catch |err| {
+            // Only a failure in `addColumn` gets here.
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try expectTenRows(sink.data.items);
+        if (!failing.has_induced_failure) break;
+    }
+}
+
+test "with a row limit, a refused write comes back from each later call" {
+    var refused: usize = 0;
+    while (true) : (refused += 1) {
+        errdefer std.debug.print("refused {}\n", .{refused});
+        var sink: Sink = .{ .refused = refused };
+        defer sink.deinit();
+        writeRows(testing.allocator, &sink, null) catch |err| {
+            try testing.expectEqual(error.WriteError, err);
+            try testing.expectEqual(refused + 1, sink.writes);
+            continue;
+        };
+        try expectTenRows(sink.data.items);
+        break;
+    }
+}
+
+test "a column whose write failed can be written again" {
+    const columns = [_]ColumnDef{.{ .name = "f", .type_ = .fixed_len_byte_array, .type_length = 4 }};
+    var writer = try parquet.writeToBuffer(testing.allocator, &columns);
+    defer writer.deinit();
+    writer.max_page_size = 4; // one value per page
+    writer.write_page_index = true;
+    // The third page fails, after two pages have reached the file.
+    try testing.expectError(error.InvalidFixedLength, writer.writeColumnFixedByteArray(0, &.{ "aaaa", "bbbb", "cc" }));
+    // A write that failed did not fix `write_page_index`.
+    writer.write_page_index = false;
+    try writer.writeColumnFixedByteArray(0, &.{ "xxxx", "yyyy", "zzzz" });
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(rows);
+    for (rows, [_][]const u8{ "xxxx", "yyyy", "zzzz" }) |row, want| {
+        try testing.expectEqualStrings(want, row.getColumn(0).?.asBytes().?);
+    }
+    // The row group starts at its first page, after the pages of the failed write.
+    const row_group = reader.metadata.row_groups[0];
+    try testing.expectEqual(row_group.columns[0].file_offset, row_group.file_offset.?);
+    try testing.expect(row_group.file_offset.? > 4);
+}
+
+test "a column with a refused row count can be written again" {
+    var writer = try parquet.writeToBuffer(testing.allocator, &.{
+        .{ .name = "a", .type_ = .int32 },
+        .{ .name = "b", .type_ = .int32 },
+    });
+    defer writer.deinit();
+    try writer.writeColumn(i32, 0, &.{ 1, 2, 3 });
+    try testing.expectError(error.RowCountMismatch, writer.writeColumn(i32, 1, &.{ 4, 5 }));
+    try writer.writeColumn(i32, 1, &.{ 4, 5, 6 });
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(rows);
+    try testing.expectEqual(3, rows.len);
+    try testing.expectEqual(6, rows[2].getColumn(1).?.asInt32().?);
+}
+
+test "a nested column that was written cannot be written again" {
+    var writer = try parquet.writeToBuffer(testing.allocator, &.{ColumnDef.fromNode("l", &entries_node)});
+    defer writer.deinit();
+    try writer.writeNestedColumn(0, &.{.{ .list_val = &.{} }});
+    try testing.expectError(error.ColumnAlreadyWritten, writer.writeNestedColumn(0, &.{.{ .list_val = &.{} }}));
+}
+
+test "the builders refuse what has no place, and keep what is open" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    const int = try writer.allocSchemaNode(.{ .int32 = .{} });
+    const nullable = try writer.allocSchemaNode(.{ .optional = int });
+    const map = try writer.allocSchemaNode(.{ .map = .{ .key = int, .value = nullable } });
+    const list = try writer.allocSchemaNode(.{ .list = int });
+    try writer.addColumnNested("m", map, .{});
+    try writer.addColumnNested("l", list, .{});
+    try writer.begin();
+
+    try testing.expectError(error.InvalidState, writer.appendNestedValue(0, .{ .int32_val = 1 }));
+    try writer.beginMap(0);
+    // An entry with 1 to 4 values: the third and fourth have no place.
+    for (1..5) |values| {
+        try writer.beginMapEntry(0);
+        for (0..values) |i| {
+            const value: Value = .{ .int32_val = @intCast(values * 10 + i) };
+            if (i < 2) try writer.appendNestedValue(0, value) else try testing.expectError(error.InvalidState, writer.appendNestedValue(0, value));
+        }
+        try writer.endMapEntry(0);
+    }
+    // A frame of another kind stays open.
+    try testing.expectError(error.InvalidState, writer.endList(0));
+    try writer.endMap(0);
+
+    try writer.beginList(1);
+    try writer.appendNestedValue(1, .{ .int32_val = 5 });
+    // The open list would be lost.
+    try testing.expectError(error.InvalidState, writer.addRow());
+    try writer.endList(1);
+    try writer.addRow();
+
+    // A setter replaces a value that is being built.
+    try writer.beginList(1);
+    try writer.appendNestedValue(1, .{ .int32_val = 6 });
+    try writer.setNull(0);
+    try writer.setValue(1, .{ .list_val = &.{.{ .int32_val = 7 }} });
+    try writer.addRow();
+    try writer.setKvMetadata("k", "v");
+    try writer.close();
+    try testing.expectError(error.InvalidState, writer.setKvMetadata("k", "w"));
+    try testing.expectError(error.InvalidState, writer.setInt32(0, 1));
+    try testing.expectError(error.InvalidState, writer.flush());
+    try testing.expectError(error.InvalidState, writer.close());
+
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(rows);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for (rows) |row| for (row.values) |value| try printValue(&out.writer, value);
+    // The key 10 has no value. A null map that no optional node holds is empty.
+    try testing.expectEqualStrings("{10,void,20,21,30,31,40,41,}[5,]{}[7,]", out.written());
+}

@@ -136,3 +136,21 @@ test "writer options: the defaults write no key-value pairs and the root name sc
     try std.testing.expectEqual(@as(?[]format.KeyValue, null), reader.metadata.key_value_metadata);
     try std.testing.expectEqualStrings("schema", reader.metadata.schema[0].name);
 }
+
+test "writer options: the properties of a path apply to a flat column of a DynamicWriter" {
+    if (!@import("build_options").supports_zstd) return;
+    var writer = try parquet.createBufferDynamic(std.testing.allocator);
+    defer writer.deinit();
+    try writer.addColumn("s", parquet.TypeInfo.string, .{});
+    try writer.setPathProperties("s", .{ .compression = .zstd });
+    try writer.begin();
+    try writer.setBytes(0, "a");
+    try writer.addRow();
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer std.testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(std.testing.allocator, bytes, .{});
+    defer reader.deinit();
+    try std.testing.expectEqual(format.CompressionCodec.zstd, reader.metadata.row_groups[0].columns[0].meta_data.?.codec);
+}

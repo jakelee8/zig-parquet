@@ -379,6 +379,9 @@ pub const DynamicReader = struct {
         const column_indexes = try pir.readColumnIndexesForRowGroup(rg);
         defer page_index_reader_mod.freeOptionalIndexes(format.ColumnIndex, self.allocator, column_indexes);
 
+        const leaves = try format.leafColumns(self.allocator, self.metadata.schema);
+        defer self.allocator.free(leaves);
+
         // Compute final_ranges by intersecting each filter's RowRanges.
         var final_ranges = try RowRanges.full(self.allocator, num_rows);
         defer final_ranges.deinit(self.allocator);
@@ -387,7 +390,9 @@ pub const DynamicReader = struct {
             const oi_ref = &offset_indexes[f.column].?;
             const ci_ref: ?*const format.ColumnIndex = if (column_indexes[f.column]) |*ci| ci else null;
 
-            var per_filter = try f.evaluate(ci_ref, oi_ref, num_rows, self.allocator);
+            // A column the schema has no leaf for has no order.
+            const order: format.ColumnOrder = if (f.column < leaves.len) self.metadata.columnOrder(leaves[f.column]) else .none;
+            var per_filter = try f.evaluate(ci_ref, oi_ref, order, num_rows, self.allocator);
             defer per_filter.deinit(self.allocator);
 
             const next = try RowRanges.intersect(self.allocator, final_ranges, per_filter);

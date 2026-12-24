@@ -302,7 +302,7 @@ for (rows) |row| {
 
 #### Row Group Filtering
 
-Use column statistics to skip row groups that don't match your criteria:
+Use column statistics to skip row groups that don't match your criteria. `min_value` and `max_value` are in the order of the column's type: an unsigned column compares as unsigned, so read its bounds as `u32` or `u64`.
 
 ```zig
 var reader = try parquet.openFileDynamic(allocator, file, io, .{});
@@ -348,6 +348,8 @@ defer {
 ```
 
 The filter is conservative: kept rows come from pages whose stats *could* match, so you may still need a value-level check post-decode. `readRowsFiltered` requires every leaf column in the row group to carry an `OffsetIndex`; use `readAllRows` for unindexed files.
+
+Bounds are compared in the order of the column's type. A filter on an unsigned column takes the bits of the value, as `setInt32` does: `parquet.page_filter.cmpI32(0, .eq, @bitCast(@as(u32, 4_000_000_000)))`. A predicate of another type than the column's skips no page, and neither does a file without `column_orders`, whose bounds have no defined meaning.
 
 Filters target leaf columns, including the leaves of lists, structs and maps; a filter on a list or map leaf keeps the rows of pages that might hold a matching element. Nested columns are returned as by `readAllRows`. Their data pages must start at row boundaries, as the format requires of files with an offset index; a page that is read and does not start at a row returns `error.PageNotAtRowStart`. Pages that are not read are not checked.
 
@@ -538,7 +540,7 @@ The 1,296 KB figure includes all five Zig codecs. Per-codec cost on top of a 1,0
 | Multi-page columns | ✅ | Large column support |
 | Multi-row-group files | ✅ | |
 | Page Index (read) | ✅ | `readRowsFiltered` skips pages whose min/max can't match |
-| Page Index (write) | ✅ | Flat columns; nested-leaf emission is a follow-up |
+| Page Index (write) | ✅ | Flat and nested columns |
 | Bloom filters | ⏳ | Planned |
 | CRC checksums | ✅ | Page-level CRC32 |
 | Encryption | 🔍 | Under review — Java/Python-only ecosystem support |

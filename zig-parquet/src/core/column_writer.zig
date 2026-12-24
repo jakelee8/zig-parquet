@@ -17,6 +17,7 @@ const statistics = @import("statistics.zig");
 const page_index_writer = @import("page_index_writer.zig");
 const safe = @import("safe.zig");
 const build_options = @import("build_options");
+const WriteTargetWriter = @import("write_target.zig").WriteTargetWriter;
 
 const Optional = types.Optional;
 
@@ -111,9 +112,6 @@ pub const ColumnWriteError = error{
     ValueTooLarge,
     UnsupportedEncoding,
     NullInRequiredColumn,
-    /// A nested leaf's value has another type than the column, or an entry's value does not
-    /// match its definition level (see `column_write_values.writeColumnChunkFromValues`).
-    TypeMismatch,
 };
 
 /// Result of writing a column chunk
@@ -126,26 +124,120 @@ pub const ColumnChunkResult = struct {
     total_bytes: usize,
 
     pub fn deinit(self: *ColumnChunkResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.metadata.encodings);
-        for (self.metadata.path_in_schema) |path| {
-            allocator.free(path);
+        freeMetadata(allocator, self.metadata);
+    }
+};
+
+/// Frees what a column writer allocated for a chunk's metadata.
+fn freeMetadata(allocator: std.mem.Allocator, metadata: format.ColumnMetaData) void {
+    allocator.free(metadata.encodings);
+    for (metadata.path_in_schema) |path| {
+        allocator.free(path);
+    }
+    allocator.free(metadata.path_in_schema);
+    if (metadata.statistics) |stats| {
+        freeStatistics(allocator, stats);
+    }
+    if (metadata.geospatial_statistics) |geo_stats| {
+        var gs = geo_stats;
+        gs.deinit(allocator);
+    }
+}
+
+/// The bounding box of a geospatial column's chunk. Nothing without the build option
+/// `enable_geospatial`.
+pub const Bbox = if (build_options.enable_geospatial) ?format.BoundingBox else void;
+
+pub const no_bbox: Bbox = if (build_options.enable_geospatial) null else {};
+
+/// A column chunk in the file and what a writer keeps of it for the footer.
+pub const WrittenChunk = struct {
+    chunk: format.ColumnChunk,
+    /// The page index entries of the chunk's data pages, when the file gets indexes.
+    page_index: ?page_index_writer.PageIndexBuilder,
+    bbox: Bbox = no_bbox,
+
+    /// Takes over the metadata of `result` and the page index.
+    pub fn init(result: ColumnChunkResult, page_index: ?page_index_writer.PageIndexBuilder) WrittenChunk {
+        return .{
+            .chunk = .{ .file_path = null, .file_offset = result.file_offset, .meta_data = result.metadata },
+            .page_index = page_index,
+        };
+    }
+
+    pub fn deinit(self: *WrittenChunk, allocator: std.mem.Allocator) void {
+        if (self.chunk.meta_data) |metadata| freeMetadata(allocator, metadata);
+        if (self.page_index) |*page_index| page_index.deinit();
+    }
+
+    /// Writes one part of the chunk's page index to `output` and records its location in
+    /// `footer_chunk`, the copy of the chunk that goes into the footer. Writes nothing for a
+    /// chunk without a page index, and no ColumnIndex where the format allows none.
+    pub fn writePageIndex(
+        self: *const WrittenChunk,
+        allocator: std.mem.Allocator,
+        output: *WriteTargetWriter,
+        part: PageIndexPart,
+        footer_chunk: *format.ColumnChunk,
+    ) error{ OutOfMemory, WriteError, IntegerOverflow }!void {
+        const builder = if (self.page_index) |*page_index| page_index else return;
+        var tw = thrift.CompactWriter.init(allocator);
+        defer tw.deinit();
+        switch (part) {
+            .column_index => {
+                var column_index = (builder.buildColumnIndex(allocator) catch return error.OutOfMemory) orelse return;
+                defer column_index.deinit(allocator);
+                column_index.serialize(&tw) catch return error.OutOfMemory;
+            },
+            .offset_index => {
+                var offset_index = builder.buildOffsetIndex(allocator) catch return error.OutOfMemory;
+                defer offset_index.deinit(allocator);
+                offset_index.serialize(&tw) catch return error.OutOfMemory;
+            },
         }
-        allocator.free(self.metadata.path_in_schema);
-        // Free statistics if present
-        if (self.metadata.statistics) |stats| {
-            freeStatistics(allocator, stats);
-        }
-        // Free geospatial statistics if present
-        if (self.metadata.geospatial_statistics) |*geo_stats| {
-            var gs = geo_stats.*;
-            gs.deinit(allocator);
+        const blob = tw.getWritten();
+        const length = try safe.castTo(i32, blob.len);
+        const offset = output.position;
+        output.write(blob) catch return error.WriteError;
+        switch (part) {
+            .column_index => {
+                footer_chunk.column_index_offset = offset;
+                footer_chunk.column_index_length = length;
+            },
+            .offset_index => {
+                footer_chunk.offset_index_offset = offset;
+                footer_chunk.offset_index_length = length;
+            },
         }
     }
 };
 
+/// The two parts of a page index, in the order in which a file holds them.
+pub const PageIndexPart = enum { column_index, offset_index };
+
 // =============================================================================
 // Helper Functions
 // =============================================================================
+
+/// A copy of `path_in_schema`, freed with `freePath`.
+pub fn dupePath(allocator: std.mem.Allocator, path_in_schema: []const []const u8) error{OutOfMemory}![][]const u8 {
+    const path = try allocator.alloc([]const u8, path_in_schema.len);
+    var copied: usize = 0;
+    errdefer {
+        for (path[0..copied]) |segment| allocator.free(segment);
+        allocator.free(path);
+    }
+    for (path_in_schema, path) |segment, *copy| {
+        copy.* = try allocator.dupe(u8, segment);
+        copied += 1;
+    }
+    return path;
+}
+
+pub fn freePath(allocator: std.mem.Allocator, path: []const []const u8) void {
+    for (path) |segment| allocator.free(segment);
+    allocator.free(path);
+}
 
 /// Free statistics memory
 pub fn freeStatistics(allocator: std.mem.Allocator, stats: format.Statistics) void {
@@ -155,33 +247,52 @@ pub fn freeStatistics(allocator: std.mem.Allocator, stats: format.Statistics) vo
     if (stats.max_value) |m| allocator.free(m);
 }
 
-/// Records a data page of a flat column, one row per value, in `pib`: its location, first
-/// row, row count and statistics.
-fn recordFlatPage(
+/// How a column chunk's min and max values are computed.
+pub const ChunkBounds = struct {
+    /// The order of the leaf in the footer.
+    order: format.ColumnOrder,
+    /// The chunk's statistics omit a byte-array min or max longer than this. Page index
+    /// entries keep theirs.
+    max_bound_len: ?usize,
+};
+
+/// Takes a data page's statistics into the chunk's, and records the page in the page index
+/// when there is one.
+pub fn recordPage(
     comptime T: type,
-    allocator: std.mem.Allocator,
-    pib: *page_index_writer.PageIndexBuilder,
-    page_values: []const Optional(T),
-    page_offset: i64,
+    chunk: *statistics.StatisticsBuilder(T),
+    page: statistics.StatisticsBuilder(T),
+    page_index: ?*page_index_writer.PageIndexBuilder,
+    offset: i64,
     page_bytes: usize,
     first_row: i64,
+    rows: i64,
 ) ColumnWriteError!void {
-    const stats = try flatStatistics(T, allocator, page_values);
-    defer if (stats) |st| freeStatistics(allocator, st);
+    chunk.merge(page);
+    const builder = page_index orelse return;
+    var buffer: statistics.BoundsBuffer = undefined;
+    const bounds: page_index_writer.PageBounds = if (page.value_count == 0)
+        .all_null
+    else if (page.bounds(&buffer)) |found|
+        .{ .range = found }
+    else
+        .unknown;
+    builder.recordPage(offset, try safe.castTo(i32, page_bytes), first_row, rows, bounds, page.null_count) catch return error.OutOfMemory;
+}
 
-    const empty: []const u8 = &.{};
-    const null_count = if (stats) |st| (st.null_count orelse 0) else 0;
-    const rows = try safe.castTo(i64, page_values.len);
-    pib.recordPage(
-        page_offset,
-        try safe.castTo(i32, page_bytes),
-        first_row,
-        rows,
-        if (stats) |st| st.getMinBytes() orelse empty else empty,
-        if (stats) |st| st.getMaxBytes() orelse empty else empty,
-        null_count,
-        null_count == rows,
-    ) catch return error.OutOfMemory;
+/// `recordPage` for a page of a flat column, which holds one row per value.
+fn recordFlatPage(
+    comptime T: type,
+    chunk: *statistics.StatisticsBuilder(T),
+    page_values: []const Optional(T),
+    page_index: ?*page_index_writer.PageIndexBuilder,
+    offset: i64,
+    page_bytes: usize,
+    first_row: usize,
+) ColumnWriteError!void {
+    var page: statistics.StatisticsBuilder(T) = .init(chunk.order);
+    page.updateOptional(page_values);
+    return recordPage(T, chunk, page, page_index, offset, page_bytes, try safe.castTo(i64, first_row), try safe.castTo(i64, page_values.len));
 }
 
 /// Map a Zig type to Parquet physical type (comptime)
@@ -222,17 +333,14 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
     max_page_size: ?usize,
     write_page_checksum: bool,
     page_index_builder: ?*page_index_writer.PageIndexBuilder,
+    bounds: ChunkBounds,
 ) ColumnWriteError!ColumnChunkResult {
     if (values.len == 0) {
         // Fall back to plain encoding for empty columns
-        return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
+        return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder, bounds);
     }
 
-    // Compute statistics using unified API
-    var stats_builder = statistics.StatisticsBuilder(T){};
-    stats_builder.updateOptional(values);
-    var stats = stats_builder.build(allocator) catch return error.OutOfMemory;
-    errdefer if (stats) |s| freeStatistics(allocator, s);
+    var chunk_stats: statistics.StatisticsBuilder(T) = .init(bounds.order);
 
     // Build dictionary from non-null values
     var non_null_count: usize = 0;
@@ -248,9 +356,7 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
         if (dict.exceedsCardinality(dictionary_cardinality_threshold, dict.indices.items.len)) break false;
     } else true;
     if (!within_limits) {
-        if (stats) |s| freeStatistics(allocator, s);
-        stats = null;
-        return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
+        return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder, bounds);
     }
 
     const indices = dict.indices.items;
@@ -406,7 +512,7 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
         output.writeAll(data_compressed) catch return error.WriteError;
 
         const page_bytes = std.math.add(usize, data_header_bytes.len, data_compressed.len) catch return error.IntegerOverflow;
-        if (page_index_builder) |pib| try recordFlatPage(T, allocator, pib, page_values, start_offset + try safe.castTo(i64, total_bytes_written), page_bytes, try safe.castTo(i64, value_offset));
+        try recordFlatPage(T, &chunk_stats, page_values, page_index_builder, start_offset + try safe.castTo(i64, total_bytes_written), page_bytes, value_offset);
         total_bytes_written = std.math.add(usize, total_bytes_written, page_bytes) catch return error.IntegerOverflow;
         const uncompressed_page_bytes = std.math.add(usize, data_header_bytes.len, data_page_uncompressed.len) catch return error.IntegerOverflow;
         total_uncompressed_written = std.math.add(usize, total_uncompressed_written, uncompressed_page_bytes) catch return error.IntegerOverflow;
@@ -414,15 +520,12 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
     }
 
     // Build metadata (integer dict function)
-    const path = allocator.alloc([]const u8, path_in_schema.len) catch return error.OutOfMemory;
-    for (path_in_schema, 0..) |segment, i| {
-        path[i] = allocator.dupe(u8, segment) catch return error.OutOfMemory;
-    }
+    const path = try dupePath(allocator, path_in_schema);
+    errdefer freePath(allocator, path);
 
-    const encodings = allocator.alloc(format.Encoding, 3) catch return error.OutOfMemory;
-    encodings[0] = .plain; // Dictionary page
-    encodings[1] = .rle; // Definition levels
-    encodings[2] = .rle_dictionary; // Data page
+    // The dictionary page, the definition levels and the data pages.
+    const encodings = allocator.dupe(format.Encoding, &.{ .plain, .rle, .rle_dictionary }) catch return error.OutOfMemory;
+    errdefer allocator.free(encodings);
 
     return .{
         .metadata = .{
@@ -436,7 +539,7 @@ pub fn writeColumnChunkDictOptionalWithPathArray(
             .data_page_offset = data_page_offset,
             .index_page_offset = null,
             .dictionary_page_offset = dict_page_offset,
-            .statistics = stats,
+            .statistics = chunk_stats.build(allocator, bounds.max_bound_len) catch return error.OutOfMemory,
         },
         .file_offset = start_offset,
         .total_bytes = total_bytes_written,
@@ -462,16 +565,13 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
     max_page_size: ?usize,
     write_page_checksum: bool,
     page_index_builder: ?*page_index_writer.PageIndexBuilder,
+    bounds: ChunkBounds,
 ) ColumnWriteError!ColumnChunkResult {
     if (values.len == 0) {
-        return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
+        return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder, bounds);
     }
 
-    // Compute statistics using unified API
-    var stats_builder = statistics.ByteArrayStatisticsBuilder.init(allocator);
-    stats_builder.updateOptional(values) catch return error.OutOfMemory;
-    var stats = stats_builder.build();
-    errdefer if (stats) |s| freeStatistics(allocator, s);
+    var chunk_stats: statistics.StatisticsBuilder([]const u8) = .init(bounds.order);
 
     // Build dictionary from non-null values
     var non_null_count: usize = 0;
@@ -487,9 +587,7 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
         if (dict.exceedsCardinality(dictionary_cardinality_threshold, dict.indices.items.len)) break false;
     } else true;
     if (!within_limits) {
-        if (stats) |s| freeStatistics(allocator, s);
-        stats = null;
-        return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder);
+        return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, max_page_size, write_page_checksum, page_index_builder, bounds);
     }
 
     const indices = dict.indices.items;
@@ -641,7 +739,7 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
         output.writeAll(data_compressed) catch return error.WriteError;
 
         const page_bytes = std.math.add(usize, data_header_bytes.len, data_compressed.len) catch return error.IntegerOverflow;
-        if (page_index_builder) |pib| try recordFlatPage([]const u8, allocator, pib, page_values, start_offset + try safe.castTo(i64, total_bytes_written), page_bytes, try safe.castTo(i64, value_offset));
+        try recordFlatPage([]const u8, &chunk_stats, page_values, page_index_builder, start_offset + try safe.castTo(i64, total_bytes_written), page_bytes, value_offset);
         total_bytes_written = std.math.add(usize, total_bytes_written, page_bytes) catch return error.IntegerOverflow;
         const uncompressed_page_bytes = std.math.add(usize, data_header_bytes.len, data_page_uncompressed.len) catch return error.IntegerOverflow;
         total_uncompressed_written = std.math.add(usize, total_uncompressed_written, uncompressed_page_bytes) catch return error.IntegerOverflow;
@@ -649,15 +747,12 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
     }
 
     // Build metadata (byte array dict function)
-    const path = allocator.alloc([]const u8, path_in_schema.len) catch return error.OutOfMemory;
-    for (path_in_schema, 0..) |segment, i| {
-        path[i] = allocator.dupe(u8, segment) catch return error.OutOfMemory;
-    }
+    const path = try dupePath(allocator, path_in_schema);
+    errdefer freePath(allocator, path);
 
-    const encodings = allocator.alloc(format.Encoding, 3) catch return error.OutOfMemory;
-    encodings[0] = .plain; // Dictionary page
-    encodings[1] = .rle; // Definition levels
-    encodings[2] = .rle_dictionary; // Data page
+    // The dictionary page, the definition levels and the data pages.
+    const encodings = allocator.dupe(format.Encoding, &.{ .plain, .rle, .rle_dictionary }) catch return error.OutOfMemory;
+    errdefer allocator.free(encodings);
 
     return .{
         .metadata = .{
@@ -671,7 +766,7 @@ pub fn writeColumnChunkByteArrayDictOptionalWithPathArray(
             .data_page_offset = data_page_offset,
             .index_page_offset = null,
             .dictionary_page_offset = dict_page_offset,
-            .statistics = stats,
+            .statistics = chunk_stats.build(allocator, bounds.max_bound_len) catch return error.OutOfMemory,
         },
         .file_offset = start_offset,
         .total_bytes = total_bytes_written,
@@ -696,19 +791,12 @@ pub fn writeColumnChunkFixedByteArrayOptionalWithEncoding(
     max_page_size: ?usize,
     write_page_checksum: bool,
     page_index_builder: ?*page_index_writer.PageIndexBuilder,
+    bounds: ChunkBounds,
 ) ColumnWriteError!ColumnChunkResult {
     if (fixed_len == 0) return error.InvalidFixedLength;
     const values_per_page = if (max_page_size) |mps| @max(1, mps / fixed_len) else values.len;
-    return writeFlatChunk([]const u8, allocator, output, path_in_schema, values, .fixed_len_byte_array, fixed_len, is_optional, start_offset, codec, value_encoding, .{ .values = values_per_page }, write_page_checksum, page_index_builder);
+    return writeFlatChunk([]const u8, allocator, output, path_in_schema, values, .fixed_len_byte_array, fixed_len, is_optional, start_offset, codec, value_encoding, .{ .values = values_per_page }, write_page_checksum, page_index_builder, bounds);
 }
-
-// =============================================================================
-// Value-based column writing for nested types
-// =============================================================================
-
-pub const values_writer = @import("column_write_values.zig");
-pub const NestedEncodingOpts = values_writer.NestedEncodingOpts;
-pub const writeColumnChunkFromValues = values_writer.writeColumnChunkFromValues;
 
 // Tests
 test "write column chunk i32 optional" {
@@ -734,6 +822,7 @@ test "write column chunk i32 optional" {
         4, // After PAR1 magic
         .uncompressed,
         true, // write_page_checksum
+        .{ .order = .int32, .max_bound_len = null },
     );
     defer result.deinit(allocator);
 
@@ -766,6 +855,7 @@ test "write column chunk i64 optional" {
         4,
         .uncompressed,
         true, // write_page_checksum
+        .{ .order = .int64, .max_bound_len = null },
     );
     defer result.deinit(allocator);
 
@@ -796,6 +886,7 @@ test "write column chunk with statistics i32 optional" {
         4,
         .uncompressed,
         true, // write_page_checksum
+        .{ .order = .int32, .max_bound_len = null },
     );
     defer result.deinit(allocator);
 
@@ -824,111 +915,6 @@ test "write column chunk with statistics i32 optional" {
 }
 
 // =============================================================================
-// Encoding-Aware Column Writing
-// =============================================================================
-
-/// Write a column chunk with a specific value encoding.
-/// Supports delta encodings for improved compression of specific data patterns.
-fn writeColumnChunkWithEncoding(
-    comptime T: type,
-    allocator: std.mem.Allocator,
-    output: *std.Io.Writer,
-    path_in_schema: []const []const u8,
-    values: []const T,
-    is_optional: bool,
-    start_offset: i64,
-    codec: format.CompressionCodec,
-    value_encoding: format.Encoding,
-    write_page_checksum: bool,
-) ColumnWriteError!ColumnChunkResult {
-    // Compute statistics from values
-    var stats_builder = statistics.StatisticsBuilder(T){};
-    stats_builder.update(values);
-    const stats = stats_builder.build(allocator) catch return error.OutOfMemory;
-    errdefer if (stats) |s| freeStatistics(allocator, s);
-
-    // Write data page with specified encoding
-    var page_result = page_writer.writeDataPageWithEncoding(allocator, T, values, is_optional, value_encoding) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidFixedLength => return error.InvalidFixedLength,
-        error.IntegerOverflow => return error.IntegerOverflow,
-        error.ValueTooLarge => return error.ValueTooLarge,
-        error.NullInRequiredColumn => return error.NullInRequiredColumn,
-        error.UnsupportedEncoding => return error.UnsupportedEncoding,
-    };
-    defer page_result.deinit(allocator);
-
-    // Compress if needed
-    const compressed_data = if (codec != .uncompressed) blk: {
-        break :blk compress.compress(allocator, page_result.data, codec) catch |err| switch (err) {
-            error.UnsupportedCompression => return error.UnsupportedCompression,
-            else => return error.CompressionError,
-        };
-    } else page_result.data;
-    defer if (codec != .uncompressed) allocator.free(compressed_data);
-
-    // Create page header with correct encoding
-    const page_header = format.PageHeader{
-        .type_ = .data_page,
-        .uncompressed_page_size = try safe.castTo(i32, page_result.data.len),
-        .compressed_page_size = try safe.castTo(i32, compressed_data.len),
-        .crc = if (write_page_checksum) computePageCrc(compressed_data) else null,
-        .data_page_header = .{
-            .num_values = try safe.castTo(i32, page_result.num_values),
-            .encoding = value_encoding,
-            .definition_level_encoding = .rle,
-            .repetition_level_encoding = .rle,
-            .statistics = null,
-        },
-        .dictionary_page_header = null,
-    };
-
-    // Serialize page header
-    var thrift_writer = thrift.CompactWriter.init(allocator);
-    defer thrift_writer.deinit();
-
-    page_header.serialize(&thrift_writer) catch return error.OutOfMemory;
-    const header_bytes = thrift_writer.getWritten();
-
-    // Write header and compressed data
-    output.writeAll(header_bytes) catch return error.WriteError;
-    output.writeAll(compressed_data) catch return error.WriteError;
-
-    const total_bytes_written = header_bytes.len + compressed_data.len;
-
-    // Duplicate path_in_schema for metadata
-    const path = allocator.alloc([]const u8, path_in_schema.len) catch return error.OutOfMemory;
-    for (path_in_schema, 0..) |segment, i| {
-        path[i] = allocator.dupe(u8, segment) catch return error.OutOfMemory;
-    }
-
-    // Build encodings list with the actual encoding used
-    const encodings = allocator.alloc(format.Encoding, 2) catch return error.OutOfMemory;
-    encodings[0] = .rle; // Definition levels
-    encodings[1] = value_encoding; // Values
-
-    var result = ColumnChunkResult{
-        .metadata = .{
-            .type_ = comptime typeToPhysicalType(T),
-            .encodings = encodings,
-            .path_in_schema = path,
-            .codec = codec,
-            .num_values = try safe.castTo(i64, page_result.num_values),
-            .total_uncompressed_size = try safe.castTo(i64, header_bytes.len + page_result.data.len),
-            .total_compressed_size = try safe.castTo(i64, total_bytes_written),
-            .data_page_offset = start_offset,
-            .index_page_offset = null,
-            .dictionary_page_offset = null,
-            .statistics = null,
-        },
-        .file_offset = start_offset,
-        .total_bytes = total_bytes_written,
-    };
-    result.metadata.statistics = stats;
-    return result;
-}
-
-// =============================================================================
 // Unified Optional Column Writers (Phase 11 style)
 // =============================================================================
 
@@ -950,11 +936,12 @@ pub fn writeColumnChunkOptionalWithEncoding(
     max_page_size: ?usize,
     write_page_checksum: bool,
     page_index_builder: ?*page_index_writer.PageIndexBuilder,
+    bounds: ChunkBounds,
 ) ColumnWriteError!ColumnChunkResult {
     // PLAIN encodes a boolean in one bit.
     const value_bits: usize = if (T == bool) 1 else @bitSizeOf(T);
     const values_per_page = if (max_page_size) |mps| @max(1, (mps *| 8) / value_bits) else values.len;
-    return writeFlatChunk(T, allocator, output, path_in_schema, values, comptime typeToPhysicalType(T), 0, is_optional, start_offset, codec, value_encoding, .{ .values = values_per_page }, write_page_checksum, page_index_builder);
+    return writeFlatChunk(T, allocator, output, path_in_schema, values, comptime typeToPhysicalType(T), 0, is_optional, start_offset, codec, value_encoding, .{ .values = values_per_page }, write_page_checksum, page_index_builder, bounds);
 }
 
 /// Write a byte array column chunk with Optional values and a specific encoding.
@@ -976,22 +963,10 @@ pub fn writeColumnChunkByteArrayOptionalWithEncoding(
     max_page_size: ?usize,
     write_page_checksum: bool,
     page_index_builder: ?*page_index_writer.PageIndexBuilder,
+    bounds: ChunkBounds,
 ) ColumnWriteError!ColumnChunkResult {
     const limit: PageLimit = if (max_page_size) |mps| .{ .plain_bytes = mps } else .{ .values = values.len };
-    return writeFlatChunk([]const u8, allocator, output, path_in_schema, values, .byte_array, 0, is_optional, start_offset, codec, value_encoding, limit, write_page_checksum, page_index_builder);
-}
-
-/// Statistics of a flat column's values, including the null count.
-fn flatStatistics(comptime T: type, allocator: std.mem.Allocator, values: []const Optional(T)) ColumnWriteError!?format.Statistics {
-    if (T == []const u8) {
-        var b = statistics.ByteArrayStatisticsBuilder.init(allocator);
-        defer b.deinit();
-        try b.updateOptional(values);
-        return b.build();
-    }
-    var b = statistics.StatisticsBuilder(T){};
-    b.updateOptional(values);
-    return b.build(allocator) catch error.OutOfMemory;
+    return writeFlatChunk([]const u8, allocator, output, path_in_schema, values, .byte_array, 0, is_optional, start_offset, codec, value_encoding, limit, write_page_checksum, page_index_builder, bounds);
 }
 
 fn mapPageWriteError(e: page_writer.PageWriteError) ColumnWriteError {
@@ -1052,9 +1027,9 @@ fn writeFlatChunk(
     limit: PageLimit,
     write_page_checksum: bool,
     page_index_builder: ?*page_index_writer.PageIndexBuilder,
+    bounds: ChunkBounds,
 ) ColumnWriteError!ColumnChunkResult {
-    const stats = try flatStatistics(T, allocator, values);
-    errdefer if (stats) |s| freeStatistics(allocator, s);
+    var chunk_stats: statistics.StatisticsBuilder(T) = .init(bounds.order);
 
     var total_bytes_written: usize = 0;
     var total_uncompressed_written: usize = 0;
@@ -1076,6 +1051,7 @@ fn writeFlatChunk(
         const compressed_data = if (codec != .uncompressed) blk: {
             break :blk compress.compress(allocator, page_result.data, codec) catch |err| switch (err) {
                 error.UnsupportedCompression => return error.UnsupportedCompression,
+                error.OutOfMemory => return error.OutOfMemory,
                 else => return error.CompressionError,
             };
         } else page_result.data;
@@ -1105,7 +1081,7 @@ fn writeFlatChunk(
         output.writeAll(compressed_data) catch return error.WriteError;
 
         const page_bytes = std.math.add(usize, header_bytes.len, compressed_data.len) catch return error.IntegerOverflow;
-        if (page_index_builder) |pib| try recordFlatPage(T, allocator, pib, chunk, start_offset + try safe.castTo(i64, total_bytes_written), page_bytes, try safe.castTo(i64, offset));
+        try recordFlatPage(T, &chunk_stats, chunk, page_index_builder, start_offset + try safe.castTo(i64, total_bytes_written), page_bytes, offset);
 
         total_bytes_written = std.math.add(usize, total_bytes_written, page_bytes) catch return error.IntegerOverflow;
         const uncompressed_page_bytes = std.math.add(usize, header_bytes.len, page_result.data.len) catch return error.IntegerOverflow;
@@ -1114,19 +1090,12 @@ fn writeFlatChunk(
         offset = chunk_end;
     }
 
-    const path = allocator.alloc([]const u8, path_in_schema.len) catch return error.OutOfMemory;
-    var copied: usize = 0;
-    errdefer {
-        for (path[0..copied]) |seg| allocator.free(seg);
-        allocator.free(path);
-    }
-    for (path_in_schema, path) |segment, *dst| {
-        dst.* = allocator.dupe(u8, segment) catch return error.OutOfMemory;
-        copied += 1;
-    }
+    const path = try dupePath(allocator, path_in_schema);
+    errdefer freePath(allocator, path);
 
     // Definition levels, then values.
     const encodings = allocator.dupe(format.Encoding, &.{ .rle, value_encoding }) catch return error.OutOfMemory;
+    errdefer allocator.free(encodings);
 
     return .{
         .metadata = .{
@@ -1140,7 +1109,7 @@ fn writeFlatChunk(
             .data_page_offset = start_offset,
             .index_page_offset = null,
             .dictionary_page_offset = null,
-            .statistics = stats,
+            .statistics = chunk_stats.build(allocator, bounds.max_bound_len) catch return error.OutOfMemory,
         },
         .file_offset = start_offset,
         .total_bytes = total_bytes_written,
@@ -1160,8 +1129,9 @@ pub fn writeColumnChunkOptionalWithPathArray(
     start_offset: i64,
     codec: format.CompressionCodec,
     write_page_checksum: bool,
+    bounds: ChunkBounds,
 ) ColumnWriteError!ColumnChunkResult {
-    return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, null, write_page_checksum, null);
+    return writeColumnChunkOptionalWithEncoding(T, allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, null, write_page_checksum, null, bounds);
 }
 
 /// Write a byte array column chunk with Optional values (unified API).
@@ -1175,8 +1145,9 @@ pub fn writeColumnChunkByteArrayOptionalWithPathArray(
     start_offset: i64,
     codec: format.CompressionCodec,
     write_page_checksum: bool,
+    bounds: ChunkBounds,
 ) ColumnWriteError!ColumnChunkResult {
-    return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, null, write_page_checksum, null);
+    return writeColumnChunkByteArrayOptionalWithEncoding(allocator, output, path_in_schema, values, is_optional, start_offset, codec, .plain, null, write_page_checksum, null, bounds);
 }
 
 // =============================================================================
@@ -1299,6 +1270,7 @@ test "write column chunk with statistics optional i64" {
         4,
         .uncompressed,
         true, // write_page_checksum
+        .{ .order = .int64, .max_bound_len = null },
     );
     defer result.deinit(allocator);
 
@@ -1340,6 +1312,7 @@ test "write column chunk with statistics byte array" {
         4,
         .uncompressed,
         true, // write_page_checksum
+        .{ .order = .bytes, .max_bound_len = null },
     );
     defer result.deinit(allocator);
 
@@ -1359,64 +1332,6 @@ test "write column chunk with statistics byte array" {
     // Verify null_count is 0
     try std.testing.expect(stats.null_count != null);
     try std.testing.expectEqual(@as(i64, 0), stats.null_count.?);
-}
-
-// =============================================================================
-// Delta Encoding Round-Trip Tests
-// =============================================================================
-
-test "write column chunk with delta_binary_packed encoding" {
-    const allocator = std.testing.allocator;
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-
-    const values = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
-    var result = try writeColumnChunkWithEncoding(
-        i32,
-        allocator,
-        &aw.writer,
-        &.{"delta_int_col"},
-        &values,
-        false,
-        4,
-        .uncompressed,
-        .delta_binary_packed,
-        true, // write_page_checksum
-    );
-    defer result.deinit(allocator);
-
-    // Verify metadata
-    try std.testing.expectEqual(format.PhysicalType.int32, result.metadata.type_);
-    try std.testing.expectEqual(@as(i64, 10), result.metadata.num_values);
-    try std.testing.expectEqual(format.Encoding.delta_binary_packed, result.metadata.encodings[1]);
-}
-
-test "write column chunk with byte_stream_split encoding" {
-    const allocator = std.testing.allocator;
-
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-
-    const values = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0 };
-    var result = try writeColumnChunkWithEncoding(
-        f32,
-        allocator,
-        &aw.writer,
-        &.{"float_col"},
-        &values,
-        false,
-        4,
-        .uncompressed,
-        .byte_stream_split,
-        true, // write_page_checksum
-    );
-    defer result.deinit(allocator);
-
-    // Verify metadata
-    try std.testing.expectEqual(format.PhysicalType.float, result.metadata.type_);
-    try std.testing.expectEqual(@as(i64, 5), result.metadata.num_values);
-    try std.testing.expectEqual(format.Encoding.byte_stream_split, result.metadata.encodings[1]);
 }
 
 test "write nullable byte array column tracks null_count in statistics" {
@@ -1441,6 +1356,7 @@ test "write nullable byte array column tracks null_count in statistics" {
         4,
         .uncompressed,
         false,
+        .{ .order = .bytes, .max_bound_len = null },
     );
     defer result.deinit(allocator);
 
@@ -1477,6 +1393,7 @@ test "compressed column tracks uncompressed vs compressed sizes separately" {
         4,
         .snappy,
         false,
+        .{ .order = .int32, .max_bound_len = null },
     );
     defer result.deinit(allocator);
 
@@ -1501,9 +1418,9 @@ test "byte array pages end once their values reach max_page_size bytes in PLAIN 
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
-    var pib = page_index_writer.PageIndexBuilder.init(allocator, .byte_array, true);
+    var pib = page_index_writer.PageIndexBuilder.init(allocator, .bytes);
     defer pib.deinit();
-    var result = try writeColumnChunkByteArrayOptionalWithEncoding(allocator, &aw.writer, &.{"s"}, &values, true, 4, .uncompressed, .plain, 200, false, &pib);
+    var result = try writeColumnChunkByteArrayOptionalWithEncoding(allocator, &aw.writer, &.{"s"}, &values, true, 4, .uncompressed, .plain, 200, false, &pib, .{ .order = .bytes, .max_bound_len = null });
     defer result.deinit(allocator);
 
     // A page takes values until they reach 200 bytes: 20 short values twice, 2 long values

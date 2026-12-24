@@ -921,6 +921,9 @@ int zp_row_writer_set_column_codec(zp_row_writer_t handle,
  * Set the maximum number of rows per row group.
  * When reached, rows are automatically flushed as a new row group.
  * Can be called at any time before close.
+ * An error of such a flush is not returned by the add_row that reached the
+ * limit: that row was added. A later add_row, flush or close tries the flush
+ * again and returns the error.
  */
 int zp_row_writer_set_row_group_size(zp_row_writer_t handle,
                                      int64_t max_rows);
@@ -1046,6 +1049,8 @@ int zp_row_writer_end_map(zp_row_writer_t handle, int col_index);
 /**
  * Commit the current row to the buffer. Unset columns default to null.
  * Must be called after begin().
+ * An error means that the row was not added and stays current, so the call can
+ * be repeated.
  */
 int zp_row_writer_add_row(zp_row_writer_t handle);
 

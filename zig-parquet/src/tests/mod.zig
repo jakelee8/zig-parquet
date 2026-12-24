@@ -44,4 +44,7 @@ test {
     _ = @import("malformed_input_test.zig");
     _ = @import("codec_edge_test.zig");
     _ = @import("unsigned_test.zig");
+    _ = @import("writer_shape_test.zig");
+    _ = @import("filter_order_test.zig");
+    _ = @import("writer_atomic_test.zig");
 }

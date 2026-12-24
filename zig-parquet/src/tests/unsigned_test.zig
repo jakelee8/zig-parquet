@@ -1,5 +1,5 @@
 //! Unsigned integers and timestamps through the Arrow path, and the bounds that files hold for
-//! columns whose order differs from that of their physical type.
+//! unsigned and float columns.
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
@@ -100,13 +100,19 @@ fn expectUnsignedFile(file: []const u8) !void {
     for (reader.metadata.schema) |element| if (element.type_) |t| {
         try std.testing.expectEqualDeep(if (t == .int32) u32_type else u64_type, element.logical_type.?);
     };
-    // Signed bounds of these values would be [maximum - 1, 5]: every reader would skip row 0
-    // or row 1.
+    // The bounds are in the unsigned order, which the deprecated fields do not have.
     for (reader.metadata.row_groups[0].columns) |chunk| {
-        const stats = chunk.meta_data.?.statistics.?;
-        try std.testing.expectEqual(null, stats.min_value);
-        try std.testing.expectEqual(null, stats.max_value);
-        try std.testing.expectEqual(null, chunk.column_index_offset);
+        const meta = chunk.meta_data.?;
+        const stats = meta.statistics.?;
+        const min, const max = if (meta.type_ == .int32)
+            .{ "\x05\x00\x00\x00", "\xfe\xff\xff\xff" }
+        else
+            .{ "\x06\x00\x00\x00\x00\x00\x00\x00", "\xfe\xff\xff\xff\xff\xff\xff\xff" };
+        try std.testing.expectEqualSlices(u8, min, stats.min_value.?);
+        try std.testing.expectEqualSlices(u8, max, stats.max_value.?);
+        try std.testing.expectEqual(null, stats.min);
+        try std.testing.expectEqual(null, stats.max);
+        try std.testing.expect(chunk.column_index_offset != null);
         try std.testing.expect(chunk.offset_index_offset != null);
     }
 }

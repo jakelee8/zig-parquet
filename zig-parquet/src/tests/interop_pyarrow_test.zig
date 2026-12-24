@@ -777,3 +777,71 @@ test "PyArrow interop: write nested" {
 
     try dw.close();
 }
+
+test "PyArrow interop: write bounds" {
+    const allocator = std.testing.allocator;
+
+    try ensureOutputDir();
+
+    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/bounds.parquet", .{});
+    defer file.close(io);
+
+    const columns = [_]parquet.ColumnDef{
+        parquet.ColumnDef.uint32("u32_col", false),
+        parquet.ColumnDef.uint64("u64_col", false),
+        parquet.ColumnDef.decimal("dec_col", 25, 0, false),
+        parquet.ColumnDef.float16("f16_col", false),
+    };
+
+    var writer = try parquet.writeToFile(allocator, file, io, &columns);
+    defer writer.deinit();
+    writer.max_page_size = 16;
+    writer.write_page_index = true;
+
+    // Unsigned values on both sides of the sign bit.
+    try writer.writeColumn(i32, 0, &.{ 1, 5, -2, 2, 10, 11, @bitCast(@as(u32, 3_000_000_000)), 13 });
+    try writer.writeColumn(i64, 1, &.{ 1, 5, -2, 2, 10, 11, std.math.minInt(i64), 13 });
+
+    const decimals = [_]i88{ -5, 3, 7, -9, 100, -100, 0, 42 };
+    var decimal_bytes: [decimals.len][11]u8 = undefined;
+    var decimal_values: [decimals.len][]const u8 = undefined;
+    for (decimals, &decimal_bytes, &decimal_values) |value, *bytes, *slice| {
+        std.mem.writeInt(i88, bytes, value, .big);
+        slice.* = bytes;
+    }
+    try writer.writeColumnFixedByteArray(2, &decimal_values);
+
+    const halves = [_]f16{ 1, -2, 0.5, -0.0, 3, -100, 2, 100 };
+    var half_bytes: [halves.len][2]u8 = undefined;
+    var half_values: [halves.len][]const u8 = undefined;
+    for (halves, &half_bytes, &half_values) |value, *bytes, *slice| {
+        std.mem.writeInt(u16, bytes, @bitCast(value), .little);
+        slice.* = bytes;
+    }
+    try writer.writeColumnFixedByteArray(3, &half_values);
+
+    try writer.close();
+}
+
+test "PyArrow interop: unused bytes between column chunks" {
+    const allocator = std.testing.allocator;
+
+    try ensureOutputDir();
+
+    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/unused_bytes.parquet", .{});
+    defer file.close(io);
+
+    var writer = try parquet.writeToFile(allocator, file, io, &.{
+        .{ .name = "fixed_col", .type_ = .fixed_len_byte_array, .type_length = 4 },
+        .{ .name = "int_col", .type_ = .int32 },
+    });
+    defer writer.deinit();
+    writer.max_page_size = 4; // one value per page
+    writer.write_page_index = true;
+
+    // Two pages reach the file before the third value is refused.
+    try std.testing.expectError(error.InvalidFixedLength, writer.writeColumnFixedByteArray(0, &.{ "aaaa", "bbbb", "cc" }));
+    try writer.writeColumnFixedByteArray(0, &.{ "xxxx", "yyyy", "zzzz" });
+    try writer.writeColumn(i32, 1, &.{ 1, 2, 3 });
+    try writer.close();
+}

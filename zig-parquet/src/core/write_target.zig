@@ -43,9 +43,17 @@ pub const WriteTarget = struct {
 /// forwards every write through `WriteTarget.write()`. This lets the column
 /// writer pipeline (which requires `*std.Io.Writer`) work with any external
 /// `WriteTarget` implementation (callbacks, custom sinks, etc.).
+///
+/// It is the only place that knows the offset in the output: the writers send all their
+/// output through it and take their offsets from `position`.
 pub const WriteTargetWriter = struct {
     target: WriteTarget,
     io_writer: std.Io.Writer,
+    /// The number of bytes the target has taken.
+    position: i64 = 0,
+    /// The error of a refused write or close. The target may have taken part of the data, so
+    /// the position is unknown, and every later write and close returns this error.
+    failure: ?WriteError = null,
 
     const io_vtable: std.Io.Writer.VTable = .{
         .drain = drain,
@@ -67,19 +75,38 @@ pub const WriteTargetWriter = struct {
         return &self.io_writer;
     }
 
+    /// Writes `data` to the target.
+    pub fn write(self: *WriteTargetWriter, data: []const u8) WriteError!void {
+        if (self.failure) |e| return e;
+        self.target.write(data) catch |e| return self.fail(e);
+        self.position = std.math.add(i64, self.position, std.math.cast(i64, data.len) orelse return self.fail(error.IntegerOverflow)) catch
+            return self.fail(error.IntegerOverflow);
+    }
+
+    /// Closes the target.
+    pub fn close(self: *WriteTargetWriter) WriteError!void {
+        if (self.failure) |e| return e;
+        self.target.close() catch |e| return self.fail(e);
+    }
+
+    fn fail(self: *WriteTargetWriter, e: WriteError) WriteError {
+        self.failure = e;
+        return e;
+    }
+
     /// Flush is a no-op — WriteTarget.write() is unbuffered (no partial writes).
     pub fn flush(_: *WriteTargetWriter) WriteError!void {}
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *WriteTargetWriter = @fieldParentPtr("io_writer", w);
+        const self: *WriteTargetWriter = @alignCast(@fieldParentPtr("io_writer", w));
         var total: usize = 0;
         for (data[0 .. data.len - 1]) |bytes| {
-            self.target.write(bytes) catch return error.WriteFailed;
+            self.write(bytes) catch return error.WriteFailed;
             total += bytes.len;
         }
         const pattern = data[data.len - 1];
         for (0..splat) |_| {
-            self.target.write(pattern) catch return error.WriteFailed;
+            self.write(pattern) catch return error.WriteFailed;
             total += pattern.len;
         }
         return total;

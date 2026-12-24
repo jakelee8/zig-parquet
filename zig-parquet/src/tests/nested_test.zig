@@ -8,10 +8,31 @@ const io = std.testing.io;
 const schema_mod = @import("../core/schema.zig");
 const value_mod = @import("../core/value.zig");
 const nested_mod = @import("../core/nested.zig");
+const format = @import("../core/format.zig");
+const leaf_table = @import("../core/leaf_table.zig");
+const Writer = @import("../core/writer.zig").Writer;
 
 const SchemaNode = schema_mod.SchemaNode;
 const Value = value_mod.Value;
-const FlatColumnSlice = nested_mod.FlatColumnSlice;
+
+/// The split column of a top-level column of `node`, allocated in `arena`.
+fn splitColumn(arena: std.mem.Allocator, node: *const SchemaNode) !nested_mod.SplitColumn {
+    const elements = try arena.alloc(format.SchemaElement, 1 + Writer.countSchemaElements(node));
+    elements[0] = .{ .name = "schema", .num_children = 1 };
+    _ = try Writer.generateSchemaFromNodeStatic(elements, 1, "c", node, .required);
+    const leaves = (try leaf_table.build(arena, elements))[0];
+    const infos = try arena.alloc(format.ColumnInfo, leaves.len);
+    for (infos, leaves) |*info, leaf| info.* = leaf.info;
+    return nested_mod.SplitColumn.init(arena, node, infos);
+}
+
+/// The split column of one row, `value`.
+fn splitRow(arena: std.mem.Allocator, node: *const SchemaNode, value: Value) !nested_mod.SplitColumn {
+    var column = try splitColumn(arena, node);
+    try column.stage(arena, value);
+    column.commit();
+    return column;
+}
 
 // =============================================================================
 // SchemaNode Tests
@@ -133,11 +154,12 @@ test "Value map with list values" {
 }
 
 // =============================================================================
-// Flatten/Assemble Round-trip Tests
+// Splitting rows into leaf columns
 // =============================================================================
 
-test "flatten and assemble list of int" {
-    const allocator = std.testing.allocator;
+test "split list of int" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
 
     const element = SchemaNode{ .int32 = .{} };
     const schema = SchemaNode{ .list = &element };
@@ -149,22 +171,17 @@ test "flatten and assemble list of int" {
     };
     const value = Value{ .list_val = &items };
 
-    var columns = try nested_mod.flattenValue(allocator, &schema, value);
-    defer columns.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), columns.columns.items.len);
-    const col = &columns.columns.items[0];
-    try std.testing.expectEqual(@as(usize, 3), col.values.items.len);
-
-    // Check levels
-    try std.testing.expectEqual(@as(u32, 1), col.def_levels.items[0]); // list present
-    try std.testing.expectEqual(@as(u32, 0), col.rep_levels.items[0]); // first element
-    try std.testing.expectEqual(@as(u32, 1), col.rep_levels.items[1]); // continuation
-    try std.testing.expectEqual(@as(u32, 1), col.rep_levels.items[2]); // continuation
+    var column = try splitRow(arena.allocator(), &schema, value);
+    try std.testing.expectEqual(1, column.leaves.len);
+    const got = column.leaves[0].committed(.int32);
+    try std.testing.expectEqualSlices(i32, &.{ 10, 20, 30 }, got.values);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 1, 1 }, got.def); // list present
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 1 }, got.rep);
 }
 
-test "flatten struct with two fields" {
-    const allocator = std.testing.allocator;
+test "split struct with two fields" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
 
     const id_node = SchemaNode{ .int64 = .{} };
     const score_node = SchemaNode{ .double = .{} };
@@ -181,16 +198,18 @@ test "flatten struct with two fields" {
     };
     const value = Value{ .struct_val = &fields };
 
-    var columns = try nested_mod.flattenValue(allocator, &schema, value);
-    defer columns.deinit();
-
-    try std.testing.expectEqual(@as(usize, 2), columns.columns.items.len);
-    try std.testing.expectEqual(@as(i64, 100), columns.columns.items[0].values.items[0].asInt64().?);
-    try std.testing.expectEqual(@as(f64, 95.5), columns.columns.items[1].values.items[0].asDouble().?);
+    var column = try splitRow(arena.allocator(), &schema, value);
+    try std.testing.expectEqual(2, column.leaves.len);
+    try std.testing.expectEqualSlices(i64, &.{100}, column.leaves[0].committed(.int64).values);
+    try std.testing.expectEqualSlices(f64, &.{95.5}, column.leaves[1].committed(.double).values);
+    for ([_][]const u32{ column.leaves[0].committed(.int64).def, column.leaves[1].committed(.double).def }) |def| {
+        try std.testing.expectEqualSlices(u32, &.{0}, def); // required all the way
+    }
 }
 
-test "flatten and assemble simple map" {
-    const allocator = std.testing.allocator;
+test "split simple map" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
 
     const key_node = SchemaNode{ .byte_array = .{} };
     const value_node = SchemaNode{ .int32 = .{} };
@@ -203,45 +222,42 @@ test "flatten and assemble simple map" {
     };
     const value = Value{ .map_val = &entries };
 
-    var columns = try nested_mod.flattenValue(allocator, &schema, value);
-    defer columns.deinit();
-
+    var column = try splitRow(arena.allocator(), &schema, value);
     // Map has 2 leaf columns: key and value
-    try std.testing.expectEqual(@as(usize, 2), columns.columns.items.len);
-
-    // Key column
-    const key_col = &columns.columns.items[0];
-    try std.testing.expectEqual(@as(usize, 2), key_col.values.items.len);
-    try std.testing.expectEqualStrings("x", key_col.values.items[0].asBytes().?);
-    try std.testing.expectEqualStrings("y", key_col.values.items[1].asBytes().?);
-
-    // Value column
-    const val_col = &columns.columns.items[1];
-    try std.testing.expectEqual(@as(usize, 2), val_col.values.items.len);
-    try std.testing.expectEqual(@as(i32, 1), val_col.values.items[0].asInt32().?);
-    try std.testing.expectEqual(@as(i32, 2), val_col.values.items[1].asInt32().?);
+    try std.testing.expectEqual(2, column.leaves.len);
+    const keys = column.leaves[0].committed(.byte_array).values;
+    try std.testing.expectEqual(2, keys.len);
+    try std.testing.expectEqualStrings("x", keys[0]);
+    try std.testing.expectEqualStrings("y", keys[1]);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2 }, column.leaves[1].committed(.int32).values);
+    // The optional map and its entries give the key 2 levels; the value, which the footer
+    // makes OPTIONAL, 3.
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2 }, column.leaves[0].committed(.byte_array).def);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 3 }, column.leaves[1].committed(.int32).def);
+    for ([_][]const u32{ column.leaves[0].committed(.byte_array).rep, column.leaves[1].committed(.int32).rep }) |rep| {
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, rep);
+    }
 }
 
-test "flatten null values" {
-    const allocator = std.testing.allocator;
+test "split null values" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
 
     const int_node = SchemaNode{ .int32 = .{} };
     const schema = SchemaNode{ .optional = &int_node };
 
     const value = Value{ .null_val = {} };
 
-    var columns = try nested_mod.flattenValue(allocator, &schema, value);
-    defer columns.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), columns.columns.items.len);
-    const col = &columns.columns.items[0];
-    try std.testing.expectEqual(@as(usize, 1), col.values.items.len);
-    try std.testing.expect(col.values.items[0].isNull());
-    try std.testing.expectEqual(@as(u32, 0), col.def_levels.items[0]); // null at def=0
+    var column = try splitRow(arena.allocator(), &schema, value);
+    try std.testing.expectEqual(1, column.leaves.len);
+    const got = column.leaves[0].committed(.int32);
+    try std.testing.expectEqual(0, got.values.len);
+    try std.testing.expectEqualSlices(u32, &.{0}, got.def); // null at def=0
 }
 
-test "flatten empty list" {
-    const allocator = std.testing.allocator;
+test "split empty list" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
 
     const element = SchemaNode{ .int32 = .{} };
     const schema = SchemaNode{ .list = &element };
@@ -249,228 +265,12 @@ test "flatten empty list" {
     const empty_items = [_]Value{};
     const value = Value{ .list_val = &empty_items };
 
-    var columns = try nested_mod.flattenValue(allocator, &schema, value);
-    defer columns.deinit();
-
-    try std.testing.expectEqual(@as(usize, 1), columns.columns.items.len);
-    const col = &columns.columns.items[0];
+    var column = try splitRow(arena.allocator(), &schema, value);
+    try std.testing.expectEqual(1, column.leaves.len);
+    const got = column.leaves[0].committed(.int32);
     // Empty list: marker at def=0 (repeated group has no instances)
-    try std.testing.expectEqual(@as(usize, 1), col.values.items.len);
-    try std.testing.expectEqual(@as(u32, 0), col.def_levels.items[0]);
-}
-
-// =============================================================================
-// assembleValues unit tests (multi-row assembly from flat columns)
-// =============================================================================
-
-test "assembleValues: multi-row list<int32> flatten-assemble roundtrip" {
-    const allocator = std.testing.allocator;
-
-    const element = SchemaNode{ .int32 = .{} };
-    const schema = SchemaNode{ .list = &element };
-
-    // Flatten 3 rows: [10,20], [30], []
-    const r1 = [_]Value{ .{ .int32_val = 10 }, .{ .int32_val = 20 } };
-    const r2 = [_]Value{.{ .int32_val = 30 }};
-    const r3 = [_]Value{};
-    const values = [_]Value{
-        .{ .list_val = &r1 },
-        .{ .list_val = &r2 },
-        .{ .list_val = &r3 },
-    };
-
-    // Flatten all 3 rows into a single set of columns
-    var all_columns = nested_mod.FlatColumns.init(allocator);
-    defer all_columns.deinit();
-
-    for (&values) |v| {
-        var flat = try nested_mod.flattenValue(allocator, &schema, v);
-        defer flat.deinit();
-        if (all_columns.columns.items.len == 0) {
-            for (flat.columns.items) |col| {
-                const new_col = try all_columns.addColumn();
-                for (col.values.items) |val| try new_col.values.append(allocator, val);
-                for (col.def_levels.items) |d| try new_col.def_levels.append(allocator, d);
-                for (col.rep_levels.items) |r| try new_col.rep_levels.append(allocator, r);
-            }
-        } else {
-            for (flat.columns.items, 0..) |col, ci| {
-                for (col.values.items) |val| try all_columns.columns.items[ci].values.append(allocator, val);
-                for (col.def_levels.items) |d| try all_columns.columns.items[ci].def_levels.append(allocator, d);
-                for (col.rep_levels.items) |r| try all_columns.columns.items[ci].rep_levels.append(allocator, r);
-            }
-        }
-    }
-
-    // Assemble back
-    var slices: [1]FlatColumnSlice = undefined;
-    for (all_columns.columns.items, 0..) |*col, i| {
-        slices[i] = .{
-            .values = col.values.items,
-            .def_levels = col.def_levels.items,
-            .rep_levels = col.rep_levels.items,
-        };
-    }
-
-    const assembled = try nested_mod.assembleValues(allocator, &schema, &slices, 3);
-    defer {
-        for (assembled) |v| v.deinit(allocator);
-        allocator.free(assembled);
-    }
-
-    try std.testing.expectEqual(@as(usize, 3), assembled.len);
-
-    // Row 0: [10, 20]
-    const list0 = assembled[0].asList().?;
-    try std.testing.expectEqual(@as(usize, 2), list0.len);
-    try std.testing.expectEqual(@as(?i32, 10), list0[0].asInt32());
-    try std.testing.expectEqual(@as(?i32, 20), list0[1].asInt32());
-
-    // Row 1: [30]
-    const list1 = assembled[1].asList().?;
-    try std.testing.expectEqual(@as(usize, 1), list1.len);
-    try std.testing.expectEqual(@as(?i32, 30), list1[0].asInt32());
-
-    // Row 2: empty list []
-    const list2 = assembled[2].asList().?;
-    try std.testing.expectEqual(@as(usize, 0), list2.len);
-}
-
-test "assembleValues: multi-row struct flatten-assemble roundtrip" {
-    const allocator = std.testing.allocator;
-
-    const id_node = SchemaNode{ .int32 = .{} };
-    const score_node = SchemaNode{ .double = .{} };
-    const schema = SchemaNode{ .struct_ = .{
-        .fields = &[_]SchemaNode.Field{
-            .{ .name = "id", .node = &id_node },
-            .{ .name = "score", .node = &score_node },
-        },
-    } };
-
-    const f1 = [_]Value.FieldValue{ .{ .name = "id", .value = .{ .int32_val = 1 } }, .{ .name = "score", .value = .{ .double_val = 95.5 } } };
-    const f2 = [_]Value.FieldValue{ .{ .name = "id", .value = .{ .int32_val = 2 } }, .{ .name = "score", .value = .{ .double_val = 88.0 } } };
-    const values = [_]Value{
-        .{ .struct_val = &f1 },
-        .{ .struct_val = &f2 },
-    };
-
-    var all_columns = nested_mod.FlatColumns.init(allocator);
-    defer all_columns.deinit();
-
-    for (&values) |v| {
-        var flat = try nested_mod.flattenValue(allocator, &schema, v);
-        defer flat.deinit();
-        if (all_columns.columns.items.len == 0) {
-            for (flat.columns.items) |col| {
-                const new_col = try all_columns.addColumn();
-                for (col.values.items) |val| try new_col.values.append(allocator, val);
-                for (col.def_levels.items) |d| try new_col.def_levels.append(allocator, d);
-                for (col.rep_levels.items) |r| try new_col.rep_levels.append(allocator, r);
-            }
-        } else {
-            for (flat.columns.items, 0..) |col, ci| {
-                for (col.values.items) |val| try all_columns.columns.items[ci].values.append(allocator, val);
-                for (col.def_levels.items) |d| try all_columns.columns.items[ci].def_levels.append(allocator, d);
-                for (col.rep_levels.items) |r| try all_columns.columns.items[ci].rep_levels.append(allocator, r);
-            }
-        }
-    }
-
-    var slices: [2]FlatColumnSlice = undefined;
-    for (all_columns.columns.items, 0..) |*col, i| {
-        slices[i] = .{
-            .values = col.values.items,
-            .def_levels = col.def_levels.items,
-            .rep_levels = col.rep_levels.items,
-        };
-    }
-
-    const assembled = try nested_mod.assembleValues(allocator, &schema, &slices, 2);
-    defer {
-        for (assembled) |v| v.deinit(allocator);
-        allocator.free(assembled);
-    }
-
-    try std.testing.expectEqual(@as(usize, 2), assembled.len);
-    try std.testing.expectEqual(@as(?i32, 1), assembled[0].getField("id").?.asInt32());
-    try std.testing.expectEqual(@as(?f64, 95.5), assembled[0].getField("score").?.asDouble());
-    try std.testing.expectEqual(@as(?i32, 2), assembled[1].getField("id").?.asInt32());
-    try std.testing.expectEqual(@as(?f64, 88.0), assembled[1].getField("score").?.asDouble());
-}
-
-test "assembleValues: multi-row map<bytes,int32> flatten-assemble roundtrip" {
-    const allocator = std.testing.allocator;
-
-    const key_node = SchemaNode{ .byte_array = .{} };
-    const val_node = SchemaNode{ .int32 = .{} };
-    const bare_map = SchemaNode{ .map = .{ .key = &key_node, .value = &val_node } };
-    const schema = SchemaNode{ .optional = &bare_map };
-
-    const e1 = [_]Value.MapEntryValue{
-        .{ .key = .{ .bytes_val = "x" }, .value = .{ .int32_val = 1 } },
-        .{ .key = .{ .bytes_val = "y" }, .value = .{ .int32_val = 2 } },
-    };
-    const e2 = [_]Value.MapEntryValue{
-        .{ .key = .{ .bytes_val = "z" }, .value = .{ .int32_val = 3 } },
-    };
-    const values = [_]Value{
-        .{ .map_val = &e1 },
-        .{ .map_val = &e2 },
-    };
-
-    var all_columns = nested_mod.FlatColumns.init(allocator);
-    defer all_columns.deinit();
-
-    for (&values) |v| {
-        var flat = try nested_mod.flattenValue(allocator, &schema, v);
-        defer flat.deinit();
-        if (all_columns.columns.items.len == 0) {
-            for (flat.columns.items) |col| {
-                const new_col = try all_columns.addColumn();
-                for (col.values.items) |val| try new_col.values.append(allocator, val);
-                for (col.def_levels.items) |d| try new_col.def_levels.append(allocator, d);
-                for (col.rep_levels.items) |r| try new_col.rep_levels.append(allocator, r);
-            }
-        } else {
-            for (flat.columns.items, 0..) |col, ci| {
-                for (col.values.items) |val| try all_columns.columns.items[ci].values.append(allocator, val);
-                for (col.def_levels.items) |d| try all_columns.columns.items[ci].def_levels.append(allocator, d);
-                for (col.rep_levels.items) |r| try all_columns.columns.items[ci].rep_levels.append(allocator, r);
-            }
-        }
-    }
-
-    var slices: [2]FlatColumnSlice = undefined;
-    for (all_columns.columns.items, 0..) |*col, i| {
-        slices[i] = .{
-            .values = col.values.items,
-            .def_levels = col.def_levels.items,
-            .rep_levels = col.rep_levels.items,
-        };
-    }
-
-    const assembled = try nested_mod.assembleValues(allocator, &schema, &slices, 2);
-    defer {
-        for (assembled) |v| v.deinit(allocator);
-        allocator.free(assembled);
-    }
-
-    try std.testing.expectEqual(@as(usize, 2), assembled.len);
-
-    // Row 0: {"x":1, "y":2}
-    const map0 = assembled[0].asMap().?;
-    try std.testing.expectEqual(@as(usize, 2), map0.len);
-    try std.testing.expectEqualStrings("x", map0[0].key.asBytes().?);
-    try std.testing.expectEqual(@as(?i32, 1), map0[0].value.asInt32());
-    try std.testing.expectEqualStrings("y", map0[1].key.asBytes().?);
-    try std.testing.expectEqual(@as(?i32, 2), map0[1].value.asInt32());
-
-    // Row 1: {"z":3}
-    const map1 = assembled[1].asMap().?;
-    try std.testing.expectEqual(@as(usize, 1), map1.len);
-    try std.testing.expectEqualStrings("z", map1[0].key.asBytes().?);
-    try std.testing.expectEqual(@as(?i32, 3), map1[0].value.asInt32());
+    try std.testing.expectEqual(0, got.values.len);
+    try std.testing.expectEqualSlices(u32, &.{0}, got.def);
 }
 
 // =============================================================================
@@ -859,44 +659,45 @@ test "map level computation" {
     const bare_map = SchemaNode{ .map = .{ .key = &key_node, .value = &value_node } };
     const map_node = SchemaNode{ .optional = &bare_map };
 
-    const leaf_levels = try map_node.computeLeafLevels(allocator);
-    defer allocator.free(leaf_levels);
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
 
-    try std.testing.expectEqual(@as(usize, 2), leaf_levels.len);
+    // Test splitting a non-null map
+    var column = try splitColumn(arena.allocator(), &map_node);
+    var elements: [5]format.SchemaElement = undefined;
+    elements[0] = .{ .name = "schema", .num_children = 1 };
+    const end = try Writer.generateSchemaFromNodeStatic(&elements, 1, "m", &map_node, .required);
+    const leaves = (try leaf_table.build(arena.allocator(), elements[0..end]))[0];
+
+    try std.testing.expectEqual(@as(usize, 2), leaves.len);
 
     // Key: optional(+1) + key_value(+1) = max_def=2, max_rep=1
-    try std.testing.expectEqual(@as(u8, 2), leaf_levels[0].max_def);
-    try std.testing.expectEqual(@as(u8, 1), leaf_levels[0].max_rep);
+    try std.testing.expectEqual(2, leaves[0].info.max_def_level);
+    try std.testing.expectEqual(1, leaves[0].info.max_rep_level);
 
     // Value: optional(+1) + key_value(+1) + value_optional(+1) = max_def=3, max_rep=1
-    try std.testing.expectEqual(@as(u8, 3), leaf_levels[1].max_def);
-    try std.testing.expectEqual(@as(u8, 1), leaf_levels[1].max_rep);
+    try std.testing.expectEqual(3, leaves[1].info.max_def_level);
+    try std.testing.expectEqual(1, leaves[1].info.max_rep_level);
 
-    // Test flattening a non-null map
     const entries = [_]Value.MapEntryValue{
         .{ .key = .{ .int32_val = 1 }, .value = .{ .int64_val = 100 } },
         .{ .key = .{ .int32_val = 2 }, .value = .{ .int64_val = 200 } },
     };
-    const map_value = Value{ .map_val = &entries };
-
-    var flat = try nested_mod.flattenValue(allocator, &map_node, map_value);
-    defer flat.deinit();
-
-    try std.testing.expectEqual(@as(usize, 2), flat.columns.items.len);
+    try column.stage(arena.allocator(), .{ .map_val = &entries });
+    column.commit();
+    try std.testing.expectEqual(2, column.leaves.len);
 
     // Key column: def=2 (optional present + key_value present), rep=0 then 1
-    try std.testing.expectEqual(@as(usize, 2), flat.columns.items[0].values.items.len);
-    try std.testing.expectEqual(@as(u32, 2), flat.columns.items[0].def_levels.items[0]);
-    try std.testing.expectEqual(@as(u32, 2), flat.columns.items[0].def_levels.items[1]);
-    try std.testing.expectEqual(@as(u32, 0), flat.columns.items[0].rep_levels.items[0]);
-    try std.testing.expectEqual(@as(u32, 1), flat.columns.items[0].rep_levels.items[1]);
+    const keys = column.leaves[0].committed(.int32);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 2 }, keys.values);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 2 }, keys.def);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, keys.rep);
 
     // Value column: def=3 (optional + key_value + value_optional), rep=0 then 1
-    try std.testing.expectEqual(@as(usize, 2), flat.columns.items[1].values.items.len);
-    try std.testing.expectEqual(@as(u32, 3), flat.columns.items[1].def_levels.items[0]);
-    try std.testing.expectEqual(@as(u32, 3), flat.columns.items[1].def_levels.items[1]);
-    try std.testing.expectEqual(@as(u32, 0), flat.columns.items[1].rep_levels.items[0]);
-    try std.testing.expectEqual(@as(u32, 1), flat.columns.items[1].rep_levels.items[1]);
+    const values = column.leaves[1].committed(.int64);
+    try std.testing.expectEqualSlices(i64, &.{ 100, 200 }, values.values);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 3 }, values.def);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, values.rep);
 }
 
 test "parquet round-trip: map<string, i32>" {

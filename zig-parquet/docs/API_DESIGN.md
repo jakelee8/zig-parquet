@@ -102,7 +102,7 @@ Option 1 is lower-risk because it doesn't change the column writer internals. `W
 The writer emits data incrementally, not buffered-then-flushed:
 
 - Column data is written immediately through `*std.Io.Writer` as each column chunk is encoded.
-- `current_offset` tracks the byte position for footer metadata.
+- `WriteTargetWriter.position` counts the bytes the target took, and gives every offset in the footer metadata.
 - The footer (serialized Thrift `FileMetaData` + 4-byte length + `PAR1` magic) is written at `close()`.
 - Footer metadata references column chunks by their recorded byte offsets.
 

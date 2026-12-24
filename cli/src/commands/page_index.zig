@@ -34,6 +34,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     const schema = reader.getSchema();
     const col_names = cat.getTopLevelColumnNames(allocator, schema) catch &.{};
     defer allocator.free(col_names);
+    const leaves = try parquet.format.leafColumns(allocator, schema);
+    defer allocator.free(leaves);
 
     var pir = parquet.PageIndexReader.init(allocator, reader.getSource());
 
@@ -67,7 +69,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
             total_indexed += 1;
             total_pages += oi.page_locations.len;
 
-            const meta = chunk.meta_data orelse continue;
+            if (chunk.meta_data == null) continue;
             const rg_num_rows = rg.num_rows;
 
             const boundary_str = if (ci_holder) |ci| boundaryOrderString(ci.boundary_order) else "n/a";
@@ -92,9 +94,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
                         try stdout.writeAll(" min=<missing> max=<missing>");
                     } else {
                         try stdout.writeAll(" min=");
-                        try helpers.printStatValue(stdout, ci.min_values[i], meta.type_);
+                        const element = if (col_idx < leaves.len) leaves[col_idx].element else null;
+                        try helpers.printStatValue(stdout, ci.min_values[i], element);
                         try stdout.writeAll(" max=");
-                        try helpers.printStatValue(stdout, ci.max_values[i], meta.type_);
+                        try helpers.printStatValue(stdout, ci.max_values[i], element);
                     }
                     if (ci.null_counts) |ncs| {
                         if (i < ncs.len) try stdout.print(" nulls={d}", .{ncs[i]});

@@ -28,6 +28,7 @@
 const std = @import("std");
 const format = @import("format.zig");
 const column_writer = @import("column_writer.zig");
+const values_writer = @import("column_write_values.zig");
 const thrift = @import("thrift/mod.zig");
 const types = @import("types.zig");
 const nested_mod = @import("nested.zig");
@@ -38,6 +39,9 @@ const value_mod = @import("value.zig");
 const core_writer = @import("writer.zig");
 const parquet_reader = @import("parquet_reader.zig");
 const page_index_writer = @import("page_index_writer.zig");
+const leaf_table = @import("leaf_table.zig");
+
+const WrittenChunk = column_writer.WrittenChunk;
 
 const WriteTarget = write_target.WriteTarget;
 const WriteTargetWriter = write_target.WriteTargetWriter;
@@ -151,70 +155,86 @@ const PendingColumn = struct {
     schema_node: ?*const SchemaNode = null,
 };
 
-/// Per-column builder state for constructing nested values.
-/// Uses a stack to handle arbitrarily deep nesting (list-of-struct-of-list...).
-pub const ValueBuilder = struct {
-    pub const FrameKind = enum { list, struct_, map, map_entry };
+/// The value of one column in the current row.
+const Cell = union(enum) {
+    unset,
+    set: Value,
+    /// The open lists, structs, maps and map entries of a nested value, outermost first.
+    /// Never empty. The frames live in the byte arena.
+    building: std.ArrayList(Frame),
+};
 
-    pub const Frame = struct {
-        kind: FrameKind,
-        items: std.ArrayListUnmanaged(Value) = .empty,
-        map_entries: std.ArrayListUnmanaged(Value.MapEntryValue) = .empty,
-        struct_fields: std.ArrayListUnmanaged(Value.FieldValue) = .empty,
-        entry_key: ?Value = null,
+/// A value that the builders have opened and not ended.
+const Frame = union(enum) {
+    list: std.ArrayList(Value),
+    struct_: std.ArrayList(Value.FieldValue),
+    map: std.ArrayList(Value.MapEntryValue),
+    map_entry: struct { key: ?Value = null, value: ?Value = null },
+
+    /// Adds `value` as the next item of a list, or as the key and then the value of a map
+    /// entry, which holds one of each. Other frames take no value.
+    fn append(self: *Frame, allocator: Allocator, value: Value) error{ OutOfMemory, InvalidState }!void {
+        switch (self.*) {
+            .list => |*items| try items.append(allocator, value),
+            .map_entry => |*entry| if (entry.key == null) {
+                entry.key = value;
+            } else if (entry.value == null) {
+                entry.value = value;
+            } else return error.InvalidState,
+            .struct_, .map => return error.InvalidState,
+        }
+    }
+};
+
+/// A column of an open writer.
+const Column = struct {
+    type_: ColumnType,
+    type_length: ?i32,
+    required: bool,
+    codec: format.CompressionCodec,
+    props: ColumnProperties,
+    /// The schema of a nested column.
+    node: ?*const SchemaNode,
+    leaves: []const leaf_table.Leaf,
+    /// The dot-joined path of each leaf.
+    paths: []const []const u8,
+    cell: Cell = .unset,
+    /// The rows of the current row group.
+    rows: Rows,
+
+    const Rows = union(enum) {
+        flat: std.ArrayList(Value),
+        nested: nested_mod.SplitColumn,
+
+        fn deinit(self: *Rows, allocator: Allocator) void {
+            switch (self.*) {
+                .flat => |*values| values.deinit(allocator),
+                .nested => |*split| split.deinit(allocator),
+            }
+        }
     };
+};
 
-    stack: std.ArrayListUnmanaged(Frame) = .empty,
+/// What a writer holds from `begin` to `close`.
+const Open = struct {
+    /// Owns `schema`, the leaf table and `columns`.
+    arena: std.heap.ArenaAllocator,
+    schema: []format.SchemaElement,
+    columns: []Column,
+    /// `write_page_index` at `begin`.
+    page_index_on: bool,
+    /// The number of rows in the current row group.
+    rows: usize = 0,
 
-    fn push(self: *ValueBuilder, allocator: Allocator, kind: FrameKind) !void {
-        try self.stack.append(allocator, .{ .kind = kind });
-    }
-
-    pub fn top(self: *ValueBuilder) ?*Frame {
-        if (self.stack.items.len == 0) return null;
-        return &self.stack.items[self.stack.items.len - 1];
-    }
-
-    pub fn pop(self: *ValueBuilder) ?Frame {
-        if (self.stack.items.len == 0) return null;
-        return self.stack.pop();
-    }
-
-    fn appendValue(self: *ValueBuilder, allocator: Allocator, val: Value) !void {
-        const frame = self.top() orelse return error.InvalidState;
-        switch (frame.kind) {
-            .list => try frame.items.append(allocator, val),
-            .map_entry => {
-                if (frame.entry_key == null) {
-                    frame.entry_key = val;
-                } else {
-                    try frame.map_entries.append(allocator, .{
-                        .key = frame.entry_key.?,
-                        .value = val,
-                    });
-                    frame.entry_key = null;
-                }
-            },
-            else => return error.InvalidState,
-        }
-    }
-
-    pub fn isEmpty(self: *const ValueBuilder) bool {
-        return self.stack.items.len == 0;
-    }
-
-    pub fn deinit(self: *ValueBuilder, allocator: Allocator) void {
-        for (self.stack.items) |*frame| {
-            frame.items.deinit(allocator);
-            frame.map_entries.deinit(allocator);
-            frame.struct_fields.deinit(allocator);
-        }
-        self.stack.deinit(allocator);
+    fn deinit(self: *Open, allocator: Allocator) void {
+        for (self.columns) |*column| column.rows.deinit(allocator);
+        self.arena.deinit();
     }
 };
 
 const RowGroupMeta = struct {
-    columns: []format.ColumnChunk,
+    /// One per leaf column.
+    chunks: []WrittenChunk,
     num_rows: i64,
     total_byte_size: i64,
     file_offset: i64,
@@ -233,14 +253,19 @@ pub const DynamicWriterError = error{
     UnsupportedEncoding,
 };
 
+/// Writes rows to a schema that is defined at runtime.
+///
+/// Each call takes effect whole or not at all: after an error it can be repeated, and what it
+/// had already written stays in the file as unused bytes. Only a write that the target refused
+/// is final: every later write and `close` then return `error.WriteError`.
 pub const DynamicWriter = struct {
     allocator: Allocator,
-    target_writer: WriteTargetWriter = undefined,
-    target: WriteTarget,
+    target_writer: WriteTargetWriter,
 
     pending_columns: std.ArrayListUnmanaged(PendingColumn) = .empty,
     default_codec: format.CompressionCodec = .uncompressed,
-    began: bool = false,
+    /// Only an open writer holds rows.
+    phase: union(enum) { defining, open: Open, closed } = .defining,
 
     // Encoding options (set before begin())
     use_dictionary: bool = true,
@@ -255,36 +280,19 @@ pub const DynamicWriter = struct {
     /// `begin()`: a row group flushed or a `close` with a different value returns
     /// `error.InvalidState`, since the file would hold indexes for some row groups only.
     write_page_index: bool = false,
-    /// `write_page_index` at `begin()`.
-    page_index_on: bool = false,
 
     path_properties: std.StringHashMapUnmanaged(ColumnProperties) = .empty,
 
-    num_columns: usize = 0,
-    column_types: []ColumnType = &.{},
-    column_logical_types: []?format.LogicalType = &.{},
-    column_type_lengths: []?i32 = &.{},
-    column_codecs: []format.CompressionCodec = &.{},
-    column_props: []ColumnProperties = &.{},
-    column_required: []bool = &.{},
-    column_names_owned: [][:0]u8 = &.{},
-    current_row: []Value = &.{},
-    row_set: []bool = &.{},
-    column_buffers: []std.ArrayListUnmanaged(Value) = &.{},
-    column_schema_nodes: []?*const SchemaNode = &.{},
-    value_builders: []ValueBuilder = &.{},
+    /// The bytes and open frames of the current row and of the rows of the current row group.
     bytes_arena: std.heap.ArenaAllocator,
+    /// The schema nodes, names and strings that must live until `close`.
     schema_arena: std.heap.ArenaAllocator,
 
     row_groups: std.ArrayListUnmanaged(RowGroupMeta) = .empty,
-    /// Per row group and leaf column, the page index entries of the chunk's data pages.
-    page_index_builders: std.ArrayListUnmanaged([]?page_index_writer.PageIndexBuilder) = .empty,
-    current_offset: i64 = 4, // after PAR1 magic
 
     sorting_columns: ?[]const format.SortingColumn = null,
 
     row_group_row_limit: ?usize = null,
-    rows_in_current_group: usize = 0,
     kv_metadata: std.ArrayListUnmanaged(format.KeyValue) = .empty,
 
     _backend_cleanup: ?BackendCleanup = null,
@@ -294,10 +302,15 @@ pub const DynamicWriter = struct {
     pub fn init(allocator: Allocator, target: WriteTarget) DynamicWriter {
         return .{
             .allocator = allocator,
-            .target = target,
+            .target_writer = WriteTargetWriter.init(target),
             .bytes_arena = std.heap.ArenaAllocator.init(allocator),
             .schema_arena = std.heap.ArenaAllocator.init(allocator),
         };
+    }
+
+    /// Whether `begin` has succeeded, also after `close`.
+    pub fn hasBegun(self: *const DynamicWriter) bool {
+        return self.phase != .defining;
     }
 
     // -- Schema building --
@@ -322,8 +335,10 @@ pub const DynamicWriter = struct {
         }
     }
 
+    /// Adds a column. A fixed-length column needs a `type_length` from 1 on.
     pub fn addColumn(self: *DynamicWriter, name: []const u8, info: TypeInfo, opts: ColumnProperties) DynamicWriterError!void {
-        if (self.began) return error.InvalidState;
+        if (self.hasBegun()) return error.InvalidState;
+        if (info.physical == .fixed_bytes and (info.type_length orelse 0) < 1) return error.InvalidArgument;
         if (opts.encoding) |enc| {
             try validateEncodingForType(enc, info.physical);
         }
@@ -354,11 +369,11 @@ pub const DynamicWriter = struct {
     /// must stay valid until `close`; `allocSchemaNode`, `allocSchemaFields` and
     /// `dupeSchemaName` allocate them for that long.
     pub fn addColumnNested(self: *DynamicWriter, name: []const u8, node: *const SchemaNode, opts: ColumnProperties) DynamicWriterError!void {
-        if (self.began) return error.InvalidState;
+        if (self.hasBegun()) return error.InvalidState;
         for (self.pending_columns.items) |col| {
             if (std.mem.eql(u8, col.name, name)) return error.DuplicateColumnName;
         }
-        if (!nested_mod.depthSupported(node)) return error.InvalidArgument;
+        if (!nested_mod.schemaSupported(node)) return error.InvalidArgument;
         const duped = self.allocator.dupeSentinel(u8, name, 0) catch return error.OutOfMemory;
         errdefer self.allocator.free(duped);
         self.pending_columns.append(self.allocator, .{
@@ -388,12 +403,16 @@ pub const DynamicWriter = struct {
     }
 
     pub fn setColumnCompression(self: *DynamicWriter, col_index: usize, codec: format.CompressionCodec) DynamicWriterError!void {
-        if (self.began) {
-            if (col_index >= self.num_columns) return error.InvalidArgument;
-            self.column_codecs[col_index] = codec;
-        } else {
-            if (col_index >= self.pending_columns.items.len) return error.InvalidArgument;
-            self.pending_columns.items[col_index].props.compression = codec;
+        switch (self.phase) {
+            .defining => {
+                if (col_index >= self.pending_columns.items.len) return error.InvalidArgument;
+                self.pending_columns.items[col_index].props.compression = codec;
+            },
+            .open => |*open| {
+                if (col_index >= open.columns.len) return error.InvalidArgument;
+                open.columns[col_index].codec = codec;
+            },
+            .closed => return error.InvalidState,
         }
     }
 
@@ -442,10 +461,10 @@ pub const DynamicWriter = struct {
 
     /// Resolve encoding options for a leaf column by merging (most specific wins):
     /// 1. path_properties lookup (dot-joined leaf path)
-    /// 2. column_props[col] (top-level column override from addColumn)
+    /// 2. the column's properties (top-level column override from addColumn)
     /// 3. global defaults
-    fn resolveOpts(self: *const DynamicWriter, col: usize, leaf_path: []const []const u8) EncodingOpts {
-        const cp = self.column_props[col];
+    fn resolveOpts(self: *const DynamicWriter, column: *const Column, path: []const u8) EncodingOpts {
+        const cp = column.props;
 
         var opts: EncodingOpts = .{
             .use_dictionary = cp.use_dictionary orelse self.use_dictionary,
@@ -456,167 +475,144 @@ pub const DynamicWriter = struct {
             .dictionary_size_limit = cp.dictionary_size_limit orelse self.dictionary_size_limit,
             .dictionary_cardinality_threshold = self.dictionary_cardinality_threshold,
             .write_page_checksum = self.write_page_checksum,
+            .codec = column.codec,
         };
 
-        if (cp.compression) |c| {
-            // Column-level compression override is handled via column_codecs,
-            // but if the caller also set it via ColumnProperties we want it
-            // to be consistent. column_codecs[col] is already resolved in begin().
-            _ = c;
-        }
-
-        // Look up dot-joined leaf path in path_properties
-        const joined = joinPath(self.allocator, leaf_path) catch return opts;
-        defer self.allocator.free(joined);
-
-        if (self.path_properties.get(joined)) |pp| {
+        if (self.path_properties.get(path)) |pp| {
             if (pp.encoding) |e| opts.encoding_override = e;
             if (pp.use_dictionary) |d| opts.use_dictionary = d;
             if (pp.dictionary_size_limit) |l| opts.dictionary_size_limit = l;
             if (pp.max_page_size) |s| opts.max_page_size = s;
+            if (pp.compression) |c| opts.codec = c;
         }
 
         return opts;
     }
 
-    fn joinPath(allocator: Allocator, segments: []const []const u8) ![]u8 {
-        if (segments.len == 0) return allocator.dupe(u8, "");
-        var total: usize = segments.len - 1; // dots
-        for (segments) |s| total += s.len;
-        const buf = try allocator.alloc(u8, total);
-        var pos: usize = 0;
-        for (segments, 0..) |s, i| {
-            @memcpy(buf[pos..][0..s.len], s);
-            pos += s.len;
-            if (i < segments.len - 1) {
-                buf[pos] = '.';
-                pos += 1;
-            }
-        }
-        return buf;
+    /// Ends the schema and writes the magic bytes.
+    pub fn begin(self: *DynamicWriter) DynamicWriterError!void {
+        if (self.phase != .defining) return error.InvalidState;
+        if (self.pending_columns.items.len == 0) return error.InvalidState;
+        var open = try self.openColumns();
+        errdefer open.deinit(self.allocator);
+        self.target_writer.write(format.PARQUET_MAGIC) catch return error.WriteError;
+        self.phase = .{ .open = open };
     }
 
-    pub fn begin(self: *DynamicWriter) DynamicWriterError!void {
-        if (self.began) return error.InvalidState;
-        const n = self.pending_columns.items.len;
-        if (n == 0) return error.InvalidState;
-        self.page_index_on = self.write_page_index;
-
+    fn openColumns(self: *DynamicWriter) DynamicWriterError!Open {
         const allocator = self.allocator;
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
 
-        self.target_writer = WriteTargetWriter.init(self.target);
-        self.target_writer.target.write(format.PARQUET_MAGIC) catch return error.WriteError;
+        const schema = try self.buildSchema(a);
+        const leaves = leaf_table.build(a, schema) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // `addColumn` and `addColumnNested` refuse such columns.
+            error.InvalidSchema => return error.InvalidArgument,
+        };
 
-        // `deinit` frees these, also when a later one fails.
-        self.column_types = allocator.alloc(ColumnType, n) catch return error.OutOfMemory;
-        self.column_logical_types = allocator.alloc(?format.LogicalType, n) catch return error.OutOfMemory;
-        self.column_type_lengths = allocator.alloc(?i32, n) catch return error.OutOfMemory;
-        self.column_codecs = allocator.alloc(format.CompressionCodec, n) catch return error.OutOfMemory;
-        self.column_props = allocator.alloc(ColumnProperties, n) catch return error.OutOfMemory;
-        self.column_required = allocator.alloc(bool, n) catch return error.OutOfMemory;
-        self.column_names_owned = allocator.alloc([:0]u8, n) catch return error.OutOfMemory;
-        self.current_row = allocator.alloc(Value, n) catch return error.OutOfMemory;
-        self.row_set = allocator.alloc(bool, n) catch return error.OutOfMemory;
-        self.column_buffers = allocator.alloc(std.ArrayListUnmanaged(Value), n) catch return error.OutOfMemory;
-        self.column_schema_nodes = allocator.alloc(?*const SchemaNode, n) catch return error.OutOfMemory;
-        self.value_builders = allocator.alloc(ValueBuilder, n) catch return error.OutOfMemory;
+        const columns = a.alloc(Column, self.pending_columns.items.len) catch return error.OutOfMemory;
+        var made: usize = 0;
+        errdefer for (columns[0..made]) |*column| column.rows.deinit(allocator);
+        for (self.pending_columns.items, leaves, columns) |pending, column_leaves, *column| {
+            const paths = a.alloc([]const u8, column_leaves.len) catch return error.OutOfMemory;
+            for (paths, column_leaves) |*path, leaf| path.* = std.mem.join(a, ".", leaf.path) catch return error.OutOfMemory;
 
-        for (0..n) |i| {
-            const pc = self.pending_columns.items[i];
-            self.column_types[i] = pc.col_type;
-            self.column_logical_types[i] = pc.logical_type;
-            self.column_type_lengths[i] = pc.type_length;
-            self.column_codecs[i] = pc.props.compression orelse self.default_codec;
-            self.column_props[i] = pc.props;
-            self.column_required[i] = pc.required;
-            self.column_names_owned[i] = pc.name;
-            self.current_row[i] = .null_val;
-            self.row_set[i] = false;
-            self.column_buffers[i] = .empty;
-            self.column_schema_nodes[i] = pc.schema_node;
-            self.value_builders[i] = .{};
+            const rows: Column.Rows = if (pending.schema_node) |node| nested: {
+                const infos = a.alloc(format.ColumnInfo, column_leaves.len) catch return error.OutOfMemory;
+                for (infos, column_leaves) |*info, leaf| info.* = leaf.info;
+                break :nested .{ .nested = nested_mod.SplitColumn.init(allocator, node, infos) catch return error.OutOfMemory };
+            } else .{ .flat = .empty };
+
+            column.* = .{
+                .type_ = pending.col_type,
+                .type_length = pending.type_length,
+                .required = pending.required,
+                .codec = pending.props.compression orelse self.default_codec,
+                .props = pending.props,
+                .node = pending.schema_node,
+                .leaves = column_leaves,
+                .paths = paths,
+                .rows = rows,
+            };
+            made += 1;
         }
 
-        self.num_columns = n;
-        self.began = true;
+        return .{ .arena = arena, .schema = schema, .columns = columns, .page_index_on = self.write_page_index };
     }
 
     // -- Row setters --
 
+    fn openState(self: *DynamicWriter) DynamicWriterError!*Open {
+        return switch (self.phase) {
+            .open => |*open| open,
+            .defining, .closed => error.InvalidState,
+        };
+    }
+
+    fn columnAt(self: *DynamicWriter, col: usize) DynamicWriterError!*Column {
+        const open = try self.openState();
+        if (col >= open.columns.len) return error.InvalidArgument;
+        return &open.columns[col];
+    }
+
+    /// Sets the current row's value of a flat column of the type `type_`.
+    fn setTyped(self: *DynamicWriter, col: usize, type_: ColumnType, val: Value) DynamicWriterError!void {
+        const column = try self.columnAt(col);
+        if (column.type_ != type_) return error.InvalidArgument;
+        column.cell = .{ .set = val };
+    }
+
     pub fn setNull(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        if (self.column_required[col]) return error.InvalidArgument;
-        self.current_row[col] = .null_val;
-        self.row_set[col] = true;
+        const column = try self.columnAt(col);
+        if (column.required) return error.InvalidArgument;
+        column.cell = .{ .set = .null_val };
     }
 
     pub fn setBool(self: *DynamicWriter, col: usize, val: bool) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        if (self.column_types[col] != .bool_) return error.InvalidArgument;
-        self.current_row[col] = .{ .bool_val = val };
-        self.row_set[col] = true;
+        return self.setTyped(col, .bool_, .{ .bool_val = val });
     }
 
     pub fn setInt32(self: *DynamicWriter, col: usize, val: i32) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        if (self.column_types[col] != .int32) return error.InvalidArgument;
-        self.current_row[col] = .{ .int32_val = val };
-        self.row_set[col] = true;
+        return self.setTyped(col, .int32, .{ .int32_val = val });
     }
 
     pub fn setInt64(self: *DynamicWriter, col: usize, val: i64) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        if (self.column_types[col] != .int64) return error.InvalidArgument;
-        self.current_row[col] = .{ .int64_val = val };
-        self.row_set[col] = true;
+        return self.setTyped(col, .int64, .{ .int64_val = val });
     }
 
     pub fn setFloat(self: *DynamicWriter, col: usize, val: f32) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        if (self.column_types[col] != .float_) return error.InvalidArgument;
-        self.current_row[col] = .{ .float_val = val };
-        self.row_set[col] = true;
+        return self.setTyped(col, .float_, .{ .float_val = val });
     }
 
     pub fn setDouble(self: *DynamicWriter, col: usize, val: f64) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        if (self.column_types[col] != .double_) return error.InvalidArgument;
-        self.current_row[col] = .{ .double_val = val };
-        self.row_set[col] = true;
+        return self.setTyped(col, .double_, .{ .double_val = val });
     }
 
     pub fn setBytes(self: *DynamicWriter, col: usize, data: []const u8) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        const ct = self.column_types[col];
-        if (ct != .bytes and ct != .fixed_bytes) return error.InvalidArgument;
-        if (ct == .fixed_bytes) {
-            if (self.column_type_lengths[col]) |expected_len| {
+        const column = try self.columnAt(col);
+        if (column.type_ != .bytes and column.type_ != .fixed_bytes) return error.InvalidArgument;
+        if (data.len > std.math.maxInt(i32)) return error.InvalidArgument;
+        if (column.type_ == .fixed_bytes) {
+            if (column.type_length) |expected_len| {
                 const expected: usize = safe.castTo(usize, expected_len) catch return error.InvalidFixedLength;
                 if (data.len != expected) return error.InvalidFixedLength;
             }
         }
         const copy = self.bytes_arena.allocator().dupe(u8, data) catch return error.OutOfMemory;
-        self.current_row[col] = .{ .bytes_val = copy };
-        self.row_set[col] = true;
+        column.cell = .{ .set = .{ .bytes_val = copy } };
     }
 
     pub fn setValue(self: *DynamicWriter, col: usize, val: Value) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        // `addRow` checks nested columns, whose values can also come from the builders.
-        if (self.column_types[col].toPhysicalType()) |physical| {
-            const fits = if (val == .null_val) !self.column_required[col] else leafFits(physical, self.column_type_lengths[col], val);
+        const column = try self.columnAt(col);
+        // `addRow` checks nested columns, whose values can also come from the builders, as it
+        // splits them.
+        if (column.type_.toPhysicalType()) |physical| {
+            const fits = if (val == .null_val) !column.required else leafFits(physical, column.type_length, val);
             if (!fits) return error.InvalidArgument;
         }
-        self.current_row[col] = val;
-        self.row_set[col] = true;
+        column.cell = .{ .set = val };
     }
 
     /// Whether a non-null value can be written to a leaf column.
@@ -633,96 +629,86 @@ pub const DynamicWriter = struct {
         };
     }
 
-    /// Whether `nested.flattenValue` and the column writer accept the value for `node`. A null
-    /// list or map without an optional node around it is written as empty.
-    fn nestedFits(node: *const SchemaNode, val: Value) bool {
-        const is_null = val == .null_val;
-        switch (node.*) {
-            .optional => |child| return is_null or nestedFits(child, val),
-            .list => |element| {
-                if (is_null) return true;
-                for (val.asList() orelse return false) |item| if (!nestedFits(element, item)) return false;
-                return true;
+    // -- Nested value builders --
+
+    /// The innermost open frame of the column's value.
+    fn topFrame(column: *Column) DynamicWriterError!*Frame {
+        return switch (column.cell) {
+            .building => |*stack| &stack.items[stack.items.len - 1],
+            .unset, .set => error.InvalidState,
+        };
+    }
+
+    /// Opens `frame` in the column's value. A value that was set is replaced.
+    fn beginFrame(self: *DynamicWriter, column: *Column, frame: Frame) DynamicWriterError!void {
+        const allocator = self.bytes_arena.allocator();
+        switch (column.cell) {
+            .building => |*stack| stack.append(allocator, frame) catch return error.OutOfMemory,
+            .unset, .set => {
+                var stack: std.ArrayList(Frame) = .empty;
+                stack.append(allocator, frame) catch return error.OutOfMemory;
+                column.cell = .{ .building = stack };
             },
-            .map => |m| {
-                if (is_null) return true;
-                for (val.asMap() orelse return false) |entry| {
-                    if (!nestedFits(m.key, entry.key) or !nestedFits(m.value, entry.value)) return false;
-                }
-                return true;
-            },
-            .struct_ => |s| {
-                const fields: []const Value.FieldValue = if (is_null) &.{} else val.asStruct() orelse return false;
-                for (s.fields) |schema_field| {
-                    const field_val: Value = for (fields) |f| {
-                        if (std.mem.eql(u8, f.name, schema_field.name)) break f.value;
-                    } else .null_val;
-                    if (!nestedFits(schema_field.node, field_val)) return false;
-                }
-                return true;
-            },
-            .boolean => return leafFits(.boolean, null, val),
-            .int32 => return leafFits(.int32, null, val),
-            .int64 => return leafFits(.int64, null, val),
-            .float => return leafFits(.float, null, val),
-            .double => return leafFits(.double, null, val),
-            .byte_array => return leafFits(.byte_array, null, val),
-            .fixed_len_byte_array => |f| return if (val.asBytes()) |b| b.len == f.len else false,
         }
     }
 
-    // -- Nested value builders --
+    fn beginNested(self: *DynamicWriter, col: usize, frame: Frame) DynamicWriterError!void {
+        const column = try self.columnAt(col);
+        if (column.type_ != .nested) return error.InvalidArgument;
+        try self.beginFrame(column, frame);
+    }
+
+    /// Ends the innermost frame, which must be of `kind`, and puts its value into the frame
+    /// around it, or makes it the column's value. On error the frames stay as they are.
+    fn endFrame(self: *DynamicWriter, col: usize, kind: std.meta.Tag(Frame)) DynamicWriterError!void {
+        const column = try self.columnAt(col);
+        const stack = switch (column.cell) {
+            .building => |*stack| stack,
+            .unset, .set => return error.InvalidState,
+        };
+        const allocator = self.bytes_arena.allocator();
+        const depth = stack.items.len;
+        const value: Value = switch (stack.items[depth - 1]) {
+            .list => |items| if (kind == .list) .{ .list_val = items.items } else return error.InvalidState,
+            .struct_ => |fields| if (kind == .struct_) .{ .struct_val = fields.items } else return error.InvalidState,
+            .map => |entries| if (kind == .map) .{ .map_val = entries.items } else return error.InvalidState,
+            .map_entry => |entry| {
+                if (kind != .map_entry) return error.InvalidState;
+                const key = entry.key orelse return error.InvalidState;
+                // `beginMapEntry` opens an entry only in a map.
+                stack.items[depth - 2].map.append(allocator, .{ .key = key, .value = entry.value orelse .null_val }) catch return error.OutOfMemory;
+                stack.items.len -= 1;
+                return;
+            },
+        };
+        if (depth == 1) {
+            column.cell = .{ .set = value };
+        } else {
+            try stack.items[depth - 2].append(allocator, value);
+            stack.items.len -= 1;
+        }
+    }
 
     pub fn beginList(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        if (self.column_types[col] != .nested) return error.InvalidArgument;
-        self.value_builders[col].push(self.allocator, .list) catch return error.OutOfMemory;
+        return self.beginNested(col, .{ .list = .empty });
     }
 
     pub fn endList(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        var frame = self.value_builders[col].pop() orelse return error.InvalidState;
-        if (frame.kind != .list) {
-            self.value_builders[col].stack.appendAssumeCapacity(frame); // just popped, capacity guaranteed
-            return error.InvalidState;
-        }
-        const arena_alloc = self.bytes_arena.allocator();
-        const items = arena_alloc.dupe(Value, frame.items.items) catch return error.OutOfMemory;
-        frame.items.deinit(self.allocator);
-        const val = Value{ .list_val = items };
-        if (self.value_builders[col].top()) |parent| {
-            switch (parent.kind) {
-                .list => parent.items.append(self.allocator, val) catch return error.OutOfMemory,
-                .struct_ => return error.InvalidState,
-                .map_entry => self.value_builders[col].appendValue(self.allocator, val) catch return error.OutOfMemory,
-                .map => return error.InvalidState,
-            }
-        } else {
-            self.current_row[col] = val;
-            self.row_set[col] = true;
-        }
+        return self.endFrame(col, .list);
     }
 
     pub fn beginStruct(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        if (self.column_types[col] != .nested) return error.InvalidArgument;
-        self.value_builders[col].push(self.allocator, .struct_) catch return error.OutOfMemory;
+        return self.beginNested(col, .{ .struct_ = .empty });
     }
 
     pub fn setStructField(self: *DynamicWriter, col: usize, field_idx: usize, val: Value) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        const frame = self.value_builders[col].top() orelse return error.InvalidState;
-        if (frame.kind != .struct_) return error.InvalidState;
-        const node = self.column_schema_nodes[col] orelse return error.InvalidState;
+        const column = try self.columnAt(col);
+        const frame = try topFrame(column);
+        if (frame.* != .struct_) return error.InvalidState;
+        const node = column.node orelse return error.InvalidState;
         const fields = getStructFields(node) orelse return error.InvalidState;
         if (field_idx >= fields.len) return error.InvalidArgument;
-        const arena_alloc = self.bytes_arena.allocator();
-        const name = arena_alloc.dupe(u8, fields[field_idx].name) catch return error.OutOfMemory;
-        frame.struct_fields.append(self.allocator, .{ .name = name, .value = val }) catch return error.OutOfMemory;
+        frame.struct_.append(self.bytes_arena.allocator(), .{ .name = fields[field_idx].name, .value = val }) catch return error.OutOfMemory;
     }
 
     pub fn setStructFieldBytes(self: *DynamicWriter, col: usize, field_idx: usize, data: []const u8) DynamicWriterError!void {
@@ -731,94 +717,32 @@ pub const DynamicWriter = struct {
     }
 
     pub fn endStruct(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        var frame = self.value_builders[col].pop() orelse return error.InvalidState;
-        if (frame.kind != .struct_) {
-            self.value_builders[col].stack.appendAssumeCapacity(frame); // just popped, capacity guaranteed
-            return error.InvalidState;
-        }
-        const arena_alloc = self.bytes_arena.allocator();
-        const fields = arena_alloc.dupe(Value.FieldValue, frame.struct_fields.items) catch return error.OutOfMemory;
-        frame.struct_fields.deinit(self.allocator);
-        const val = Value{ .struct_val = fields };
-        if (self.value_builders[col].top()) |parent| {
-            switch (parent.kind) {
-                .list => parent.items.append(self.allocator, val) catch return error.OutOfMemory,
-                .map_entry => self.value_builders[col].appendValue(self.allocator, val) catch return error.OutOfMemory,
-                else => return error.InvalidState,
-            }
-        } else {
-            self.current_row[col] = val;
-            self.row_set[col] = true;
-        }
+        return self.endFrame(col, .struct_);
     }
 
     pub fn beginMap(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        if (self.column_types[col] != .nested) return error.InvalidArgument;
-        self.value_builders[col].push(self.allocator, .map) catch return error.OutOfMemory;
+        return self.beginNested(col, .{ .map = .empty });
     }
 
+    /// Opens an entry of the open map. An entry takes a key and then a value; a key without a
+    /// value has a null value.
     pub fn beginMapEntry(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        const frame = self.value_builders[col].top() orelse return error.InvalidState;
-        if (frame.kind != .map) return error.InvalidState;
-        self.value_builders[col].push(self.allocator, .map_entry) catch return error.OutOfMemory;
+        const column = try self.columnAt(col);
+        if ((try topFrame(column)).* != .map) return error.InvalidState;
+        try self.beginFrame(column, .{ .map_entry = .{} });
     }
 
     pub fn endMapEntry(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        var frame = self.value_builders[col].pop() orelse return error.InvalidState;
-        if (frame.kind != .map_entry) {
-            self.value_builders[col].stack.appendAssumeCapacity(frame); // just popped, capacity guaranteed
-            return error.InvalidState;
-        }
-        if (frame.entry_key == null and frame.map_entries.items.len == 0) return error.InvalidState;
-        const parent = self.value_builders[col].top() orelse return error.InvalidState;
-        if (parent.kind != .map) return error.InvalidState;
-        if (frame.map_entries.items.len == 1) {
-            parent.map_entries.append(self.allocator, frame.map_entries.items[0]) catch return error.OutOfMemory;
-        } else if (frame.entry_key != null) {
-            parent.map_entries.append(self.allocator, .{
-                .key = frame.entry_key.?,
-                .value = .null_val,
-            }) catch return error.OutOfMemory;
-        }
-        frame.map_entries.deinit(self.allocator);
+        return self.endFrame(col, .map_entry);
     }
 
     pub fn endMap(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        var frame = self.value_builders[col].pop() orelse return error.InvalidState;
-        if (frame.kind != .map) {
-            self.value_builders[col].stack.appendAssumeCapacity(frame); // just popped, capacity guaranteed
-            return error.InvalidState;
-        }
-        const arena_alloc = self.bytes_arena.allocator();
-        const entries = arena_alloc.dupe(Value.MapEntryValue, frame.map_entries.items) catch return error.OutOfMemory;
-        frame.map_entries.deinit(self.allocator);
-        const val = Value{ .map_val = entries };
-        if (self.value_builders[col].top()) |parent| {
-            switch (parent.kind) {
-                .list => parent.items.append(self.allocator, val) catch return error.OutOfMemory,
-                .map_entry => self.value_builders[col].appendValue(self.allocator, val) catch return error.OutOfMemory,
-                else => return error.InvalidState,
-            }
-        } else {
-            self.current_row[col] = val;
-            self.row_set[col] = true;
-        }
+        return self.endFrame(col, .map);
     }
 
     pub fn appendNestedValue(self: *DynamicWriter, col: usize, val: Value) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (col >= self.num_columns) return error.InvalidArgument;
-        self.value_builders[col].appendValue(self.allocator, val) catch return error.OutOfMemory;
+        const frame = try topFrame(try self.columnAt(col));
+        try frame.append(self.bytes_arena.allocator(), val);
     }
 
     pub fn appendNestedBytes(self: *DynamicWriter, col: usize, data: []const u8) DynamicWriterError!void {
@@ -843,335 +767,166 @@ pub const DynamicWriter = struct {
 
     // -- Row finalization --
 
-    /// Adds the current row. A required column that is not set returns `error.InvalidArgument`,
-    /// and a nested value that does not fit its column's schema `error.InvalidData`. A nested
-    /// column that is not set is null, which its schema must allow. On error the row stays
-    /// current and nothing is added.
+    fn isFull(self: *const DynamicWriter, rows: usize) bool {
+        return if (self.row_group_row_limit) |limit| rows >= limit else false;
+    }
+
+    /// Adds the current row. A nested value that is being built returns `error.InvalidState`,
+    /// a required column that is not set `error.InvalidArgument`, and a nested value that
+    /// does not fit its column's schema `error.InvalidData`. A nested column that is not set
+    /// is null. A list or map without an optional node around it writes a null as empty, and
+    /// any other column that cannot be null returns `error.InvalidData`.
+    ///
+    /// An error means that nothing was added and the row stays current, so the call can be
+    /// repeated. When the row group reaches the limit of `setRowGroupSize`, the row group is
+    /// flushed. An error of that flush is not returned, because the row was added: the rows
+    /// stay buffered, and the next `addRow`, `flush` or `close` tries again.
     pub fn addRow(self: *DynamicWriter) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        // Nothing below fails, so the columns' buffers always hold the same number of rows.
-        for (self.row_set, self.column_required) |set, required| {
-            if (required and !set) return error.InvalidArgument;
-        }
-        for (self.row_set, self.column_schema_nodes, self.current_row) |set, maybe_node, val| {
-            const node = maybe_node orelse continue;
-            if (!nestedFits(node, if (set) val else .null_val)) return error.InvalidData;
-        }
-        for (self.column_buffers) |*buffer| {
-            buffer.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
-        }
-        for (0..self.num_columns) |i| {
-            self.column_buffers[i].appendAssumeCapacity(if (self.row_set[i]) self.current_row[i] else .null_val);
-            self.current_row[i] = .null_val;
-            self.row_set[i] = false;
-        }
-        self.rows_in_current_group += 1;
-        if (self.row_group_row_limit) |limit| {
-            if (self.rows_in_current_group >= limit) {
-                try self.flush();
+        const open = try self.openState();
+        for (open.columns) |column| if (column.cell == .building) return error.InvalidState;
+        for (open.columns) |column| if (column.required and column.cell == .unset) return error.InvalidArgument;
+        // A flush that failed left the group full.
+        if (self.isFull(open.rows)) try self.flush();
+
+        for (open.columns) |*column| switch (column.rows) {
+            .flat => |*values| values.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory,
+            .nested => |*split| split.stage(self.allocator, currentValue(column)) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.TypeMismatch => error.InvalidData,
+            },
+        };
+        // Nothing below fails, so the columns always hold the same number of rows.
+        for (open.columns) |*column| {
+            switch (column.rows) {
+                .flat => |*values| values.appendAssumeCapacity(currentValue(column)),
+                .nested => |*split| split.commit(),
             }
+            column.cell = .unset;
         }
+        open.rows += 1;
+        if (self.isFull(open.rows)) self.flush() catch {};
+    }
+
+    /// The value the current row has in `column`, whose cell is not being built.
+    fn currentValue(column: *const Column) Value {
+        return switch (column.cell) {
+            .set => |value| value,
+            .unset, .building => .null_val,
+        };
     }
 
     // -- Flush (writes one row group) --
 
-    /// Sum the leaf column count across every top-level column. Flat columns
-    /// contribute 1; nested columns delegate to their schema node.
-    fn countLeafColumns(self: *const DynamicWriter) DynamicWriterError!usize {
-        var total: usize = 0;
-        for (0..self.num_columns) |col| {
-            if (self.column_types[col] == .nested) {
-                const node = self.column_schema_nodes[col] orelse return error.InvalidState;
-                total += node.countLeafColumns();
-            } else {
-                total += 1;
-            }
-        }
-        return total;
-    }
-
-    /// Whether values of a row not yet added are set or being built.
-    fn hasPendingRow(self: *const DynamicWriter) bool {
-        for (self.row_set) |set| if (set) return true;
-        for (self.value_builders) |*builder| if (!builder.isEmpty()) return true;
-        return false;
-    }
-
     pub fn flush(self: *DynamicWriter) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (self.column_buffers.len == 0) return;
-        const n = self.column_buffers[0].items.len;
-        if (n == 0) return;
+        const open = try self.openState();
+        if (open.rows == 0) return;
+        if (self.write_page_index != open.page_index_on) return error.InvalidState;
 
         const allocator = self.allocator;
-        const writer = self.target_writer.writer();
-        const row_group_offset = self.current_offset;
-        const num_rows = safe.castTo(i64, n) catch return error.TooManyValues;
-        // Room for the row group's entries, so that nothing fails once its columns are written.
+        const file_offset = self.target_writer.position;
+        const num_rows = safe.castTo(i64, open.rows) catch return error.TooManyValues;
         self.row_groups.ensureUnusedCapacity(allocator, 1) catch return error.OutOfMemory;
-        self.page_index_builders.ensureUnusedCapacity(allocator, 1) catch return error.OutOfMemory;
 
-        var col_chunks_list: std.ArrayListUnmanaged(format.ColumnChunk) = .empty;
+        var leaf_count: usize = 0;
+        for (open.columns) |column| leaf_count += column.leaves.len;
+        const chunks = allocator.alloc(WrittenChunk, leaf_count) catch return error.OutOfMemory;
+        var written: usize = 0;
         errdefer {
-            for (col_chunks_list.items) |cc| {
-                if (cc.meta_data) |meta| {
-                    allocator.free(meta.encodings);
-                    for (meta.path_in_schema) |p| allocator.free(p);
-                    allocator.free(meta.path_in_schema);
-                }
-            }
-            col_chunks_list.deinit(allocator);
-        }
-
-        // Page-index builders for this row group, one slot per leaf column chunk.
-        // Left as all-null when write_page_index is off.
-        var pi_builders: ?[]?page_index_writer.PageIndexBuilder = null;
-        errdefer if (pi_builders) |pb| {
-            for (pb) |*maybe| if (maybe.*) |*b| b.deinit();
-            allocator.free(pb);
-        };
-        if (self.write_page_index != self.page_index_on) return error.InvalidState;
-        if (self.write_page_index) {
-            const leaf_count = try self.countLeafColumns();
-            const builders = allocator.alloc(?page_index_writer.PageIndexBuilder, leaf_count) catch return error.OutOfMemory;
-            @memset(builders, null);
-            pi_builders = builders;
+            for (chunks[0..written]) |*chunk| chunk.deinit(allocator);
+            allocator.free(chunks);
         }
 
         var total_byte_size: i64 = 0;
-
-        for (0..self.num_columns) |col| {
-            const items = self.column_buffers[col].items;
-            const codec = self.column_codecs[col];
-            const col_name = self.column_names_owned[col];
-
-            if (self.column_types[col] == .nested) {
-                const node = self.column_schema_nodes[col] orelse return error.InvalidState;
-                try self.flushNestedColumn(&col_chunks_list, items, n, node, col, col_name, codec, &total_byte_size, pi_builders);
-            } else {
-                const path: []const []const u8 = &.{col_name};
-                const opts = self.resolveOpts(col, &.{col_name});
-                const is_optional = !self.column_required[col];
-
-                // The column writer records each data page in this builder.
-                const leaf_idx = col_chunks_list.items.len;
-                var pib_ptr: ?*page_index_writer.PageIndexBuilder = null;
-                if (pi_builders) |pb| {
-                    const phys = self.column_types[col].toPhysicalType() orelse return error.InvalidState;
-                    pb[leaf_idx] = page_index_writer.PageIndexBuilder.init(allocator, phys, true);
-                    pib_ptr = &pb[leaf_idx].?;
-                }
-
-                const result: column_writer.ColumnChunkResult = switch (self.column_types[col]) {
-                    .bool_ => flushColumnBool(allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .int32 => flushColumnTyped(i32, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .int64 => flushColumnTyped(i64, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .float_ => flushColumnTyped(f32, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .double_ => flushColumnTyped(f64, allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .bytes => flushColumnBytes(allocator, writer, path, items, n, self.current_offset, codec, is_optional, opts, pib_ptr) catch |e| return mapFlushError(e),
-                    .fixed_bytes => flushColumnFixedBytes(
-                        allocator, writer, path, items, n, self.current_offset, codec,
-                        self.column_type_lengths[col] orelse return error.InvalidState, is_optional, opts, pib_ptr,
-                    ) catch |e| return mapFlushError(e),
-                    .nested => return error.InvalidState,
-                };
-
-                self.target_writer.flush() catch return error.WriteError;
-
-                col_chunks_list.append(allocator, .{
-                    .file_path = null,
-                    .file_offset = result.file_offset,
-                    .meta_data = result.metadata,
-                }) catch return error.OutOfMemory;
-                total_byte_size += result.metadata.total_compressed_size;
-                self.current_offset += safe.castTo(i64, result.total_bytes) catch return error.IntegerOverflow;
-            }
-        }
-
-        const col_chunks = col_chunks_list.toOwnedSlice(allocator) catch return error.OutOfMemory;
+        for (open.columns) |*column| for (0..column.leaves.len) |leaf| {
+            chunks[written] = try self.writeChunk(column, leaf, open.page_index_on);
+            written += 1;
+            total_byte_size = std.math.add(i64, total_byte_size, chunks[written - 1].chunk.meta_data.?.total_compressed_size) catch // a written chunk has metadata
+                return error.IntegerOverflow;
+        };
 
         self.row_groups.appendAssumeCapacity(.{
-            .columns = col_chunks,
+            .chunks = chunks,
             .num_rows = num_rows,
             .total_byte_size = total_byte_size,
-            .file_offset = row_group_offset,
+            .file_offset = file_offset,
         });
-
-        // Transfer page-index builders for this row group into self's list.
-        // `pi_builders` is null when the feature is off.
-        if (pi_builders) |pb| {
-            self.page_index_builders.appendAssumeCapacity(pb);
-            pi_builders = null;
-        }
-
-        for (0..self.num_columns) |i| {
-            self.column_buffers[i].clearRetainingCapacity();
-        }
+        for (open.columns) |*column| switch (column.rows) {
+            .flat => |*values| values.clearRetainingCapacity(),
+            .nested => |*split| split.clearRetainingCapacity(),
+        };
         // A pending row's bytes are in the arena too; they are freed by a later flush.
-        if (!self.hasPendingRow()) _ = self.bytes_arena.reset(.retain_capacity);
-        self.rows_in_current_group = 0;
+        for (open.columns) |column| {
+            if (column.cell != .unset) break;
+        } else _ = self.bytes_arena.reset(.retain_capacity);
+        open.rows = 0;
     }
 
-    fn flushNestedColumn(
-        self: *DynamicWriter,
-        col_chunks_list: *std.ArrayListUnmanaged(format.ColumnChunk),
-        items: []const Value,
-        n: usize,
-        node: *const SchemaNode,
-        col: usize,
-        col_name: [:0]u8,
-        default_codec: format.CompressionCodec,
-        total_byte_size: *i64,
-        pi_builders: ?[]?page_index_writer.PageIndexBuilder,
-    ) DynamicWriterError!void {
+    /// Writes the column chunk of leaf `index` of `column`.
+    fn writeChunk(self: *DynamicWriter, column: *Column, index: usize, page_index_on: bool) DynamicWriterError!WrittenChunk {
         const allocator = self.allocator;
         const writer = self.target_writer.writer();
-        const leaf_count = node.countLeafColumns();
+        const offset = self.target_writer.position;
+        const leaf = column.leaves[index];
+        const opts = self.resolveOpts(column, column.paths[index]);
+        const bounds: column_writer.ChunkBounds = .{ .order = leaf.order, .max_bound_len = null };
 
-        var all_columns: std.ArrayListUnmanaged(nested_mod.FlatColumn) = .empty;
-        defer {
-            for (all_columns.items) |*c| c.deinit(allocator);
-            all_columns.deinit(allocator);
-        }
+        var page_index: ?page_index_writer.PageIndexBuilder = if (page_index_on) .init(allocator, leaf.order) else null;
+        errdefer if (page_index) |*p| p.deinit();
+        const builder = if (page_index) |*p| p else null;
 
-        for (0..leaf_count) |_| {
-            all_columns.append(allocator, nested_mod.FlatColumn.init()) catch return error.OutOfMemory;
-        }
-
-        for (0..n) |row_idx| {
-            const row_value = items[row_idx];
-            var row_columns = nested_mod.flattenValue(allocator, node, row_value) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.NestingTooDeep => return error.InvalidData, // `addColumnNested` refuses such schemas
-            };
-            defer row_columns.deinit();
-
-            for (row_columns.columns.items, 0..) |rc, i| {
-                for (rc.values.items) |v| {
-                    all_columns.items[i].values.append(allocator, v) catch return error.OutOfMemory;
-                }
-                for (rc.def_levels.items) |d| {
-                    all_columns.items[i].def_levels.append(allocator, d) catch return error.OutOfMemory;
-                }
-                for (rc.rep_levels.items) |r| {
-                    all_columns.items[i].rep_levels.append(allocator, r) catch return error.OutOfMemory;
-                }
-            }
-        }
-
-        var leaf_paths: std.ArrayListUnmanaged([]const []const u8) = .empty;
-        defer {
-            for (leaf_paths.items) |path| {
-                for (path) |seg| allocator.free(seg);
-                allocator.free(path);
-            }
-            leaf_paths.deinit(allocator);
-        }
-
-        var current_path: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer current_path.deinit(allocator);
-        current_path.append(allocator, col_name) catch return error.OutOfMemory;
-        buildLeafPaths(allocator, &leaf_paths, &current_path, node) catch return error.OutOfMemory;
-
-        const leaf_levels = node.computeLeafLevels(allocator) catch return error.OutOfMemory;
-        defer allocator.free(leaf_levels);
-        // The column types come from the schema; values alone do not give them when all are null.
-        const leaf_types = node.leafPhysicalTypes(allocator) catch return error.OutOfMemory;
-        defer allocator.free(leaf_types);
-
-        for (all_columns.items, 0..) |*flat_col, leaf_idx| {
-            const path = if (leaf_idx < leaf_paths.items.len) leaf_paths.items[leaf_idx] else &[_][]const u8{col_name};
-            const levels = if (leaf_idx < leaf_levels.len) leaf_levels[leaf_idx] else SchemaNode.Levels{ .max_def = 0, .max_rep = 0 };
-
-            const opts = self.resolveOpts(col, path);
-            const leaf_codec = if (self.path_properties.count() > 0) blk: {
-                const joined = joinPath(allocator, path) catch break :blk default_codec;
-                defer allocator.free(joined);
-                if (self.path_properties.get(joined)) |pp| {
-                    break :blk pp.compression orelse default_codec;
-                }
-                break :blk default_codec;
-            } else default_codec;
-
-            const leaf_type: ?format.PhysicalType = if (leaf_idx < leaf_types.len) leaf_types[leaf_idx] else null;
-            var page_index: ?*page_index_writer.PageIndexBuilder = null;
-            if (pi_builders) |pb| if (leaf_type) |t| {
-                const chunk_idx = col_chunks_list.items.len;
-                pb[chunk_idx] = page_index_writer.PageIndexBuilder.init(allocator, t, true);
-                page_index = &pb[chunk_idx].?;
-            };
-
-            const result = column_writer.writeColumnChunkFromValues(
-                allocator, writer, path,
-                flat_col.values.items, flat_col.def_levels.items, flat_col.rep_levels.items,
-                levels.max_def, levels.max_rep,
-                self.current_offset, leaf_codec,
-                .{
-                    .use_dictionary = opts.use_dictionary,
-                    .encoding = opts.encoding_override,
-                    .int_encoding = opts.int_encoding,
-                    .float_encoding = opts.float_encoding,
-                    .max_page_size = opts.max_page_size,
-                    .dictionary_size_limit = opts.dictionary_size_limit,
-                    .dictionary_cardinality_threshold = opts.dictionary_cardinality_threshold,
-                    .write_page_checksum = opts.write_page_checksum,
-                    .physical_type = leaf_type,
-                    .page_index = page_index,
-                },
-            ) catch |e| return mapFlushError(e);
-
-            self.target_writer.flush() catch return error.WriteError;
-
-            col_chunks_list.append(allocator, .{
-                .file_path = null,
-                .file_offset = result.file_offset,
-                .meta_data = result.metadata,
-            }) catch return error.OutOfMemory;
-            total_byte_size.* += result.metadata.total_compressed_size;
-            self.current_offset += safe.castTo(i64, result.total_bytes) catch return error.IntegerOverflow;
-        }
-    }
-
-    fn buildLeafPaths(
-        allocator: Allocator,
-        paths: *std.ArrayListUnmanaged([]const []const u8),
-        current_path: *std.ArrayListUnmanaged([]const u8),
-        node: *const SchemaNode,
-    ) !void {
-        switch (node.*) {
-            .optional => |child| try buildLeafPaths(allocator, paths, current_path, child),
-            .list => |element| {
-                try current_path.append(allocator, "list");
-                defer _ = current_path.pop();
-                try current_path.append(allocator, "element");
-                defer _ = current_path.pop();
-                try buildLeafPaths(allocator, paths, current_path, element);
+        const result: column_writer.ColumnChunkResult = switch (column.rows) {
+            .flat => |values| blk: {
+                const path = leaf.path;
+                const items = values.items;
+                const n = items.len;
+                const codec = opts.codec;
+                const is_optional = !column.required;
+                break :blk switch (column.type_) {
+                    .bool_ => flushColumnBool(allocator, writer, path, items, n, offset, codec, is_optional, opts, builder, bounds),
+                    .int32 => flushColumnTyped(i32, allocator, writer, path, items, n, offset, codec, is_optional, opts, builder, bounds),
+                    .int64 => flushColumnTyped(i64, allocator, writer, path, items, n, offset, codec, is_optional, opts, builder, bounds),
+                    .float_ => flushColumnTyped(f32, allocator, writer, path, items, n, offset, codec, is_optional, opts, builder, bounds),
+                    .double_ => flushColumnTyped(f64, allocator, writer, path, items, n, offset, codec, is_optional, opts, builder, bounds),
+                    .bytes => flushColumnBytes(allocator, writer, path, items, n, offset, codec, is_optional, opts, builder, bounds),
+                    .fixed_bytes => flushColumnFixedBytes(
+                        allocator, writer, path, items, n, offset, codec,
+                        column.type_length orelse return error.InvalidState, is_optional, opts, builder, bounds,
+                    ),
+                    .nested => return error.InvalidState,
+                } catch |e| return mapFlushError(e);
             },
-            .map => |m| {
-                try current_path.append(allocator, "key_value");
-                try current_path.append(allocator, "key");
-                try buildLeafPaths(allocator, paths, current_path, m.key);
-                _ = current_path.pop();
-                try current_path.append(allocator, "value");
-                try buildLeafPaths(allocator, paths, current_path, m.value);
-                _ = current_path.pop();
-                _ = current_path.pop();
+            .nested => |*split| blk: {
+                const entries = &split.leaves[index];
+                break :blk switch (entries.entries) {
+                    inline else => |_, kind| nested: {
+                        const committed = entries.committed(kind);
+                        break :nested values_writer.writeLeafChunk(
+                            kind,
+                            allocator,
+                            writer,
+                            leaf.path,
+                            committed.values,
+                            .{ .def = committed.def, .rep = committed.rep, .max_def = entries.max_def, .max_rep = leaf.info.max_rep_level },
+                            offset,
+                            opts.codec,
+                            bounds,
+                            .{
+                                .use_dictionary = opts.use_dictionary,
+                                .encoding = opts.encoding_override,
+                                .int_encoding = opts.int_encoding,
+                                .float_encoding = opts.float_encoding,
+                                .max_page_size = opts.max_page_size,
+                                .dictionary_size_limit = opts.dictionary_size_limit,
+                                .dictionary_cardinality_threshold = opts.dictionary_cardinality_threshold,
+                                .write_page_checksum = opts.write_page_checksum,
+                                .page_index = builder,
+                            },
+                        ) catch |e| return mapFlushError(e);
+                    },
+                };
             },
-            .struct_ => |s| {
-                for (s.fields) |f| {
-                    try current_path.append(allocator, f.name);
-                    try buildLeafPaths(allocator, paths, current_path, f.node);
-                    _ = current_path.pop();
-                }
-            },
-            .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
-                const path = try allocator.alloc([]const u8, current_path.items.len);
-                for (current_path.items, 0..) |seg, i| {
-                    path[i] = try allocator.dupe(u8, seg);
-                }
-                try paths.append(allocator, path);
-            },
-        }
+        };
+        return .init(result, page_index);
     }
 
     const EncodingOpts = struct {
@@ -1183,6 +938,7 @@ pub const DynamicWriter = struct {
         dictionary_size_limit: ?usize = 1_048_576,
         dictionary_cardinality_threshold: ?f32 = null,
         write_page_checksum: bool = true,
+        codec: format.CompressionCodec,
     };
 
     fn mapFlushError(e: anyerror) DynamicWriterError {
@@ -1190,7 +946,7 @@ pub const DynamicWriter = struct {
             error.UnsupportedEncoding => error.UnsupportedEncoding,
             error.OutOfMemory => error.OutOfMemory,
             // A value of another type than its column.
-            error.InvalidData, error.TypeMismatch => error.InvalidData,
+            error.InvalidData => error.InvalidData,
             else => error.WriteError,
         };
     }
@@ -1206,6 +962,7 @@ pub const DynamicWriter = struct {
         is_optional: bool,
         opts: EncodingOpts,
         page_index_builder: ?*page_index_writer.PageIndexBuilder,
+        bounds: column_writer.ChunkBounds,
     ) !column_writer.ColumnChunkResult {
         const typed = try allocator.alloc(types.Optional(bool), n);
         defer allocator.free(typed);
@@ -1217,7 +974,7 @@ pub const DynamicWriter = struct {
         return column_writer.writeColumnChunkOptionalWithEncoding(
             bool, allocator, writer, path, typed,
             is_optional, offset, codec, .plain, opts.max_page_size, opts.write_page_checksum,
-            page_index_builder,
+            page_index_builder, bounds,
         );
     }
 
@@ -1233,6 +990,7 @@ pub const DynamicWriter = struct {
         is_optional: bool,
         opts: EncodingOpts,
         page_index_builder: ?*page_index_writer.PageIndexBuilder,
+        bounds: column_writer.ChunkBounds,
     ) !column_writer.ColumnChunkResult {
         const typed = try allocator.alloc(types.Optional(T), n);
         defer allocator.free(typed);
@@ -1246,7 +1004,7 @@ pub const DynamicWriter = struct {
             return column_writer.writeColumnChunkOptionalWithEncoding(
                 T, allocator, writer, path, typed,
                 is_optional, offset, codec, enc, opts.max_page_size, opts.write_page_checksum,
-                page_index_builder,
+                page_index_builder, bounds,
             );
         }
 
@@ -1259,7 +1017,7 @@ pub const DynamicWriter = struct {
             return column_writer.writeColumnChunkOptionalWithEncoding(
                 T, allocator, writer, path, typed,
                 is_optional, offset, codec, enc, opts.max_page_size, opts.write_page_checksum,
-                page_index_builder,
+                page_index_builder, bounds,
             );
         }
 
@@ -1271,6 +1029,7 @@ pub const DynamicWriter = struct {
             opts.max_page_size,
             opts.write_page_checksum,
             page_index_builder,
+            bounds,
         );
     }
 
@@ -1285,6 +1044,7 @@ pub const DynamicWriter = struct {
         is_optional: bool,
         opts: EncodingOpts,
         page_index_builder: ?*page_index_writer.PageIndexBuilder,
+        bounds: column_writer.ChunkBounds,
     ) !column_writer.ColumnChunkResult {
         const typed = try allocator.alloc(types.Optional([]const u8), n);
         defer allocator.free(typed);
@@ -1298,7 +1058,7 @@ pub const DynamicWriter = struct {
             return column_writer.writeColumnChunkByteArrayOptionalWithEncoding(
                 allocator, writer, path, typed,
                 is_optional, offset, codec, enc, opts.max_page_size, opts.write_page_checksum,
-                page_index_builder,
+                page_index_builder, bounds,
             );
         }
 
@@ -1306,7 +1066,7 @@ pub const DynamicWriter = struct {
             return column_writer.writeColumnChunkByteArrayOptionalWithEncoding(
                 allocator, writer, path, typed,
                 is_optional, offset, codec, .plain, opts.max_page_size, opts.write_page_checksum,
-                page_index_builder,
+                page_index_builder, bounds,
             );
         }
 
@@ -1318,6 +1078,7 @@ pub const DynamicWriter = struct {
             opts.max_page_size,
             opts.write_page_checksum,
             page_index_builder,
+            bounds,
         );
     }
 
@@ -1333,6 +1094,7 @@ pub const DynamicWriter = struct {
         is_optional: bool,
         opts: EncodingOpts,
         page_index_builder: ?*page_index_writer.PageIndexBuilder,
+        bounds: column_writer.ChunkBounds,
     ) !column_writer.ColumnChunkResult {
         const typed = try allocator.alloc(types.Optional([]const u8), n);
         defer allocator.free(typed);
@@ -1345,7 +1107,7 @@ pub const DynamicWriter = struct {
         return column_writer.writeColumnChunkFixedByteArrayOptionalWithEncoding(
             allocator, writer, path, typed,
             fixed_len, is_optional, offset, codec, .plain, opts.max_page_size, opts.write_page_checksum,
-            page_index_builder,
+            page_index_builder, bounds,
         );
     }
 
@@ -1364,149 +1126,106 @@ pub const DynamicWriter = struct {
     // -- Key-value metadata --
 
     pub fn setKvMetadata(self: *DynamicWriter, key: []const u8, val: ?[]const u8) DynamicWriterError!void {
+        if (self.phase == .closed) return error.InvalidState;
         const allocator = self.allocator;
+        const new_value = if (val) |v| allocator.dupe(u8, v) catch return error.OutOfMemory else null;
+        errdefer if (new_value) |v| allocator.free(v);
         for (self.kv_metadata.items) |*kv| {
             if (std.mem.eql(u8, kv.key, key)) {
-                if (kv.value) |old_v| allocator.free(old_v);
-                kv.value = null;
-                kv.value = if (val) |v| allocator.dupe(u8, v) catch return error.OutOfMemory else null;
+                if (kv.value) |old| allocator.free(old);
+                kv.value = new_value;
                 return;
             }
         }
         const owned_key = allocator.dupe(u8, key) catch return error.OutOfMemory;
         errdefer allocator.free(owned_key);
-        const owned_value = if (val) |v| allocator.dupe(u8, v) catch return error.OutOfMemory else null;
-        self.kv_metadata.append(allocator, .{ .key = owned_key, .value = owned_value }) catch return error.OutOfMemory;
+        self.kv_metadata.append(allocator, .{ .key = owned_key, .value = new_value }) catch return error.OutOfMemory;
     }
 
     // -- Close (flush remaining + write footer) --
 
     pub fn close(self: *DynamicWriter) DynamicWriterError!void {
-        if (!self.began) return error.InvalidState;
-        if (self.write_page_index != self.page_index_on) return error.InvalidState;
-        if (self.column_buffers.len > 0 and self.column_buffers[0].items.len > 0) {
-            try self.flush();
+        const open = try self.openState();
+        if (self.write_page_index != open.page_index_on) return error.InvalidState;
+        if (open.rows > 0) try self.flush();
+
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        // The footer's copies of the chunks, which get the locations of the page indexes.
+        const row_groups = a.alloc(format.RowGroup, self.row_groups.items.len) catch return error.OutOfMemory;
+        var total_rows: i64 = 0;
+        for (self.row_groups.items, row_groups, 0..) |rg, *copy, i| {
+            total_rows = std.math.add(i64, total_rows, rg.num_rows) catch return error.IntegerOverflow;
+            const chunks = a.alloc(format.ColumnChunk, rg.chunks.len) catch return error.OutOfMemory;
+            for (rg.chunks, chunks) |written, *chunk| chunk.* = written.chunk;
+            copy.* = .{
+                .columns = chunks,
+                .total_byte_size = rg.total_byte_size,
+                .num_rows = rg.num_rows,
+                .sorting_columns = self.sorting_columns,
+                .file_offset = rg.file_offset,
+                .total_compressed_size = rg.total_byte_size,
+                .ordinal = safe.castTo(i16, i) catch null, // Parquet spec limits ordinal to i16
+            };
         }
-        const schema = try self.buildSchema();
-        defer self.allocator.free(schema);
-        self.removeMisorderedBounds(schema);
-        if (self.write_page_index) {
-            try self.writePageIndexes();
-        }
-        try self.writeFooter(schema);
-        self.target_writer.target.close() catch return error.WriteError;
-    }
 
-    /// The columns of a row group are the leaves of `schema`, in order.
-    fn removeMisorderedBounds(self: *DynamicWriter, schema: []const format.SchemaElement) void {
-        for (self.row_groups.items, 0..) |rg, rg_idx| {
-            const builders: []?page_index_writer.PageIndexBuilder =
-                if (rg_idx < self.page_index_builders.items.len) self.page_index_builders.items[rg_idx] else &.{};
-            var leaf_idx: usize = 0;
-            for (schema) |element| {
-                if (element.type_ == null) continue;
-                defer leaf_idx += 1;
-                const meta = if (rg.columns[leaf_idx].meta_data) |*m| m else continue;
-                const builder = if (leaf_idx < builders.len) (if (builders[leaf_idx]) |*b| b else null) else null;
-                page_index_writer.removeMisorderedBounds(self.allocator, element, &meta.statistics, builder);
-            }
-        }
-    }
-
-    /// Serialize ColumnIndex then OffsetIndex blobs for every row-group /
-    /// flat-column we accumulated during flush. For each emitted blob we
-    /// patch the corresponding `ColumnChunk` so the footer points at it.
-    ///
-    /// Layout: `[col_index_0_0][col_index_0_1]...[offset_index_0_0][offset_index_0_1]...`
-    /// for each row group in order, then the footer. Matches parquet-mr /
-    /// pyarrow convention (col indexes precede offset indexes).
-    fn writePageIndexes(self: *DynamicWriter) DynamicWriterError!void {
-        const allocator = self.allocator;
-        const writer = self.target_writer.writer();
-
-        // ColumnIndexes first.
-        for (self.page_index_builders.items, 0..) |builders, rg_idx| {
-            const rg = &self.row_groups.items[rg_idx];
-            for (builders, 0..) |*maybe, leaf_idx| {
-                const builder = if (maybe.*) |*b| b else continue;
-                if (leaf_idx >= rg.columns.len) continue;
-
-                const ci_opt = builder.buildColumnIndex(allocator) catch return error.OutOfMemory;
-                if (ci_opt == null) continue;
-                var ci = ci_opt.?;
-                defer ci.deinit(allocator);
-
-                var tw = thrift.CompactWriter.init(allocator);
-                defer tw.deinit();
-                ci.serialize(&tw) catch return error.OutOfMemory;
-                const blob = tw.getWritten();
-
-                writer.writeAll(blob) catch return error.WriteError;
-                const col_chunk = &rg.columns[leaf_idx];
-                col_chunk.column_index_offset = self.current_offset;
-                col_chunk.column_index_length = safe.castTo(i32, blob.len) catch return error.IntegerOverflow;
-                self.current_offset += safe.castTo(i64, blob.len) catch return error.IntegerOverflow;
+        // For each row group in order, every ColumnIndex, then every OffsetIndex, as
+        // parquet-mr and PyArrow lay them out.
+        for (std.enums.values(column_writer.PageIndexPart)) |part| {
+            for (self.row_groups.items, row_groups) |rg, copy| {
+                for (rg.chunks, copy.columns) |*written, *chunk| {
+                    written.writePageIndex(self.allocator, &self.target_writer, part, chunk) catch |e| return switch (e) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.WriteError => error.WriteError,
+                        error.IntegerOverflow => error.IntegerOverflow,
+                    };
+                }
             }
         }
 
-        // Then OffsetIndexes.
-        for (self.page_index_builders.items, 0..) |builders, rg_idx| {
-            const rg = &self.row_groups.items[rg_idx];
-            for (builders, 0..) |*maybe, leaf_idx| {
-                const builder = if (maybe.*) |*b| b else continue;
-                if (leaf_idx >= rg.columns.len) continue;
+        try self.writeFooter(open.schema, row_groups, total_rows);
+        self.target_writer.close() catch return error.WriteError;
 
-                var oi = builder.buildOffsetIndex(allocator) catch return error.OutOfMemory;
-                defer oi.deinit(allocator);
-
-                var tw = thrift.CompactWriter.init(allocator);
-                defer tw.deinit();
-                oi.serialize(&tw) catch return error.OutOfMemory;
-                const blob = tw.getWritten();
-
-                writer.writeAll(blob) catch return error.WriteError;
-                const col_chunk = &rg.columns[leaf_idx];
-                col_chunk.offset_index_offset = self.current_offset;
-                col_chunk.offset_index_length = safe.castTo(i32, blob.len) catch return error.IntegerOverflow;
-                self.current_offset += safe.castTo(i64, blob.len) catch return error.IntegerOverflow;
-            }
-        }
-
-        self.target_writer.flush() catch return error.WriteError;
+        open.deinit(self.allocator);
+        self.phase = .closed;
     }
 
-    fn writeFooter(self: *DynamicWriter, schema: []format.SchemaElement) DynamicWriterError!void {
-        const allocator = self.allocator;
-        const footer_bytes = try self.buildSerializedFooter(schema);
-        defer allocator.free(footer_bytes);
+    /// Writes the footer, its length and the closing magic.
+    fn writeFooter(self: *DynamicWriter, schema: []format.SchemaElement, row_groups: []format.RowGroup, total_rows: i64) DynamicWriterError!void {
+        const file_metadata = format.FileMetaData{
+            .version = 1,
+            .schema = schema,
+            .num_rows = total_rows,
+            .row_groups = row_groups,
+            .key_value_metadata = if (self.kv_metadata.items.len > 0) self.kv_metadata.items else null,
+            .created_by = "zig-parquet",
+        };
 
-        const writer = self.target_writer.writer();
-        writer.writeAll(footer_bytes) catch return error.WriteError;
+        var thrift_writer = thrift.CompactWriter.init(self.allocator);
+        defer thrift_writer.deinit();
+        file_metadata.serialize(&thrift_writer) catch return error.OutOfMemory;
+        const footer = thrift_writer.getWritten();
 
         var len_buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len_buf, safe.castTo(u32, footer_bytes.len) catch return error.IntegerOverflow, .little);
-        writer.writeAll(&len_buf) catch return error.WriteError;
-        writer.writeAll(format.PARQUET_MAGIC) catch return error.WriteError;
-
-        self.target_writer.flush() catch return error.WriteError;
+        std.mem.writeInt(u32, &len_buf, safe.castTo(u32, footer.len) catch return error.IntegerOverflow, .little);
+        for ([_][]const u8{ footer, &len_buf, format.PARQUET_MAGIC }) |part| {
+            self.target_writer.write(part) catch return error.WriteError;
+        }
     }
 
-    /// The caller frees the slice; the names stay owned by the writer.
-    fn buildSchema(self: *DynamicWriter) DynamicWriterError![]format.SchemaElement {
-        const allocator = self.allocator;
-        const n = self.num_columns;
+    /// The footer's schema, in `arena`; the names stay owned by the pending columns.
+    fn buildSchema(self: *DynamicWriter, arena: Allocator) DynamicWriterError![]format.SchemaElement {
+        const columns = self.pending_columns.items;
+        const n = columns.len;
 
         var total_elements: usize = 1; // root
-        for (0..n) |i| {
-            if (self.column_schema_nodes[i]) |node| {
-                total_elements += core_writer.Writer.countSchemaElements(node);
-            } else {
-                total_elements += 1;
-            }
+        for (columns) |column| {
+            total_elements += if (column.schema_node) |node| core_writer.Writer.countSchemaElements(node) else 1;
         }
 
-        const schema = allocator.alloc(format.SchemaElement, total_elements) catch return error.OutOfMemory;
-        errdefer allocator.free(schema);
+        const schema = arena.alloc(format.SchemaElement, total_elements) catch return error.OutOfMemory;
 
         schema[0] = .{
             .type_ = null,
@@ -1522,12 +1241,12 @@ pub const DynamicWriter = struct {
         };
 
         var idx: usize = 1;
-        for (0..n) |i| {
-            if (self.column_schema_nodes[i]) |node| {
-                idx = core_writer.Writer.generateSchemaFromNodeStatic(schema, idx, self.column_names_owned[i], node, .required) catch return error.OutOfMemory;
+        for (columns) |column| {
+            if (column.schema_node) |node| {
+                idx = core_writer.Writer.generateSchemaFromNodeStatic(schema, idx, column.name, node, .required) catch return error.OutOfMemory;
             } else {
-                const pt = self.column_types[i].toPhysicalType() orelse return error.InvalidState;
-                const lt = self.column_logical_types[i];
+                const pt = column.col_type.toPhysicalType() orelse return error.InvalidState;
+                const lt = column.logical_type;
 
                 var precision: ?i32 = null;
                 var scale: ?i32 = null;
@@ -1537,15 +1256,15 @@ pub const DynamicWriter = struct {
                         precision = l.decimal.precision;
                         scale = l.decimal.scale;
                     }
-                } else if (pt == .fixed_len_byte_array and self.column_type_lengths[i] != null and self.column_type_lengths[i].? == 12) {
+                } else if (pt == .fixed_len_byte_array and column.type_length == 12) {
                     converted_type = format.ConvertedType.INTERVAL;
                 }
 
                 schema[idx] = .{
                     .type_ = pt,
-                    .type_length = self.column_type_lengths[i],
-                    .repetition_type = if (self.column_required[i]) .required else .optional,
-                    .name = self.column_names_owned[i],
+                    .type_length = column.type_length,
+                    .repetition_type = if (column.required) .required else .optional,
+                    .name = column.name,
                     .num_children = null,
                     .converted_type = converted_type,
                     .scale = scale,
@@ -1557,44 +1276,6 @@ pub const DynamicWriter = struct {
             }
         }
         return schema;
-    }
-
-    fn buildSerializedFooter(self: *DynamicWriter, schema: []format.SchemaElement) DynamicWriterError![]u8 {
-        const allocator = self.allocator;
-        var total_rows: i64 = 0;
-        for (self.row_groups.items) |rg| {
-            total_rows = std.math.add(i64, total_rows, rg.num_rows) catch return error.IntegerOverflow;
-        }
-
-        const fmt_rgs = allocator.alloc(format.RowGroup, self.row_groups.items.len) catch return error.OutOfMemory;
-        defer allocator.free(fmt_rgs);
-
-        for (self.row_groups.items, 0..) |rg, i| {
-            fmt_rgs[i] = .{
-                .columns = rg.columns,
-                .total_byte_size = rg.total_byte_size,
-                .num_rows = rg.num_rows,
-                .sorting_columns = self.sorting_columns,
-                .file_offset = rg.file_offset,
-                .total_compressed_size = rg.total_byte_size,
-                .ordinal = safe.castTo(i16, i) catch null, // Parquet spec limits ordinal to i16
-            };
-        }
-
-        const file_metadata = format.FileMetaData{
-            .version = 1,
-            .schema = schema,
-            .num_rows = total_rows,
-            .row_groups = fmt_rgs,
-            .key_value_metadata = if (self.kv_metadata.items.len > 0) self.kv_metadata.items else null,
-            .created_by = "zig-parquet",
-        };
-
-        var thrift_writer = thrift.CompactWriter.init(allocator);
-        defer thrift_writer.deinit();
-        file_metadata.serialize(&thrift_writer) catch return error.OutOfMemory;
-
-        return allocator.dupe(u8, thrift_writer.getWritten()) catch return error.OutOfMemory;
     }
 
     // -- Buffer access --
@@ -1611,51 +1292,20 @@ pub const DynamicWriter = struct {
     pub fn deinit(self: *DynamicWriter) void {
         const allocator = self.allocator;
 
-        for (0..self.num_columns) |i| {
-            self.column_buffers[i].deinit(allocator);
-            self.value_builders[i].deinit(allocator);
+        switch (self.phase) {
+            .open => |*open| open.deinit(allocator),
+            .defining, .closed => {},
         }
-        if (self.column_buffers.len > 0) allocator.free(self.column_buffers);
-        if (self.value_builders.len > 0) allocator.free(self.value_builders);
-        if (self.column_schema_nodes.len > 0) allocator.free(self.column_schema_nodes);
-        if (self.current_row.len > 0) allocator.free(self.current_row);
-        if (self.row_set.len > 0) allocator.free(self.row_set);
-        if (self.column_types.len > 0) allocator.free(self.column_types);
-        if (self.column_logical_types.len > 0) allocator.free(self.column_logical_types);
-        if (self.column_type_lengths.len > 0) allocator.free(self.column_type_lengths);
-        if (self.column_codecs.len > 0) allocator.free(self.column_codecs);
-        if (self.column_props.len > 0) allocator.free(self.column_props);
-        if (self.column_required.len > 0) allocator.free(self.column_required);
         self.path_properties.deinit(allocator);
 
         self.bytes_arena.deinit();
         self.schema_arena.deinit();
 
         for (self.row_groups.items) |rg| {
-            for (rg.columns) |col| {
-                if (col.meta_data) |meta| {
-                    allocator.free(meta.encodings);
-                    for (meta.path_in_schema) |path| allocator.free(path);
-                    allocator.free(meta.path_in_schema);
-                    if (meta.statistics) |stats| {
-                        if (stats.max) |m| allocator.free(m);
-                        if (stats.min) |m| allocator.free(m);
-                        if (stats.max_value) |m| allocator.free(m);
-                        if (stats.min_value) |m| allocator.free(m);
-                    }
-                }
-            }
-            allocator.free(rg.columns);
+            for (rg.chunks) |*chunk| chunk.deinit(allocator);
+            allocator.free(rg.chunks);
         }
         self.row_groups.deinit(allocator);
-
-        for (self.page_index_builders.items) |builders| {
-            for (builders) |*maybe| {
-                if (maybe.*) |*b| b.deinit();
-            }
-            allocator.free(builders);
-        }
-        self.page_index_builders.deinit(allocator);
 
         for (self.kv_metadata.items) |kv| {
             allocator.free(kv.key);
@@ -1667,7 +1317,6 @@ pub const DynamicWriter = struct {
             allocator.free(pc.name);
         }
         self.pending_columns.deinit(allocator);
-        if (self.column_names_owned.len > 0) allocator.free(self.column_names_owned);
 
         if (self._backend_cleanup) |cleanup| {
             cleanup.deinit_fn(cleanup.ptr, allocator);
