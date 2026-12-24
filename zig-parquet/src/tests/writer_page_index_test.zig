@@ -566,3 +566,138 @@ test "a column whose pages get smaller values has descending bounds" {
     try std.testing.expectEqual(3, index.null_pages.len);
     try std.testing.expectEqual(.descending, index.boundary_order);
 }
+
+const paged_rows = 300_000;
+
+/// The values of the columns "n" (INT64), "s" (strings, null in every fifth row) and "l" (a
+/// list of the two integers 2i and 2i + 1) in row `i`.
+fn pagedString(buf: *[24]u8, i: usize) ?[]const u8 {
+    return if (i % 5 == 0) null else std.fmt.bufPrint(buf, "row {d:0>12}", .{i}) catch unreachable;
+}
+
+/// Reads with default options. Each of the three chunks has several pages, and every page
+/// starts at the row that its page index names.
+fn expectDefaultPages(bytes: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+    defer reader.deinit();
+    // 300,000 INT64 are 2.3 MiB, the strings 4.6 MiB and the list items 4.6 MiB.
+    var pages_of = parquet.PageIndexReader.init(allocator, reader.getSource());
+    for ([_]usize{ 3, 5, 5 }, 0..) |pages, column| {
+        var offsets = (try pages_of.readOffsetIndex(&reader.metadata.row_groups[0].columns[column])).?;
+        defer offsets.deinit(allocator);
+        try std.testing.expectEqual(pages, offsets.page_locations.len);
+    }
+    // Reading through the page index checks that each page holds the rows it names.
+    const ranges: []const RowRange = &.{.{ .first = 0, .last = paged_rows }};
+    const rows = try reader.readRowsFiltered(0, &.{rangesFilter(2, &ranges)});
+    defer freeRows(allocator, rows);
+    try std.testing.expectEqual(paged_rows, rows.len);
+    var buf: [24]u8 = undefined;
+    for (rows, 0..) |row, i| {
+        const n: i64 = @intCast(i);
+        try std.testing.expectEqual(n, row.values[0].asInt64().?);
+        if (pagedString(&buf, i)) |text|
+            try std.testing.expectEqualStrings(text, row.values[1].asBytes().?)
+        else
+            try std.testing.expect(row.values[1].isNull());
+        const items = row.values[2].list_val;
+        try std.testing.expectEqual(2, items.len);
+        try std.testing.expectEqual(2 * n, items[0].asInt64().?);
+        try std.testing.expectEqual(2 * n + 1, items[1].asInt64().?);
+    }
+}
+
+test "writer page index: the typed Writer splits pages by default" {
+    const allocator = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var writer = try parquet.writeToBuffer(allocator, &.{
+        .{ .name = "n", .type_ = .int64 },
+        .{ .name = "s", .type_ = .byte_array, .optional = true, .value_encoding = .plain },
+        parquet.ColumnDef.list("l", .int64, false),
+    });
+    defer writer.deinit();
+    writer.write_page_index = true;
+
+    const numbers = try a.alloc(i64, paged_rows);
+    const strings = try a.alloc(Optional([]const u8), paged_rows);
+    const lists = try a.alloc(Optional([]const Optional(i64)), paged_rows);
+    for (numbers, strings, lists, 0..) |*number, *string, *list, i| {
+        number.* = @intCast(i);
+        var buf: [24]u8 = undefined;
+        string.* = if (pagedString(&buf, i)) |text| .{ .value = try a.dupe(u8, text) } else .null_value;
+        const items = try a.alloc(Optional(i64), 2);
+        items[0] = .{ .value = 2 * number.* };
+        items[1] = .{ .value = 2 * number.* + 1 };
+        list.* = .{ .value = items };
+    }
+    try writer.writeColumn(i64, 0, numbers);
+    try writer.writeColumnOptional([]const u8, 1, strings);
+    try writer.writeListColumn(i64, 2, lists);
+    try writer.close();
+
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    try expectDefaultPages(bytes);
+}
+
+test "writer page index: the DynamicWriter splits pages by default" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.createBufferDynamic(allocator);
+    defer writer.deinit();
+    const item = try writer.allocSchemaNode(.{ .int64 = .{} });
+    try writer.addColumn("n", .int64, .{});
+    try writer.addColumn("s", .bytes, .{ .use_dictionary = false });
+    try writer.addColumnNested("l", try writer.allocSchemaNode(.{ .list = item }), .{ .use_dictionary = false });
+    writer.write_page_index = true;
+    try writer.setPathProperties("n", .{ .use_dictionary = false });
+    try writer.begin();
+    for (0..paged_rows) |i| {
+        const n: i64 = @intCast(i);
+        try writer.setInt64(0, n);
+        var buf: [24]u8 = undefined;
+        if (pagedString(&buf, i)) |text| try writer.setBytes(1, text) else try writer.setNull(1);
+        try writer.setValue(2, .{ .list_val = &.{ .{ .int64_val = 2 * n }, .{ .int64_val = 2 * n + 1 } } });
+        try writer.addRow();
+    }
+    try writer.close();
+
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    try expectDefaultPages(bytes);
+}
+
+test "writer page index: a value or row larger than the page size gets a page of its own" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.writeToBuffer(allocator, &.{
+        .{ .name = "s", .type_ = .byte_array, .value_encoding = .plain },
+        parquet.ColumnDef.list("l", .int64, false),
+    });
+    defer writer.deinit();
+    writer.write_page_index = true;
+    writer.max_page_size = 64;
+
+    const large: [100]u8 = @splat('x');
+    try writer.writeColumn([]const u8, 0, &.{ "a", "b", &large, "c" });
+    const one: []const Optional(i64) = &.{.{ .value = 1 }};
+    const nine: [9]Optional(i64) = @splat(.{ .value = 9 });
+    try writer.writeListColumn(i64, 1, &.{ .{ .value = one }, .{ .value = one }, .{ .value = &nine }, .{ .value = one } });
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+    defer reader.deinit();
+    var pages_of = parquet.PageIndexReader.init(allocator, reader.getSource());
+    for (0..2) |column| {
+        var offsets = (try pages_of.readOffsetIndex(&reader.metadata.row_groups[0].columns[column])).?;
+        defer offsets.deinit(allocator);
+        var first_rows: [3]i64 = undefined;
+        try std.testing.expectEqual(first_rows.len, offsets.page_locations.len);
+        for (offsets.page_locations, &first_rows) |location, *first_row| first_row.* = location.first_row_index;
+        try std.testing.expectEqualSlices(i64, &.{ 0, 2, 3 }, &first_rows);
+    }
+}

@@ -119,10 +119,11 @@ pub const Writer = struct {
 
     sorting_columns: ?[]const format.SortingColumn = null,
 
-    /// Target size of a data page, in bytes. Null writes each column chunk as one data page.
-    /// Pages of list, struct and map columns end only before a row, so a page holds whole
-    /// rows and can exceed this size. Applies to the columns written after it is set.
-    max_page_size: ?usize = null,
+    /// Target size of a data page, in bytes. A value or row larger than it gets a page of its
+    /// own, and pages of list, struct and map columns end only before a row. Null writes each
+    /// column chunk as one data page; reading a page above 128 MiB needs a raised
+    /// `max_page_size` read limit. Applies to the columns written after it is set.
+    max_page_size: ?usize = page_writer.default_max_page_size,
     /// Write an OffsetIndex and a ColumnIndex for every column chunk, after the column data
     /// and before the footer, and point the chunk's metadata at them. Set before writing
     /// columns: once a column is written, writing another column or closing with a
