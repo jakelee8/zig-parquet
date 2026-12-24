@@ -28,20 +28,16 @@ pub const RowGroup = struct {
             switch (field.field_id) {
                 1 => {
                     const list_header = try reader.readListHeader();
-                    var columns_list = try allocator.alloc(ColumnChunk, list_header.size);
-                    for (0..list_header.size) |i| {
-                        columns_list[i] = try ColumnChunk.parse(allocator, reader);
-                    }
+                    const columns_list = try allocator.alloc(ColumnChunk, list_header.size);
+                    for (columns_list) |*col| col.* = try ColumnChunk.parse(allocator, reader);
                     rg.columns = columns_list;
                 },
                 2 => rg.total_byte_size = try reader.readI64(),
                 3 => rg.num_rows = try reader.readI64(),
                 4 => {
                     const list_header = try reader.readListHeader();
-                    var sorting_list = try allocator.alloc(SortingColumn, list_header.size);
-                    for (0..list_header.size) |i| {
-                        sorting_list[i] = try SortingColumn.parse(reader);
-                    }
+                    const sorting_list = try allocator.alloc(SortingColumn, list_header.size);
+                    for (sorting_list) |*col| col.* = try SortingColumn.parse(reader);
                     rg.sorting_columns = sorting_list;
                 },
                 5 => rg.file_offset = try reader.readI64(),
@@ -60,35 +56,25 @@ pub const RowGroup = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .list);
-        try writer.writeListHeader(.struct_, safe.castTo(u32, self.columns.len) catch return error.IntegerOverflow);
+        try writer.writeListField(1, .struct_, self.columns.len);
         for (self.columns) |*col| {
             try col.serialize(writer);
         }
 
-        try writer.writeFieldHeader(2, .i64);
-        try writer.writeI64(self.total_byte_size);
+        try writer.writeI64Field(2, self.total_byte_size);
 
-        try writer.writeFieldHeader(3, .i64);
-        try writer.writeI64(self.num_rows);
+        try writer.writeI64Field(3, self.num_rows);
 
         if (self.sorting_columns) |sc| {
-            try writer.writeFieldHeader(4, .list);
-            try writer.writeListHeader(.struct_, safe.castTo(u32, sc.len) catch return error.IntegerOverflow);
+            try writer.writeListField(4, .struct_, sc.len);
             for (sc) |*col| {
                 try col.serialize(writer);
             }
         }
 
-        if (self.file_offset) |fo| {
-            try writer.writeFieldHeader(5, .i64);
-            try writer.writeI64(fo);
-        }
+        if (self.file_offset) |fo| try writer.writeI64Field(5, fo);
 
-        if (self.total_compressed_size) |tcs| {
-            try writer.writeFieldHeader(6, .i64);
-            try writer.writeI64(tcs);
-        }
+        if (self.total_compressed_size) |tcs| try writer.writeI64Field(6, tcs);
 
         if (self.ordinal) |ord| {
             try writer.writeFieldHeader(7, .i16);
@@ -128,8 +114,7 @@ pub const SortingColumn = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .i32);
-        try writer.writeI32(self.column_idx);
+        try writer.writeI32Field(1, self.column_idx);
 
         try writer.writeBoolField(2, self.descending);
         try writer.writeBoolField(3, self.nulls_first);
@@ -168,13 +153,9 @@ pub const KeyValue = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .binary);
-        try writer.writeString(self.key);
+        try writer.writeBinaryField(1, self.key);
 
-        if (self.value) |v| {
-            try writer.writeFieldHeader(2, .binary);
-            try writer.writeString(v);
-        }
+        if (self.value) |v| try writer.writeBinaryField(2, v);
 
         try writer.writeStructEnd();
         writer.restoreFieldId(saved);

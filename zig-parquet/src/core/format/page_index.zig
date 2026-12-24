@@ -59,14 +59,11 @@ pub const PageLocation = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .i64);
-        try writer.writeI64(self.offset);
+        try writer.writeI64Field(1, self.offset);
 
-        try writer.writeFieldHeader(2, .i32);
-        try writer.writeI32(self.compressed_page_size);
+        try writer.writeI32Field(2, self.compressed_page_size);
 
-        try writer.writeFieldHeader(3, .i64);
-        try writer.writeI64(self.first_row_index);
+        try writer.writeI64Field(3, self.first_row_index);
 
         try writer.writeStructEnd();
         writer.restoreFieldId(saved);
@@ -116,20 +113,10 @@ pub const OffsetIndex = struct {
                     const list_header = try reader.readListHeader();
                     const locs = try allocator.alloc(PageLocation, list_header.size);
                     errdefer allocator.free(locs);
-                    for (0..list_header.size) |i| {
-                        locs[i] = try PageLocation.parse(reader);
-                    }
+                    for (locs) |*loc| loc.* = try PageLocation.parse(reader);
                     oi.page_locations = locs;
                 },
-                2 => {
-                    const list_header = try reader.readListHeader();
-                    const vals = try allocator.alloc(i64, list_header.size);
-                    errdefer allocator.free(vals);
-                    for (0..list_header.size) |i| {
-                        vals[i] = try reader.readI64();
-                    }
-                    oi.unencoded_byte_array_data_bytes = vals;
-                },
+                2 => oi.unencoded_byte_array_data_bytes = try readI64List(allocator, reader),
                 else => try reader.skip(field.field_type),
             }
         }
@@ -142,17 +129,12 @@ pub const OffsetIndex = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .list);
-        try writer.writeListHeader(.struct_, safe.castTo(u32, self.page_locations.len) catch return error.IntegerOverflow);
+        try writer.writeListField(1, .struct_, self.page_locations.len);
         for (self.page_locations) |*loc| {
             try loc.serialize(writer);
         }
 
-        if (self.unencoded_byte_array_data_bytes) |vals| {
-            try writer.writeFieldHeader(2, .list);
-            try writer.writeListHeader(.i64, safe.castTo(u32, vals.len) catch return error.IntegerOverflow);
-            for (vals) |v| try writer.writeI64(v);
-        }
+        if (self.unencoded_byte_array_data_bytes) |vals| try writeI64List(writer, 2, vals);
 
         try writer.writeStructEnd();
         writer.restoreFieldId(saved);
@@ -219,22 +201,12 @@ pub const ColumnIndex = struct {
         try writer.writeFieldHeader(1, .list);
         try writeBoolList(writer, self.null_pages);
 
-        try writer.writeFieldHeader(2, .list);
-        try writer.writeListHeader(.binary, safe.castTo(u32, self.min_values.len) catch return error.IntegerOverflow);
-        for (self.min_values) |v| try writer.writeBinary(v);
+        try writeBinaryList(writer, 2, self.min_values);
+        try writeBinaryList(writer, 3, self.max_values);
 
-        try writer.writeFieldHeader(3, .list);
-        try writer.writeListHeader(.binary, safe.castTo(u32, self.max_values.len) catch return error.IntegerOverflow);
-        for (self.max_values) |v| try writer.writeBinary(v);
+        try writer.writeI32Field(4, @intFromEnum(self.boundary_order));
 
-        try writer.writeFieldHeader(4, .i32);
-        try writer.writeI32(@intFromEnum(self.boundary_order));
-
-        if (self.null_counts) |counts| {
-            try writer.writeFieldHeader(5, .list);
-            try writer.writeListHeader(.i64, safe.castTo(u32, counts.len) catch return error.IntegerOverflow);
-            for (counts) |c| try writer.writeI64(c);
-        }
+        if (self.null_counts) |counts| try writeI64List(writer, 5, counts);
 
         try writer.writeStructEnd();
         writer.restoreFieldId(saved);
@@ -288,6 +260,16 @@ fn readBinaryList(allocator: std.mem.Allocator, reader: *thrift.CompactReader) !
         count = i + 1;
     }
     return out;
+}
+
+fn writeBinaryList(writer: *thrift.CompactWriter, field_id: i16, values: []const []const u8) !void {
+    try writer.writeListField(field_id, .binary, values.len);
+    for (values) |v| try writer.writeBinary(v);
+}
+
+fn writeI64List(writer: *thrift.CompactWriter, field_id: i16, values: []const i64) !void {
+    try writer.writeListField(field_id, .i64, values.len);
+    for (values) |v| try writer.writeI64(v);
 }
 
 fn readI64List(allocator: std.mem.Allocator, reader: *thrift.CompactReader) ![]i64 {

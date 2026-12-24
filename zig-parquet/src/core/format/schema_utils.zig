@@ -53,8 +53,7 @@ pub fn getColumnInfo(schema: []const SchemaElement, column_index: usize) ?Column
 /// `getColumnInfo` of every leaf column for which it is not null, in one walk of the schema.
 /// The caller frees the slice.
 pub fn leafColumns(allocator: std.mem.Allocator, schema: []const SchemaElement) error{OutOfMemory}![]ColumnInfo {
-    var count: usize = 0;
-    for (schema) |elem| count += @intFromBool(isLeaf(elem));
+    const count = countLeaves(schema);
     if (count == 0) return &.{};
     var leaves: std.ArrayList(ColumnInfo) = try .initCapacity(allocator, count);
     errdefer leaves.deinit(allocator);
@@ -77,9 +76,7 @@ pub const LeafPositions = struct {
 
 /// Everything is allocated in `arena`.
 pub fn leafPositions(arena: std.mem.Allocator, schema: []const SchemaElement) error{OutOfMemory}!LeafPositions {
-    var count: usize = 0;
-    for (schema) |elem| count += @intFromBool(isLeaf(elem));
-    var leaves: std.ArrayList(usize) = try .initCapacity(arena, count);
+    var leaves: std.ArrayList(usize) = try .initCapacity(arena, countLeaves(schema));
     const parents = try arena.alloc(usize, schema.len);
     @memset(parents, 0);
     if (schema.len > 0) {
@@ -87,6 +84,12 @@ pub fn leafPositions(arena: std.mem.Allocator, schema: []const SchemaElement) er
         walkFromRoot(&state);
     }
     return .{ .leaves = leaves.items, .parents = parents };
+}
+
+fn countLeaves(schema: []const SchemaElement) usize {
+    var count: usize = 0;
+    for (schema) |elem| count += @intFromBool(isLeaf(elem));
+    return count;
 }
 
 /// Walks the leaves of a schema, which is not empty. A root without a child count is visited

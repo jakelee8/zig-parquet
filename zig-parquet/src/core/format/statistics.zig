@@ -59,30 +59,12 @@ pub const Statistics = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        if (self.max) |v| {
-            try writer.writeFieldHeader(1, .binary);
-            try writer.writeBinary(v);
-        }
-        if (self.min) |v| {
-            try writer.writeFieldHeader(2, .binary);
-            try writer.writeBinary(v);
-        }
-        if (self.null_count) |v| {
-            try writer.writeFieldHeader(3, .i64);
-            try writer.writeI64(v);
-        }
-        if (self.distinct_count) |v| {
-            try writer.writeFieldHeader(4, .i64);
-            try writer.writeI64(v);
-        }
-        if (self.max_value) |v| {
-            try writer.writeFieldHeader(5, .binary);
-            try writer.writeBinary(v);
-        }
-        if (self.min_value) |v| {
-            try writer.writeFieldHeader(6, .binary);
-            try writer.writeBinary(v);
-        }
+        if (self.max) |v| try writer.writeBinaryField(1, v);
+        if (self.min) |v| try writer.writeBinaryField(2, v);
+        if (self.null_count) |v| try writer.writeI64Field(3, v);
+        if (self.distinct_count) |v| try writer.writeI64Field(4, v);
+        if (self.max_value) |v| try writer.writeBinaryField(5, v);
+        if (self.min_value) |v| try writer.writeBinaryField(6, v);
 
         try writer.writeStructEnd();
         writer.restoreFieldId(saved);
@@ -106,64 +88,50 @@ pub const Statistics = struct {
 
     /// Decode min value as i32 (for INT32 columns)
     pub fn minAsI32(self: *const Self) ?i32 {
-        const bytes = self.getMinBytes() orelse return null;
-        if (bytes.len < 4) return null;
-        return std.mem.readInt(i32, bytes[0..4], .little);
+        return decodeAs(i32, self.getMinBytes());
     }
 
     /// Decode max value as i32 (for INT32 columns)
     pub fn maxAsI32(self: *const Self) ?i32 {
-        const bytes = self.getMaxBytes() orelse return null;
-        if (bytes.len < 4) return null;
-        return std.mem.readInt(i32, bytes[0..4], .little);
+        return decodeAs(i32, self.getMaxBytes());
     }
 
     /// Decode min value as i64 (for INT64 columns)
     pub fn minAsI64(self: *const Self) ?i64 {
-        const bytes = self.getMinBytes() orelse return null;
-        if (bytes.len < 8) return null;
-        return std.mem.readInt(i64, bytes[0..8], .little);
+        return decodeAs(i64, self.getMinBytes());
     }
 
     /// Decode max value as i64 (for INT64 columns)
     pub fn maxAsI64(self: *const Self) ?i64 {
-        const bytes = self.getMaxBytes() orelse return null;
-        if (bytes.len < 8) return null;
-        return std.mem.readInt(i64, bytes[0..8], .little);
+        return decodeAs(i64, self.getMaxBytes());
     }
 
     /// Decode min value as f32 (for FLOAT columns)
     pub fn minAsF32(self: *const Self) ?f32 {
-        const bytes = self.getMinBytes() orelse return null;
-        if (bytes.len < 4) return null;
-        const bits = std.mem.readInt(u32, bytes[0..4], .little);
-        return @bitCast(bits);
+        return decodeAs(f32, self.getMinBytes());
     }
 
     /// Decode max value as f32 (for FLOAT columns)
     pub fn maxAsF32(self: *const Self) ?f32 {
-        const bytes = self.getMaxBytes() orelse return null;
-        if (bytes.len < 4) return null;
-        const bits = std.mem.readInt(u32, bytes[0..4], .little);
-        return @bitCast(bits);
+        return decodeAs(f32, self.getMaxBytes());
     }
 
     /// Decode min value as f64 (for DOUBLE columns)
     pub fn minAsF64(self: *const Self) ?f64 {
-        const bytes = self.getMinBytes() orelse return null;
-        if (bytes.len < 8) return null;
-        const bits = std.mem.readInt(u64, bytes[0..8], .little);
-        return @bitCast(bits);
+        return decodeAs(f64, self.getMinBytes());
     }
 
     /// Decode max value as f64 (for DOUBLE columns)
     pub fn maxAsF64(self: *const Self) ?f64 {
-        const bytes = self.getMaxBytes() orelse return null;
-        if (bytes.len < 8) return null;
-        const bits = std.mem.readInt(u64, bytes[0..8], .little);
-        return @bitCast(bits);
+        return decodeAs(f64, self.getMaxBytes());
     }
 
+    /// The value at the start of `bytes`; null when there are none or too few.
+    fn decodeAs(comptime T: type, bytes: ?[]const u8) ?T {
+        const b = bytes orelse return null;
+        if (b.len < @sizeOf(T)) return null;
+        return @bitCast(std.mem.readInt(@Int(.unsigned, @bitSizeOf(T)), b[0..@sizeOf(T)], .little));
+    }
 };
 
 /// Bounding box for geospatial statistics (Thrift struct BoundingBox)
@@ -213,45 +181,14 @@ pub const BoundingBox = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        // Field 1: xmin (required)
-        try writer.writeFieldHeader(1, .double);
-        try writer.writeDouble(self.xmin);
-
-        // Field 2: xmax (required)
-        try writer.writeFieldHeader(2, .double);
-        try writer.writeDouble(self.xmax);
-
-        // Field 3: ymin (required)
-        try writer.writeFieldHeader(3, .double);
-        try writer.writeDouble(self.ymin);
-
-        // Field 4: ymax (required)
-        try writer.writeFieldHeader(4, .double);
-        try writer.writeDouble(self.ymax);
-
-        // Field 5: zmin (optional)
-        if (self.zmin) |z| {
-            try writer.writeFieldHeader(5, .double);
-            try writer.writeDouble(z);
-        }
-
-        // Field 6: zmax (optional)
-        if (self.zmax) |z| {
-            try writer.writeFieldHeader(6, .double);
-            try writer.writeDouble(z);
-        }
-
-        // Field 7: mmin (optional)
-        if (self.mmin) |m| {
-            try writer.writeFieldHeader(7, .double);
-            try writer.writeDouble(m);
-        }
-
-        // Field 8: mmax (optional)
-        if (self.mmax) |m| {
-            try writer.writeFieldHeader(8, .double);
-            try writer.writeDouble(m);
-        }
+        try writer.writeDoubleField(1, self.xmin);
+        try writer.writeDoubleField(2, self.xmax);
+        try writer.writeDoubleField(3, self.ymin);
+        try writer.writeDoubleField(4, self.ymax);
+        if (self.zmin) |z| try writer.writeDoubleField(5, z);
+        if (self.zmax) |z| try writer.writeDoubleField(6, z);
+        if (self.mmin) |m| try writer.writeDoubleField(7, m);
+        if (self.mmax) |m| try writer.writeDoubleField(8, m);
 
         try writer.writeStructEnd();
         writer.restoreFieldId(saved);
@@ -312,8 +249,7 @@ pub const GeospatialStatistics = struct {
 
         // Field 2: geospatial_types (optional list<i32>)
         if (self.geospatial_types) |types| {
-            try writer.writeFieldHeader(2, .list);
-            try writer.writeListHeader(.i32, safe.castTo(u32, types.len) catch return error.IntegerOverflow);
+            try writer.writeListField(2, .i32, types.len);
             for (types) |t| {
                 try writer.writeI32(t);
             }

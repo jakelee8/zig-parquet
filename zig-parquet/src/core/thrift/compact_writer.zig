@@ -122,6 +122,36 @@ pub const CompactWriter = struct {
         try self.writeFieldHeader(field_id, field_type);
     }
 
+    /// Write a field header and its value
+    pub fn writeI32Field(self: *Self, field_id: i16, value: i32) !void {
+        try self.writeFieldHeader(field_id, .i32);
+        try self.writeI32(value);
+    }
+
+    /// Write a field header and its value
+    pub fn writeI64Field(self: *Self, field_id: i16, value: i64) !void {
+        try self.writeFieldHeader(field_id, .i64);
+        try self.writeI64(value);
+    }
+
+    /// Write a field header and its value
+    pub fn writeDoubleField(self: *Self, field_id: i16, value: f64) !void {
+        try self.writeFieldHeader(field_id, .double);
+        try self.writeDouble(value);
+    }
+
+    /// Write a field header and its value, a binary or a string
+    pub fn writeBinaryField(self: *Self, field_id: i16, data: []const u8) !void {
+        try self.writeFieldHeader(field_id, .binary);
+        try self.writeBinary(data);
+    }
+
+    /// Write a field header and a list header. The caller writes the `size` elements.
+    pub fn writeListField(self: *Self, field_id: i16, element_type: Type, size: usize) !void {
+        try self.writeFieldHeader(field_id, .list);
+        try self.writeListHeader(element_type, safe.castTo(u32, size) catch return error.IntegerOverflow);
+    }
+
     /// Write a struct end marker (STOP field)
     pub fn writeStructEnd(self: *Self) !void {
         try self.writeByte(0x00);
