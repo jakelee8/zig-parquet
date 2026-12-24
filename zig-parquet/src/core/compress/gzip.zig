@@ -5,7 +5,6 @@
 //! Decompression uses std.compress.flate.
 
 const std = @import("std");
-const safe = @import("../safe.zig");
 const huffman = @import("huffman.zig");
 const BitWriter = huffman.BitWriter;
 const HuffmanTree = huffman.HuffmanTree;

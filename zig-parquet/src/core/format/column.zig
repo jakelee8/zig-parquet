@@ -1,7 +1,6 @@
 //! Column metadata and column chunk structures
 
 const std = @import("std");
-const safe = @import("../safe.zig");
 const thrift = @import("../thrift/mod.zig");
 const types = @import("types.zig");
 const statistics = @import("statistics.zig");

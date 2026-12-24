@@ -1,7 +1,6 @@
 //! File metadata - the root structure in the Parquet footer
 
 const std = @import("std");
-const safe = @import("../safe.zig");
 const thrift = @import("../thrift/mod.zig");
 const schema_mod = @import("schema.zig");
 const row_group_mod = @import("row_group.zig");

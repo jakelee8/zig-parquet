@@ -1,7 +1,6 @@
 //! Statistics for column chunks and pages
 
 const std = @import("std");
-const safe = @import("../safe.zig");
 const thrift = @import("../thrift/mod.zig");
 
 /// Statistics for column chunk or page

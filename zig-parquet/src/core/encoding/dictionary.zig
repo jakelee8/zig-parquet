@@ -9,7 +9,6 @@
 
 const std = @import("std");
 const plain = @import("plain.zig");
-const rle = @import("rle.zig");
 const safe = @import("../safe.zig");
 
 /// Dictionary for string/binary values

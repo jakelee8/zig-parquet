@@ -202,7 +202,7 @@ pub fn Decoder(comptime T: type) type {
         /// `bit_width` is at most 64.
         fn unpackMiniBlock(packed_data: []const u8, bit_width: u8, min_delta: T, last_value: *T, output: []T) void {
             var bit_pos: usize = 0;
-            const mask = if (bit_width >= 64) ~@as(u64, 0) else (@as(u64, 1) << (safe.castTo(u6, bit_width) catch unreachable)) - 1; // bit_width <= 64 from check above
+            const mask = if (bit_width >= 64) ~@as(u64, 0) else (@as(u64, 1) << (safe.castTo(u6, bit_width) catch unreachable)) - 1; // bit_width < 64 in this branch
 
             for (output) |*out| {
                 // Extract bit_width bits starting at bit_pos

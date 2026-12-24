@@ -1,7 +1,6 @@
 //! Row group and key-value metadata structures
 
 const std = @import("std");
-const safe = @import("../safe.zig");
 const thrift = @import("../thrift/mod.zig");
 const column = @import("column.zig");
 

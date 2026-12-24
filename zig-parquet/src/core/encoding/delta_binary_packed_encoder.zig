@@ -191,9 +191,8 @@ fn expectRoundTrip(comptime T: type, values: []const T) !void {
     const allocator = std.testing.allocator;
     const encoded = try encodeGeneric(T, allocator, values);
     defer allocator.free(encoded);
-    const decoder: @import("delta_binary_packed.zig").Decoder(T) = .init(encoded, values.len);
-    var mutable = decoder;
-    const decoded = try mutable.decode(allocator);
+    var decoder: @import("delta_binary_packed.zig").Decoder(T) = .init(encoded, values.len);
+    const decoded = try decoder.decode(allocator);
     defer allocator.free(decoded);
     try std.testing.expectEqualSlices(T, values, decoded);
 }

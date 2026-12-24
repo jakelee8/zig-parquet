@@ -5,7 +5,6 @@
 //! Reference: https://www.rfc-editor.org/rfc/rfc7932
 
 const std = @import("std");
-const test_util = @import("../test_util.zig");
 const BitWriter = @import("huffman.zig").BitWriter; // the tests write streams with it
 
 pub const compress = @import("brotli_encoder.zig").compress;
@@ -61,15 +60,6 @@ const BitReader = struct {
 
     fn alignToByte(self: *BitReader) void {
         self.pos = (self.pos + 7) & ~@as(usize, 7);
-    }
-
-    fn readByte(self: *BitReader) Error!u8 {
-        self.alignToByte();
-        const byte_pos = self.pos / 8;
-        if (byte_pos >= self.data.len) return error.DecompressionError;
-        const b = self.data[byte_pos];
-        self.pos += 8;
-        return b;
     }
 
     fn readBytes(self: *BitReader, n: usize) Error![]const u8 {
