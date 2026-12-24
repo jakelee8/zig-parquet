@@ -18,40 +18,39 @@ const Int96 = types.Int96;
 pub fn decodeBool(data: []const u8, index: usize) error{EndOfData}!bool {
     const byte_idx = index / 8;
     if (byte_idx >= data.len) return error.EndOfData;
-        const bit_idx: u3 = safe.castTo(u3, index % 8) catch return error.EndOfData;
+    const bit_idx: u3 = @truncate(index); // index % 8
     return (data[byte_idx] >> bit_idx) & 1 == 1;
+}
+
+/// Reads the little-endian integer or IEEE 754 float at the start of `data`.
+fn decodeNumber(comptime T: type, data: []const u8) !T {
+    if (data.len < @sizeOf(T)) return error.EndOfData;
+    return @bitCast(std.mem.readInt(@Int(.unsigned, @bitSizeOf(T)), data[0..@sizeOf(T)], .little));
 }
 
 /// Decode an i32 from the current position
 pub fn decodeI32(data: []const u8) !i32 {
-    if (data.len < 4) return error.EndOfData;
-    return std.mem.readInt(i32, data[0..4], .little);
+    return decodeNumber(i32, data);
 }
 
 /// Decode a u32 from the current position
 pub fn decodeU32(data: []const u8) !u32 {
-    if (data.len < 4) return error.EndOfData;
-    return std.mem.readInt(u32, data[0..4], .little);
+    return decodeNumber(u32, data);
 }
 
 /// Decode an i64 from the current position
 pub fn decodeI64(data: []const u8) !i64 {
-    if (data.len < 8) return error.EndOfData;
-    return std.mem.readInt(i64, data[0..8], .little);
+    return decodeNumber(i64, data);
 }
 
 /// Decode an f32 from the current position
 pub fn decodeFloat(data: []const u8) !f32 {
-    if (data.len < 4) return error.EndOfData;
-    const bits = std.mem.readInt(u32, data[0..4], .little);
-    return @bitCast(bits);
+    return decodeNumber(f32, data);
 }
 
 /// Decode an f64 from the current position
 pub fn decodeDouble(data: []const u8) !f64 {
-    if (data.len < 8) return error.EndOfData;
-    const bits = std.mem.readInt(u64, data[0..8], .little);
-    return @bitCast(bits);
+    return decodeNumber(f64, data);
 }
 
 /// Decode a byte array (returns slice and bytes consumed)
@@ -90,23 +89,10 @@ pub fn PlainDecoder(comptime T: type) type {
             self.current_index += 1;
 
             if (T == bool) {
-                const result = decodeBool(self.data, self.current_index - 1) catch return null;
-                return result;
-            } else if (T == i32) {
-                const result = decodeI32(self.data[self.pos..]) catch return null;
-                self.pos += 4;
-                return result;
-            } else if (T == i64) {
-                const result = decodeI64(self.data[self.pos..]) catch return null;
-                self.pos += 8;
-                return result;
-            } else if (T == f32) {
-                const result = decodeFloat(self.data[self.pos..]) catch return null;
-                self.pos += 4;
-                return result;
-            } else if (T == f64) {
-                const result = decodeDouble(self.data[self.pos..]) catch return null;
-                self.pos += 8;
+                return decodeBool(self.data, self.current_index - 1) catch null;
+            } else if (T == i32 or T == i64 or T == f32 or T == f64) {
+                const result = decodeNumber(T, self.data[self.pos..]) catch return null;
+                self.pos += @sizeOf(T);
                 return result;
             } else if (T == []const u8) {
                 const result = decodeByteArray(self.data[self.pos..]) catch return null;
@@ -121,7 +107,6 @@ pub fn PlainDecoder(comptime T: type) type {
                 return result;
             } else if (T == Int96) {
                 // Int96: 12 bytes (legacy timestamp format)
-                if (self.pos + 12 > self.data.len) return null;
                 const slice_12 = safe.slice(self.data, self.pos, 12) catch return null;
                 const result = Int96.fromBytes(slice_12[0..12].*);
                 self.pos += 12;

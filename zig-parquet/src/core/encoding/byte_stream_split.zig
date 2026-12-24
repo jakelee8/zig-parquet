@@ -96,33 +96,28 @@ fn decodeFixedLenInto(data: []const u8, result: [][]u8, type_length: usize) !voi
 
 /// Decode BYTE_STREAM_SPLIT encoded f32 values with allocation
 pub fn decodeFloat32Alloc(allocator: std.mem.Allocator, data: []const u8, num_values: usize) ![]f32 {
-    const result = try allocator.alloc(f32, num_values);
-    errdefer allocator.free(result);
-    try decodeFloat32Into(data, result);
-    return result;
+    return decodeGenericAlloc(f32, allocator, data, num_values);
 }
 
 /// Decode BYTE_STREAM_SPLIT encoded f64 values with allocation
 pub fn decodeFloat64Alloc(allocator: std.mem.Allocator, data: []const u8, num_values: usize) ![]f64 {
-    const result = try allocator.alloc(f64, num_values);
-    errdefer allocator.free(result);
-    try decodeFloat64Into(data, result);
-    return result;
+    return decodeGenericAlloc(f64, allocator, data, num_values);
 }
 
 /// Decode BYTE_STREAM_SPLIT encoded i32 values with allocation
 pub fn decodeInt32Alloc(allocator: std.mem.Allocator, data: []const u8, num_values: usize) ![]i32 {
-    const result = try allocator.alloc(i32, num_values);
-    errdefer allocator.free(result);
-    try decodeInt32Into(data, result);
-    return result;
+    return decodeGenericAlloc(i32, allocator, data, num_values);
 }
 
 /// Decode BYTE_STREAM_SPLIT encoded i64 values with allocation
 pub fn decodeInt64Alloc(allocator: std.mem.Allocator, data: []const u8, num_values: usize) ![]i64 {
-    const result = try allocator.alloc(i64, num_values);
+    return decodeGenericAlloc(i64, allocator, data, num_values);
+}
+
+fn decodeGenericAlloc(comptime T: type, allocator: std.mem.Allocator, data: []const u8, num_values: usize) ![]T {
+    const result = try allocator.alloc(T, num_values);
     errdefer allocator.free(result);
-    try decodeInt64Into(data, result);
+    try decodeGenericInto(T, data, result);
     return result;
 }
 

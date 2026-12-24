@@ -45,23 +45,14 @@ fn encodeGeneric(comptime T: type, allocator: std.mem.Allocator, values: []const
     var buffer: std.ArrayList(u8) = .empty;
     errdefer buffer.deinit(allocator);
 
-    if (values.len == 0) {
-        // Write header with 0 values
-        try writeUnsignedVarint(&buffer, allocator, BLOCK_SIZE);
-        try writeUnsignedVarint(&buffer, allocator, NUM_MINI_BLOCKS);
-        try writeUnsignedVarint(&buffer, allocator, 0); // total_values
-        try writeSignedVarint(&buffer, allocator, 0); // first_value (doesn't matter)
-        return buffer.toOwnedSlice(allocator) catch return error.OutOfMemory;
-    }
-
     // Write header
     try writeUnsignedVarint(&buffer, allocator, BLOCK_SIZE);
     try writeUnsignedVarint(&buffer, allocator, NUM_MINI_BLOCKS);
     try writeUnsignedVarint(&buffer, allocator, values.len);
-    try writeSignedVarint(&buffer, allocator, values[0]); // first_value
+    try writeSignedVarint(&buffer, allocator, if (values.len == 0) 0 else values[0]); // first_value
 
-    if (values.len == 1) {
-        return buffer.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    if (values.len <= 1) {
+        return buffer.toOwnedSlice(allocator);
     }
 
     // Compute deltas
@@ -85,7 +76,7 @@ fn encodeGeneric(comptime T: type, allocator: std.mem.Allocator, values: []const
         delta_idx = block_end;
     }
 
-    return buffer.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    return buffer.toOwnedSlice(allocator);
 }
 
 /// `delta - min_delta` as the unsigned offset that is packed. The difference of two i64 values
@@ -94,10 +85,8 @@ fn relativeDelta(delta: i64, min_delta: i64) u64 {
     return @bitCast(delta -% min_delta);
 }
 
-/// Encode a single block of deltas
+/// Encode a single block of deltas, 1 to `BLOCK_SIZE` of them
 fn encodeBlock(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, deltas: []const i64) Error!void {
-    if (deltas.len == 0) return;
-
     // Find min delta in block
     var min_delta: i64 = deltas[0];
     for (deltas[1..]) |d| {
@@ -107,74 +96,45 @@ fn encodeBlock(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, deltas:
     // Write min_delta
     try writeSignedVarint(buffer, allocator, min_delta);
 
-    // Compute relative deltas and bit widths for each mini-block
+    // The bit width of each mini-block holds its largest relative delta; 0 for one without
+    // values.
     var bit_widths: [NUM_MINI_BLOCKS]u8 = @splat(0);
-    var mini_block_idx: usize = 0;
-    var delta_idx: usize = 0;
-
-    while (delta_idx < deltas.len and mini_block_idx < NUM_MINI_BLOCKS) {
-        const mb_end = @min(delta_idx + MINI_BLOCK_SIZE, deltas.len);
-        const mb_deltas = deltas[delta_idx..mb_end];
-
-        // Find max relative delta to determine bit width
+    var mini_blocks = std.mem.window(i64, deltas, MINI_BLOCK_SIZE, MINI_BLOCK_SIZE);
+    for (&bit_widths) |*width| {
+        const mb_deltas = mini_blocks.next() orelse break;
         var max_relative: u64 = 0;
         for (mb_deltas) |d| {
             max_relative = @max(max_relative, relativeDelta(d, min_delta));
         }
-
-        bit_widths[mini_block_idx] = bitWidth(max_relative);
-        mini_block_idx += 1;
-        delta_idx = mb_end;
+        width.* = bitWidth(max_relative);
     }
 
     // Write bit widths
-    buffer.appendSlice(allocator, &bit_widths) catch return error.OutOfMemory;
+    try buffer.appendSlice(allocator, &bit_widths);
 
     // Pack mini-blocks
-    delta_idx = 0;
-    mini_block_idx = 0;
-
-    while (delta_idx < deltas.len and mini_block_idx < NUM_MINI_BLOCKS) {
-        const mb_end = @min(delta_idx + MINI_BLOCK_SIZE, deltas.len);
-        const mb_deltas = deltas[delta_idx..mb_end];
-        const bw = bit_widths[mini_block_idx];
-
-        try packMiniBlock(buffer, allocator, mb_deltas, min_delta, bw);
-
-        mini_block_idx += 1;
-        delta_idx = mb_end;
+    mini_blocks.reset();
+    for (bit_widths) |width| {
+        const mb_deltas = mini_blocks.next() orelse break;
+        try packMiniBlock(buffer, allocator, mb_deltas, min_delta, width);
     }
 }
 
 /// Pack a mini-block of relative deltas
 fn packMiniBlock(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, deltas: []const i64, min_delta: i64, bit_width: u8) Error!void {
-    if (bit_width == 0) {
-        // All values are min_delta, no bytes needed
-        return;
-    }
-
-    // Allocate enough bytes for MINI_BLOCK_SIZE values at bit_width bits each
-    // We always write full mini-blocks (padded with zeros if needed)
+    // We always write full mini-blocks, padded with zeros. At width 0 all values are
+    // min_delta and take no bytes.
     const total_bits = MINI_BLOCK_SIZE * @as(usize, bit_width);
     const total_bytes = (total_bits + 7) / 8;
 
-    const packed_data = allocator.alloc(u8, total_bytes) catch return error.OutOfMemory;
-    defer allocator.free(packed_data);
-    @memset(packed_data, 0);
+    const start = buffer.items.len;
+    try buffer.appendNTimes(allocator, 0, total_bytes);
 
     var bit_pos: usize = 0;
-    for (0..MINI_BLOCK_SIZE) |i| {
-        const relative: u64 = if (i < deltas.len)
-            relativeDelta(deltas[i], min_delta)
-        else
-            0; // Padding
-
-        // Write bit_width bits at bit_pos
-        writeBits(packed_data, bit_pos, relative, bit_width);
+    for (deltas) |delta| {
+        writeBits(buffer.items[start..], bit_pos, relativeDelta(delta, min_delta), bit_width);
         bit_pos += bit_width;
     }
-
-    buffer.appendSlice(allocator, packed_data) catch return error.OutOfMemory;
 }
 
 /// Write bits to a byte array at a given bit position
@@ -203,35 +163,24 @@ fn writeBits(data: []u8, bit_pos: usize, value: u64, bit_width: u8) void {
 
 /// Compute the minimum number of bits needed to represent a value
 fn bitWidth(value: u64) u8 {
-    if (value == 0) return 0;
-    return safe.castTo(u8, 64 - @clz(value)) catch unreachable; // value != 0, so 64 - @clz is 1..64, fits u8
+    return 64 - @as(u8, @clz(value));
 }
 
 /// Write an unsigned varint (ULEB128)
-fn writeUnsignedVarint(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, value: usize) Error!void {
+fn writeUnsignedVarint(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) Error!void {
     var val = value;
     while (val >= 0x80) {
-        buffer.append(allocator, safe.castTo(u8, (val & 0x7F) | 0x80) catch unreachable) catch return error.OutOfMemory; // low 7 bits | 0x80 fits u8
+        try buffer.append(allocator, @as(u8, @truncate(val)) | 0x80);
         val >>= 7;
     }
-    buffer.append(allocator, safe.castTo(u8, val) catch unreachable) catch return error.OutOfMemory; // val < 0x80 after loop, fits u8
+    try buffer.append(allocator, @truncate(val));
 }
 
 /// Write a signed varint (zigzag + ULEB128)
 fn writeSignedVarint(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, value: i64) Error!void {
     // Zigzag encode: (n << 1) ^ (n >> 63)
     const zigzag: u64 = @bitCast((value << 1) ^ (value >> 63));
-    try writeUnsignedVarint64(buffer, allocator, zigzag);
-}
-
-/// Write an unsigned 64-bit varint
-fn writeUnsignedVarint64(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) Error!void {
-    var val = value;
-    while (val >= 0x80) {
-        buffer.append(allocator, safe.castTo(u8, (val & 0x7F) | 0x80) catch unreachable) catch return error.OutOfMemory; // low 7 bits | 0x80 fits u8
-        val >>= 7;
-    }
-    buffer.append(allocator, safe.castTo(u8, val) catch unreachable) catch return error.OutOfMemory; // val < 0x80 after loop, fits u8
+    try writeUnsignedVarint(buffer, allocator, zigzag);
 }
 
 // =============================================================================

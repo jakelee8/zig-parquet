@@ -29,45 +29,30 @@ pub fn encodeBooleans(allocator: std.mem.Allocator, values: []const bool) ![]u8 
 
 /// Encode i32 values as little-endian 4-byte integers
 pub fn encodeInt32(allocator: std.mem.Allocator, values: []const i32) ![]u8 {
-    const result = try allocator.alloc(u8, values.len * 4);
-
-    for (values, 0..) |value, i| {
-        std.mem.writeInt(i32, result[i * 4 ..][0..4], value, .little);
-    }
-
-    return result;
+    return encodeNumbers(i32, allocator, values);
 }
 
 /// Encode i64 values as little-endian 8-byte integers
 pub fn encodeInt64(allocator: std.mem.Allocator, values: []const i64) ![]u8 {
-    const result = try allocator.alloc(u8, values.len * 8);
-
-    for (values, 0..) |value, i| {
-        std.mem.writeInt(i64, result[i * 8 ..][0..8], value, .little);
-    }
-
-    return result;
+    return encodeNumbers(i64, allocator, values);
 }
 
 /// Encode f32 values as little-endian 4-byte IEEE 754
 pub fn encodeFloat(allocator: std.mem.Allocator, values: []const f32) ![]u8 {
-    const result = try allocator.alloc(u8, values.len * 4);
-
-    for (values, 0..) |value, i| {
-        const bits: u32 = @bitCast(value);
-        std.mem.writeInt(u32, result[i * 4 ..][0..4], bits, .little);
-    }
-
-    return result;
+    return encodeNumbers(f32, allocator, values);
 }
 
 /// Encode f64 values as little-endian 8-byte IEEE 754
 pub fn encodeDouble(allocator: std.mem.Allocator, values: []const f64) ![]u8 {
-    const result = try allocator.alloc(u8, values.len * 8);
+    return encodeNumbers(f64, allocator, values);
+}
+
+fn encodeNumbers(comptime T: type, allocator: std.mem.Allocator, values: []const T) ![]u8 {
+    const size = @sizeOf(T);
+    const result = try allocator.alloc(u8, values.len * size);
 
     for (values, 0..) |value, i| {
-        const bits: u64 = @bitCast(value);
-        std.mem.writeInt(u64, result[i * 8 ..][0..8], bits, .little);
+        std.mem.writeInt(@Int(.unsigned, @bitSizeOf(T)), result[i * size ..][0..size], @bitCast(value), .little);
     }
 
     return result;

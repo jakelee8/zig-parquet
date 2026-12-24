@@ -24,19 +24,6 @@ pub const Error = error{
 
 /// Encode byte arrays using DELTA_BYTE_ARRAY (incremental) encoding
 pub fn encode(allocator: std.mem.Allocator, values: []const []const u8) Error![]u8 {
-    if (values.len == 0) {
-        // Encode empty prefix and suffix lengths
-        const empty_prefixes = delta_binary_packed_encoder.encodeInt32(allocator, &.{}) catch return error.OutOfMemory;
-        defer allocator.free(empty_prefixes);
-        const empty_suffixes = delta_binary_packed_encoder.encodeInt32(allocator, &.{}) catch return error.OutOfMemory;
-        defer allocator.free(empty_suffixes);
-
-        const result = allocator.alloc(u8, empty_prefixes.len + empty_suffixes.len) catch return error.OutOfMemory;
-        @memcpy(result[0..empty_prefixes.len], empty_prefixes);
-        @memcpy(result[empty_prefixes.len..], empty_suffixes);
-        return result;
-    }
-
     // Compute prefix lengths and suffixes
     const prefix_lengths = allocator.alloc(i32, values.len) catch return error.OutOfMemory;
     defer allocator.free(prefix_lengths);
@@ -70,21 +57,7 @@ pub fn encode(allocator: std.mem.Allocator, values: []const []const u8) Error![]
     defer allocator.free(encoded_suffixes);
 
     // Combine: prefix_lengths | suffix_lengths | suffix_bytes
-    const partial = std.math.add(usize, encoded_prefixes.len, encoded_suffixes.len) catch return error.OutOfMemory;
-    const total_len = std.math.add(usize, partial, suffixes.items.len) catch return error.OutOfMemory;
-    const result = allocator.alloc(u8, total_len) catch return error.OutOfMemory;
-    errdefer allocator.free(result);
-
-    var pos: usize = 0;
-    @memcpy(result[pos..][0..encoded_prefixes.len], encoded_prefixes);
-    pos += encoded_prefixes.len;
-
-    @memcpy(result[pos..][0..encoded_suffixes.len], encoded_suffixes);
-    pos += encoded_suffixes.len;
-
-    @memcpy(result[pos..][0..suffixes.items.len], suffixes.items);
-
-    return result;
+    return std.mem.concat(allocator, u8, &.{ encoded_prefixes, encoded_suffixes, suffixes.items });
 }
 
 /// Find the length of the common prefix between two byte slices

@@ -43,11 +43,6 @@ pub fn encodeFloat16(allocator: std.mem.Allocator, values: []const f16) ![]u8 {
 /// Each value must have exactly type_length bytes.
 pub fn encodeFixedByteArray(allocator: std.mem.Allocator, values: []const []const u8, type_length: usize) ![]u8 {
     const num_values = values.len;
-
-    if (num_values == 0) {
-        return try allocator.alloc(u8, 0);
-    }
-
     const total = std.math.mul(usize, num_values, type_length) catch return error.OutOfMemory;
     const result = try allocator.alloc(u8, total);
     errdefer allocator.free(result);
@@ -71,11 +66,6 @@ pub fn encodeFixedByteArray(allocator: std.mem.Allocator, values: []const []cons
 fn encodeGeneric(comptime T: type, allocator: std.mem.Allocator, values: []const T) ![]u8 {
     const byte_width = @sizeOf(T);
     const num_values = values.len;
-
-    if (num_values == 0) {
-        return try allocator.alloc(u8, 0);
-    }
-
     const total = std.math.mul(usize, num_values, byte_width) catch return error.OutOfMemory;
     const result = try allocator.alloc(u8, total);
     errdefer allocator.free(result);

@@ -11,9 +11,9 @@
 //! - Suffixes: concatenated raw suffix bytes
 //!
 //! Example: ["apple", "application", "apply"]
-//! - "apple" -> prefix=0, suffix="apple"
-//! - "application" -> prefix=5, suffix="ication" (shares "apple" prefix... wait no)
-//! - Actually: "appl" is common, so prefix=4, suffix="ication"
+//! - "apple": prefix=0, suffix="apple"
+//! - "application": prefix=4, suffix="ication"
+//! - "apply": prefix=4, suffix="y"
 //!
 //! Reference: https://parquet.apache.org/docs/file-format/data-pages/encodings/#delta-strings-delta_byte_array--7
 
@@ -92,7 +92,7 @@ pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values:
     }
     
     // Build result values
-    const result = allocator.alloc([]u8, num_values) catch return error.OutOfMemory;
+    const result = allocator.alloc([]const u8, num_values) catch return error.OutOfMemory;
     var initialized: usize = 0;
     errdefer {
         for (result[0..initialized]) |slice| allocator.free(slice);
@@ -126,14 +126,10 @@ pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values:
         errdefer allocator.free(value);
         
         // Copy prefix from previous value
-        if (prefix_length > 0) {
-            @memcpy(value[0..prefix_length], last_value[0..prefix_length]);
-        }
+        @memcpy(value[0..prefix_length], last_value[0..prefix_length]);
         
         // Copy suffix from data
-        if (suffix_length > 0) {
-            @memcpy(value[prefix_length..], safe.slice(suffix_data, suffix_offset, suffix_length) catch return error.InsufficientData);
-        }
+        @memcpy(value[prefix_length..], safe.slice(suffix_data, suffix_offset, suffix_length) catch return error.InsufficientData);
         
         result[i] = value;
         initialized += 1;
@@ -141,16 +137,8 @@ pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values:
         suffix_offset += suffix_length;
     }
     
-    
-    // Cast to const slices
-    const const_result = allocator.alloc([]const u8, num_values) catch return error.OutOfMemory;
-    for (result, 0..) |v, i| {
-        const_result[i] = v;
-    }
-    allocator.free(result);
-    
     return .{
-        .values = const_result,
+        .values = result,
         .allocator = allocator,
     };
 }

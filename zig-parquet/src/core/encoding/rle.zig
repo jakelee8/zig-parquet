@@ -51,8 +51,7 @@ pub fn decodeInto(data: []const u8, bit_width: u5, result: anytype) !void {
             const num_packed_values = std.math.mul(usize, num_groups, 8) catch return error.EndOfData;
 
             const values_to_read = @min(num_packed_values, num_values - out_idx);
-            const out_slice = safe.sliceMutOf(T, result, out_idx, values_to_read) catch return error.EndOfData;
-            try decodeBitPacked(safe.slice(data, pos, data.len - pos) catch return error.EndOfData, bit_width, out_slice);
+            try decodeBitPacked(data[pos..], bit_width, result[out_idx..][0..values_to_read]);
             out_idx += values_to_read;
 
             // Advance position by the number of bytes used
@@ -85,10 +84,7 @@ pub fn decodeInto(data: []const u8, bit_width: u5, result: anytype) !void {
     }
 
     // Fill remaining with 0 if we didn't get enough values
-    while (out_idx < num_values) {
-        result[out_idx] = 0;
-        out_idx += 1;
-    }
+    @memset(result[out_idx..], 0);
 }
 
 /// Decode definition levels (special case for bool output)
@@ -97,7 +93,7 @@ pub fn decodeDefLevels(allocator: std.mem.Allocator, data: []const u8, bit_width
     const values = try decode(allocator, data, bit_width, num_values);
     defer allocator.free(values);
 
-    var result = try allocator.alloc(bool, num_values);
+    const result = try allocator.alloc(bool, num_values);
     for (0..num_values) |i| {
         result[i] = values[i] != 0;
     }

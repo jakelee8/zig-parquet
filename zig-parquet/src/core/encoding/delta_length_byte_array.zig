@@ -27,7 +27,7 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8, max_values: usize)
     // First, decode the lengths using DELTA_BINARY_PACKED
     var lengths_decoder = delta_binary_packed.Decoder(i32).init(data, max_values);
     const lengths = try lengths_decoder.decode(allocator);
-    errdefer allocator.free(lengths);
+    defer allocator.free(lengths);
     
     const values_start = lengths_decoder.pos;
     const values_data = data[values_start..];
@@ -62,8 +62,6 @@ pub fn decode(allocator: std.mem.Allocator, data: []const u8, max_values: usize)
         initialized += 1;
         offset += length;
     }
-    
-    allocator.free(lengths);
     
     return .{
         .values = result,

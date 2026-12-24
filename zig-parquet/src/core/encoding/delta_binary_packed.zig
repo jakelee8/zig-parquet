@@ -91,10 +91,6 @@ pub fn Decoder(comptime T: type) type {
             // First value is stored directly
             result[0] = self.first_value;
 
-            if (self.total_values == 1) {
-                return result;
-            }
-
             // Decode remaining values in blocks
             var values_decoded: usize = 1;
             var last_value = self.first_value;
@@ -107,10 +103,7 @@ pub fn Decoder(comptime T: type) type {
                 const min_delta = std.math.cast(T, min_delta_raw) orelse return error.InvalidValueCount;
 
                 // Read bit widths for each mini-block
-                if (self.num_mini_blocks > self.data.len - self.pos) {
-                    return error.InsufficientData;
-                }
-            const bit_widths = safe.slice(self.data, self.pos, self.num_mini_blocks) catch return error.InsufficientData;
+                const bit_widths = safe.slice(self.data, self.pos, self.num_mini_blocks) catch return error.InsufficientData;
                 self.pos += self.num_mini_blocks;
 
                 // Decode each mini-block
@@ -132,14 +125,11 @@ pub fn Decoder(comptime T: type) type {
                         if (bit_width > 64) return error.InvalidHeader;
                         const mini_block_bits = std.math.mul(usize, mini_block_size, bit_width) catch return error.InsufficientData;
                         const mini_block_bytes = mini_block_bits / 8 + @intFromBool(mini_block_bits % 8 != 0);
-                        if (mini_block_bytes > self.data.len - self.pos) {
-                            return error.InsufficientData;
-                        }
                         const packed_data = safe.slice(self.data, self.pos, mini_block_bytes) catch return error.InsufficientData;
                         self.pos += mini_block_bytes;
 
                         // Unpack and accumulate
-                        try self.unpackMiniBlock(packed_data, bit_width, min_delta, &last_value, safe.sliceMutOf(T, result, values_decoded, values_in_mini_block) catch return error.InsufficientData);
+                        unpackMiniBlock(packed_data, bit_width, min_delta, &last_value, result[values_decoded..][0..values_in_mini_block]);
                         values_decoded += values_in_mini_block;
                     }
                 }
@@ -209,19 +199,8 @@ pub fn Decoder(comptime T: type) type {
             return @bitCast((n >> 1) ^ (0 -% (n & 1)));
         }
 
-        fn unpackMiniBlock(
-            self: *Self,
-            packed_data: []const u8,
-            bit_width: u8,
-            min_delta: T,
-            last_value: *T,
-            output: []T,
-        ) Error!void {
-            _ = self;
-
-            // Validate bit_width is reasonable (max 64 bits for u64 values)
-            if (bit_width > 64) return error.InvalidHeader;
-
+        /// `bit_width` is at most 64.
+        fn unpackMiniBlock(packed_data: []const u8, bit_width: u8, min_delta: T, last_value: *T, output: []T) void {
             var bit_pos: usize = 0;
             const mask = if (bit_width >= 64) ~@as(u64, 0) else (@as(u64, 1) << (safe.castTo(u6, bit_width) catch unreachable)) - 1; // bit_width <= 64 from check above
 
@@ -243,13 +222,9 @@ pub fn Decoder(comptime T: type) type {
                 const value: u64 = @truncate(bits >> bit_offset);
                 const masked = value & mask;
 
-                // Add min_delta and accumulate
-                // The packed value is an unsigned offset from min_delta
-                // Do all arithmetic in i128 to avoid overflow, then truncate to T
-                const delta_i128: i128 = @as(i128, min_delta) + @as(i128, masked);
-                const last_i128: i128 = @as(i128, last_value.*);
-                const new_value_i128 = last_i128 + delta_i128;
-                const new_value: T = @truncate(@as(i64, @truncate(new_value_i128)));
+                // The packed value is an unsigned offset from min_delta. The sum wraps in T.
+                const offset: T = @bitCast(@as(@Int(.unsigned, @bitSizeOf(T)), @truncate(masked)));
+                const new_value = last_value.* +% min_delta +% offset;
                 out.* = new_value;
                 last_value.* = new_value;
 

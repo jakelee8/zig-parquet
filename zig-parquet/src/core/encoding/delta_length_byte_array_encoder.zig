@@ -21,11 +21,6 @@ pub const Error = error{
 
 /// Encode byte arrays using DELTA_LENGTH_BYTE_ARRAY encoding
 pub fn encode(allocator: std.mem.Allocator, values: []const []const u8) Error![]u8 {
-    if (values.len == 0) {
-        // Just encode empty lengths
-        return delta_binary_packed_encoder.encodeInt32(allocator, &.{}) catch return error.OutOfMemory;
-    }
-
     // Extract lengths
     const lengths = allocator.alloc(i32, values.len) catch return error.OutOfMemory;
     defer allocator.free(lengths);

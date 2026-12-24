@@ -29,10 +29,7 @@ pub fn encode(allocator: std.mem.Allocator, values: []const u32, bit_width: u5) 
     var i: usize = 0;
     while (i < values.len) {
         // Count consecutive equal values (RLE run)
-        var run_len: usize = 1;
-        while (i + run_len < values.len and values[i + run_len] == values[i] and run_len < 0x7FFFFFFF) {
-            run_len += 1;
-        }
+        const run_len = runLength(values[i..]);
 
         // Use RLE if we have at least 8 values (threshold for efficiency)
         // or if it's the last run
@@ -44,29 +41,28 @@ pub fn encode(allocator: std.mem.Allocator, values: []const u32, bit_width: u5) 
             // Encode as bit-packed run (groups of 8)
             // Find how many values until the next good RLE opportunity
             var pack_count: usize = 0;
-            var j = i;
-            while (j < values.len) {
-                var next_run: usize = 1;
-                while (j + next_run < values.len and values[j + next_run] == values[j]) {
-                    next_run += 1;
-                }
+            while (i + pack_count < values.len) {
+                const next_run = runLength(values[i + pack_count ..]);
                 if (next_run >= 8) break;
                 pack_count += next_run;
-                j += next_run;
             }
 
-            // Round up to multiple of 8
-            pack_count = @min(pack_count, values.len - i);
-            const groups = (pack_count + 7) / 8;
-            const actual_count = groups * 8;
-
-            try encodeBitPackedRun(&buffer, allocator, values[i..], @min(actual_count, values.len - i), bit_width);
-            i += @min(actual_count, values.len - i);
+            // Round up to multiple of 8, as far as the values go
+            const count = @min(std.mem.alignForward(usize, pack_count, 8), values.len - i);
+            try encodeBitPackedRun(&buffer, allocator, values[i..][0..count], bit_width);
+            i += count;
         }
     }
 
-    const result = try buffer.toOwnedSlice(allocator);
-    return result;
+    return buffer.toOwnedSlice(allocator);
+}
+
+/// The number of values at the start of `values`, which is not empty, that equal the first, at
+/// most 0x7FFFFFFF.
+fn runLength(values: []const u32) usize {
+    var len: usize = 1;
+    while (len < values.len and values[len] == values[0] and len < 0x7FFFFFFF) len += 1;
+    return len;
 }
 
 /// Encode an RLE run: (count << 1 | 0) followed by value bytes
@@ -85,15 +81,15 @@ fn encodeRleRun(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, value:
 }
 
 /// Encode a bit-packed run: (num_groups << 1 | 1) followed by packed bytes
-fn encodeBitPackedRun(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, values: []const u32, count: usize, bit_width: u5) !void {
+fn encodeBitPackedRun(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, values: []const u32, bit_width: u5) !void {
     // Number of groups of 8 values
-    const num_groups = (count + 7) / 8;
+    const num_groups = (values.len + 7) / 8;
 
     // Write indicator: num_groups << 1 | 1 (bit-packed flag)
     const indicator = (num_groups << 1) | 1;
     try writeVarInt(buffer, allocator, indicator);
 
-    // Pack values into bytes
+    // Pack values into bytes. The values that the last group lacks stay 0.
     const total_bits = num_groups * 8 * @as(usize, bit_width);
     const total_bytes = (total_bits + 7) / 8;
 
@@ -101,19 +97,9 @@ fn encodeBitPackedRun(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, 
     try buffer.appendNTimes(allocator, 0, total_bytes);
 
     var bit_pos: usize = 0;
-    for (0..count) |i| {
-        const value = if (i < values.len) values[i] else 0;
+    for (values) |value| {
         try writeBits(buffer.items[start_pos..], bit_pos, value, bit_width);
         bit_pos += bit_width;
-    }
-
-    // Pad remaining values in last group with 0
-    const remainder = count % 8;
-    if (remainder != 0) {
-        for (remainder..8) |_| {
-            // Already 0 from appendNTimes
-            bit_pos += bit_width;
-        }
     }
 }
 
@@ -179,22 +165,21 @@ fn encodeLevels(allocator: std.mem.Allocator, levels: []const u32, max_level: u8
 pub fn encodeLevelsWithLength(allocator: std.mem.Allocator, levels: []const u32, max_level: u8) ![]u8 {
     const encoded = try encodeLevels(allocator, levels, max_level);
     defer allocator.free(encoded);
-
-    const total = std.math.add(usize, 4, encoded.len) catch return error.OutOfMemory;
-    const result = try allocator.alloc(u8, total);
-    std.mem.writeInt(u32, result[0..4], try safe.castTo(u32, encoded.len), .little);
-    @memcpy(result[4..], encoded);
-
-    return result;
+    return prependLength(allocator, encoded);
 }
 
 /// Encode definition levels with a 4-byte length prefix (for V1 data pages)
 pub fn encodeDefLevelsWithLength(allocator: std.mem.Allocator, is_defined: []const bool) ![]u8 {
     const encoded = try encodeDefLevels(allocator, is_defined);
     defer allocator.free(encoded);
+    return prependLength(allocator, encoded);
+}
 
+/// A copy of `encoded` behind its length in 4 bytes.
+fn prependLength(allocator: std.mem.Allocator, encoded: []const u8) ![]u8 {
     const total = std.math.add(usize, 4, encoded.len) catch return error.OutOfMemory;
     const result = try allocator.alloc(u8, total);
+    errdefer allocator.free(result);
     std.mem.writeInt(u32, result[0..4], try safe.castTo(u32, encoded.len), .little);
     @memcpy(result[4..], encoded);
 
