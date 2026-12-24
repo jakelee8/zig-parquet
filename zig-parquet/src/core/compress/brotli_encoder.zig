@@ -15,6 +15,8 @@ const max_window_bits: u5 = 20;
 /// Each meta-block of this many bytes gets its own prefix codes.
 const max_block_len: usize = 1 << 18;
 
+/// Compresses `data` to a brotli stream, which the caller owns. Data of 4 GiB - 1 bytes or more
+/// returns `error.InvalidSize`.
 pub fn compress(allocator: std.mem.Allocator, data: []const u8) brotli.Error![]u8 {
     // `MatchFinder` holds positions as u32 and uses the largest for none. A Parquet page is
     // smaller than 2 GiB.
@@ -199,8 +201,9 @@ const MatchFinder = struct {
         var pos = start;
         while (pos < end) {
             var match = self.find(pos, end, last_distances) orelse {
-                self.insert(pos);
-                pos += 1;
+                // Search ever fewer positions of a long stretch without a match.
+                const next = @min(pos + 1 + ((pos - literals_start) >> 8), pos + 8, end);
+                while (pos < next) : (pos += 1) self.insert(pos);
                 continue;
             };
             self.insert(pos);
@@ -254,7 +257,10 @@ const DistanceCode = struct {
     }
 
     fn push(last: *LastDistances, distance: u32) void {
-        last.* = .{ distance, last[0], last[1], last[2] };
+        // Not `last.* = .{ distance, last[0], … }`: Zig stores each element before it reads the
+        // next, so all four would get `distance`.
+        std.mem.copyBackwards(u32, last[1..], last[0..3]);
+        last[0] = distance;
     }
 
     fn extraBits(self: DistanceCode) u5 {
@@ -508,6 +514,18 @@ test "brotli encoder makes repetitive and skewed data smaller" {
     var prng: std.Random.DefaultPrng = .init(7);
     for (data) |*byte| byte.* = 'a' + prng.random().uintLessThan(u8, 16);
     try expectRoundTrip(data, data.len * 60 / 100);
+}
+
+test "brotli encoder codes a distance by its place among the last four" {
+    var last: LastDistances = .{ 4, 11, 15, 16 };
+    for ([_]u32{ 100, 200, 300, 400 }) |distance| {
+        try std.testing.expect(DistanceCode.init(distance, &last).symbol >= 16);
+    }
+    try std.testing.expectEqual(LastDistances{ 400, 300, 200, 100 }, last);
+    try std.testing.expectEqual(3, DistanceCode.init(100, &last).symbol);
+    try std.testing.expectEqual(LastDistances{ 100, 400, 300, 200 }, last);
+    try std.testing.expectEqual(0, DistanceCode.init(100, &last).symbol);
+    try std.testing.expectEqual(LastDistances{ 100, 400, 300, 200 }, last);
 }
 
 test "brotli encoder adds a few bytes to data that does not compress" {

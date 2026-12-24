@@ -219,7 +219,9 @@ test "a Huffman code cut to the depth limit is complete" {
         @memset(&tree.len, 0);
         for (tree.freq[0..count]) |*freq| {
             freq.* = a;
-            a, b = .{ b, a +| b };
+            const next = a +| b;
+            a = b;
+            b = next;
         }
         try tree.build(std.testing.allocator, max_bits);
         var slots: u32 = 0;

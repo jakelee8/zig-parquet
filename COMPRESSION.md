@@ -23,7 +23,7 @@ Sizes of the `ReleaseSmall` builds with Zig 0.17.1 on 2026-12-24. 1 KB is 1,024 
 | `snappy` | 991 KB | +5 KB | No |
 | `gzip` | 1,038 KB | +52 KB | No |
 | `zstd` | 1,067 KB | +81 KB | No |
-| `brotli` | 1,194 KB | +208 KB | No |
+| `brotli` | 1,193 KB | +207 KB | No |
 | `zig-only` | 1,316 KB | +330 KB | No |
 | `c-snappy` | 1,033 KB | +47 KB | C++ |
 | `c-lz4` | 1,051 KB | +65 KB | C |
@@ -44,7 +44,7 @@ The module is `zig-out/bin/parquet_wasi.wasm` of `zig build -Dwasm_wasi -Doptimi
 | `gzip` | 611 KB | 143 KB | +11 KB |
 | `zstd` | 661 KB | 157 KB | +25 KB |
 | `brotli` | 763 KB | 180 KB | +48 KB |
-| `zig-only` | 878 KB | 213 KB | +81 KB |
+| `zig-only` | 878 KB | 212 KB | +80 KB |
 | `c-snappy` | 612 KB | 145 KB | +13 KB |
 | `c-lz4` | 615 KB | 142 KB | +10 KB |
 | `c-gzip` | 623 KB | 150 KB | +18 KB |
@@ -174,11 +174,11 @@ Cross-implementation tests validate interoperability between C libLZ4 and the Zi
 Pure Zig implementation of Brotli (RFC 7932) with no C dependencies.
 
 **Compressor** (`brotli_encoder.zig`):
-- LZ77 matching with hash chains of up to 16 candidates, and a search one byte later for a better match
+- LZ77 matching with hash chains of up to 16 candidates, and a search one byte later for a better match; it searches fewer positions in a long stretch without a match
 - Reuse of the last four distances
 - Prefix codes for literals, commands and distances, built for each meta-block of 256KB
 - Window of 64KB to 1MB, chosen by the size of the data
-- A meta-block that would not get smaller is stored uncompressed, so the output is at most a few bytes larger than the input
+- A meta-block that would not get smaller is stored uncompressed, which adds a few bytes per meta-block
 
 It uses no static dictionary, no context modeling and no block types. The C backend (`-Dcodecs=c-brotli`) uses all of them at quality 11: it makes smaller files and takes much more time.
 
