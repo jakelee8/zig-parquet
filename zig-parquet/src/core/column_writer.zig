@@ -781,17 +781,12 @@ pub fn writeColumnChunkInt96OptionalWithPathArray(
     };
     _ = try pages.writeCompressed(compressed_data, page_result.data.len, .{ .data = .{ .num_values = page_result.num_values, .encoding = .plain } });
 
-    // Create path array
-    const path = allocator.alloc([]const u8, path_in_schema.len) catch return error.OutOfMemory;
-    errdefer allocator.free(path);
-    for (path_in_schema, 0..) |seg, i| {
-        path[i] = allocator.dupe(u8, seg) catch return error.OutOfMemory;
-    }
+    const path = try dupePath(allocator, path_in_schema);
+    errdefer freePath(allocator, path);
 
-    // Build encodings list
-    const encodings = allocator.alloc(format.Encoding, 2) catch return error.OutOfMemory;
-    encodings[0] = .rle; // Definition levels
-    encodings[1] = .plain; // Values
+    // Definition levels, then values.
+    const encodings = try allocator.dupe(format.Encoding, &.{ .rle, .plain });
+    errdefer allocator.free(encodings);
 
     return ColumnChunkResult{
         .metadata = .{
