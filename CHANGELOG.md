@@ -47,7 +47,7 @@ All notable changes to this project will be documented in this file.
 - A memory writer whose buffer cannot grow returns `ZP_ERROR_OUT_OF_MEMORY` in C and WASM; it returned `ZP_ERROR_IO`. The write is final, as for a file.
 
 ### Fixed
-- **Data loss:** the Zig zstd encoder, the default for `.zstd`, could write wrong data for pages above 128 KiB, without an error. All releases since 0.2.0 have the fault. Files written this way cannot be repaired; write them again from their source.
+- **Data loss:** the Zig zstd encoder, the default for `.zstd`, could write wrong data for pages above 128 KiB, without an error. Releases 0.2.0 and 0.3.0 have the fault. Write such files again from their source, or recover them: the encoder took each block to start with repeat offsets 1, 4 and 8, so a zstd decoder that sets them to these at the start of every block returns the data that was written.
 - PyArrow could not read a dictionary-encoded column chunk with one distinct value, which `DynamicWriter` writes by default for a constant column.
 - A column could be labelled with an encoding that its bytes did not have, and then no reader could read it. RLE-encoded booleans lacked their length prefix.
 - `DynamicWriter.setValue`, `setStructField` and `appendNestedValue` copy the value they are given, at any depth, as `setBytes` does. They kept the caller's byte slices until the row group was written, so a reused buffer put wrong bytes in the file.
