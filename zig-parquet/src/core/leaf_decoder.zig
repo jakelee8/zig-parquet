@@ -66,8 +66,9 @@ const max_reserve_ratio: u64 = 16;
 
 /// Upper bound on the entries of one data page. The entries are reserved, and their levels
 /// decoded, before the values: a few bytes of run-length levels can declare billions of
-/// entries. By default, writers end pages far below this (PyArrow and this library at 1 MiB).
-const max_page_entries: usize = 64 * 1024 * 1024;
+/// entries. The writers of this library end every page at this many entries or before; by
+/// default, they and PyArrow end pages far below it (at 1 MiB).
+pub const max_page_entries: usize = 64 * 1024 * 1024;
 
 /// Alignment of the output buffers. The Arrow C Data Interface requires at least 8 bytes and
 /// recommends 64.
