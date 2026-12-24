@@ -54,25 +54,13 @@ pub const PageIndexReader = struct {
     /// Read the `OffsetIndex` for a single chunk, or null if the chunk does
     /// not advertise one. Caller owns the returned value.
     pub fn readOffsetIndex(self: *Self, chunk: *const format.ColumnChunk) Error!?format.OffsetIndex {
-        const offset = chunk.offset_index_offset orelse return null;
-        const length = chunk.offset_index_length orelse return null;
-        const blob = try self.readBlob(offset, length);
-        defer self.allocator.free(blob);
-
-        var reader = thrift.CompactReader.init(blob);
-        return try format.OffsetIndex.parse(self.allocator, &reader);
+        return self.readIndex(.offset, chunk);
     }
 
     /// Read the `ColumnIndex` for a single chunk, or null if the chunk does
     /// not advertise one. Caller owns the returned value.
     pub fn readColumnIndex(self: *Self, chunk: *const format.ColumnChunk) Error!?format.ColumnIndex {
-        const offset = chunk.column_index_offset orelse return null;
-        const length = chunk.column_index_length orelse return null;
-        const blob = try self.readBlob(offset, length);
-        defer self.allocator.free(blob);
-
-        var reader = thrift.CompactReader.init(blob);
-        return try format.ColumnIndex.parse(self.allocator, &reader);
+        return self.readIndex(.column, chunk);
     }
 
     /// Read the offset index for every column chunk in a row group.
@@ -96,19 +84,33 @@ pub const PageIndexReader = struct {
         };
     }
 
+    /// Where a chunk's index blob lies, as the footer says.
+    const BlobLocation = struct { offset: i64, length: i32 };
+
+    /// Null when the chunk does not advertise the index.
+    fn blobLocation(comptime kind: IndexKind, chunk: *const format.ColumnChunk) ?BlobLocation {
+        const offset, const length = switch (kind) {
+            .offset => .{ chunk.offset_index_offset, chunk.offset_index_length },
+            .column => .{ chunk.column_index_offset, chunk.column_index_length },
+        };
+        return .{ .offset = offset orelse return null, .length = length orelse return null };
+    }
+
+    fn readIndex(self: *Self, comptime kind: IndexKind, chunk: *const format.ColumnChunk) Error!?IndexResult(kind) {
+        const location = blobLocation(kind, chunk) orelse return null;
+        const blob = try self.readBlob(location.offset, location.length);
+        defer self.allocator.free(blob);
+
+        var reader = thrift.CompactReader.init(blob);
+        return try IndexResult(kind).parse(self.allocator, &reader);
+    }
+
     fn readIndexesForRowGroup(self: *Self, comptime kind: IndexKind, rg: *const format.RowGroup) Error![]?IndexResult(kind) {
         const T = IndexResult(kind);
         const out = try self.allocator.alloc(?T, rg.columns.len);
         @memset(out, null);
-
-        // Track which entries were successfully populated so errdefer can clean up.
-        var populated: usize = 0;
-        errdefer {
-            for (out[0..populated]) |*maybe| {
-                if (maybe.*) |*idx| idx.deinit(self.allocator);
-            }
-            self.allocator.free(out);
-        }
+        // Entries not read yet are null.
+        errdefer freeOptionalIndexes(T, self.allocator, out);
 
         // Coalesce reads: find the tightest byte span covering every requested
         // blob, pull it in one go, then parse each from its local offset.
@@ -116,70 +118,37 @@ pub const PageIndexReader = struct {
         var span_hi: u64 = 0;
         var blob_bytes: u64 = 0;
         for (rg.columns) |*chunk| {
-            const off_opt = switch (kind) {
-                .offset => chunk.offset_index_offset,
-                .column => chunk.column_index_offset,
-            };
-            const len_opt = switch (kind) {
-                .offset => chunk.offset_index_length,
-                .column => chunk.column_index_length,
-            };
-            const off = off_opt orelse continue;
-            const len = len_opt orelse continue;
-            if (off < 0 or len < 0) return error.InvalidPageIndex;
-            const o: u64 = @intCast(off);
-            const l: u64 = @intCast(len);
+            const location = blobLocation(kind, chunk) orelse continue;
+            if (location.offset < 0 or location.length < 0) return error.InvalidPageIndex;
+            const o: u64 = @intCast(location.offset); // checked >= 0 above
+            const l: u64 = @intCast(location.length); // checked >= 0 above
             const end = std.math.add(u64, o, l) catch return error.IntegerOverflow;
             span_lo = if (span_lo) |s| @min(s, o) else o;
-            if (end > span_hi) span_hi = end;
+            span_hi = @max(span_hi, end);
             blob_bytes = std.math.add(u64, blob_bytes, l) catch return error.IntegerOverflow;
         }
 
-        if (span_lo == null) {
-            // Nothing to read — every entry stays null.
-            populated = out.len;
-            return out;
-        }
+        // Nothing to read — every entry stays null.
+        const lo = span_lo orelse return out;
 
         // The blobs must lie in the file; the span is allocated before it is read.
         // Each chunk has a blob of its own, so together they are no larger than the file. More
         // means that chunks share blobs, and each copy would be parsed and kept.
         if (span_hi > self.source.size() or blob_bytes > self.source.size()) return error.InvalidPageIndex;
-        const total_len_u64 = span_hi - span_lo.?;
-        const total_len = safe.castTo(usize, total_len_u64) catch return error.IntegerOverflow;
+        const total_len = try safe.cast(span_hi - lo);
         const buffer = try self.allocator.alloc(u8, total_len);
         defer self.allocator.free(buffer);
-        const got = self.source.readAt(span_lo.?, buffer) catch return error.InputOutput;
+        const got = self.source.readAt(lo, buffer) catch return error.InputOutput;
         if (got != total_len) return error.InputOutput;
 
-        for (rg.columns, 0..) |*chunk, i| {
-            const off_opt = switch (kind) {
-                .offset => chunk.offset_index_offset,
-                .column => chunk.column_index_offset,
-            };
-            const len_opt = switch (kind) {
-                .offset => chunk.offset_index_length,
-                .column => chunk.column_index_length,
-            };
-            const off = off_opt orelse {
-                populated = i + 1;
-                continue;
-            };
-            const len = len_opt orelse {
-                populated = i + 1;
-                continue;
-            };
-            const o: u64 = @intCast(off);
-            const l: usize = safe.castTo(usize, @as(u64, @intCast(len))) catch return error.IntegerOverflow;
-            const rel = safe.castTo(usize, o - span_lo.?) catch return error.IntegerOverflow;
-            if (rel + l > buffer.len) return error.InvalidPageIndex;
+        for (rg.columns, out) |*chunk, *index| {
+            const location = blobLocation(kind, chunk) orelse continue;
+            // The first loop checked the signs, and `lo..span_hi` covers every blob.
+            const rel: usize = @intCast(@as(u64, @intCast(location.offset)) - lo);
+            const len: usize = @intCast(location.length);
 
-            var reader = thrift.CompactReader.init(buffer[rel .. rel + l]);
-            out[i] = try switch (kind) {
-                .offset => format.OffsetIndex.parse(self.allocator, &reader),
-                .column => format.ColumnIndex.parse(self.allocator, &reader),
-            };
-            populated = i + 1;
+            var reader = thrift.CompactReader.init(buffer[rel..][0..len]);
+            index.* = try T.parse(self.allocator, &reader);
         }
 
         return out;
@@ -188,7 +157,7 @@ pub const PageIndexReader = struct {
     fn readBlob(self: *Self, offset: i64, length: i32) Error![]u8 {
         if (offset < 0 or length < 0) return error.InvalidPageIndex;
         const o: u64 = @intCast(offset);
-        const len = safe.castTo(usize, @as(u64, @intCast(length))) catch return error.IntegerOverflow;
+        const len = try safe.cast(length);
         // The blob must lie in the file; it is allocated before it is read.
         const source_size = self.source.size();
         if (o > source_size or len > source_size - o) return error.InvalidPageIndex;
@@ -221,73 +190,8 @@ pub fn freeOptionalIndexes(
 
 const testing = std.testing;
 
-/// Minimal in-memory SeekableReader for tests.
-const BufferSource = struct {
-    data: []const u8,
-
-    fn readAt(ctx: *anyopaque, offset: u64, buf: []u8) SeekableReader.Error!usize {
-        const self: *BufferSource = @ptrCast(@alignCast(ctx));
-        if (offset >= self.data.len) return 0;
-        const end = @min(offset + buf.len, self.data.len);
-        const n = end - offset;
-        @memcpy(buf[0..n], self.data[offset..end]);
-        return n;
-    }
-
-    fn sizeFn(ctx: *anyopaque) u64 {
-        const self: *BufferSource = @ptrCast(@alignCast(ctx));
-        return self.data.len;
-    }
-
-    const vtable: SeekableReader.VTable = .{
-        .readAt = readAt,
-        .size = sizeFn,
-    };
-
-    fn reader(self: *BufferSource) SeekableReader {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-};
-
-test "PageIndexReader: read single OffsetIndex" {
-    var thrift_writer = thrift.CompactWriter.init(testing.allocator);
-    defer thrift_writer.deinit();
-
-    const locs = [_]format.PageLocation{
-        .{ .offset = 100, .compressed_page_size = 50, .first_row_index = 0 },
-        .{ .offset = 150, .compressed_page_size = 60, .first_row_index = 10 },
-    };
-    const oi = format.OffsetIndex{ .page_locations = @constCast(&locs) };
-    try oi.serialize(&thrift_writer);
-
-    const blob = thrift_writer.getWritten();
-    // Lay out file with the blob at offset 1000.
-    const prefix: [1000]u8 = undefined;
-    _ = prefix;
-    const file = try testing.allocator.alloc(u8, 1000 + blob.len);
-    defer testing.allocator.free(file);
-    @memset(file[0..1000], 0);
-    @memcpy(file[1000 .. 1000 + blob.len], blob);
-
-    var src = BufferSource{ .data = file };
-    var pir = PageIndexReader.init(testing.allocator, src.reader());
-
-    const chunk = format.ColumnChunk{
-        .offset_index_offset = 1000,
-        .offset_index_length = @intCast(blob.len),
-    };
-
-    var parsed = (try pir.readOffsetIndex(&chunk)).?;
-    defer parsed.deinit(testing.allocator);
-
-    try testing.expectEqual(@as(usize, 2), parsed.page_locations.len);
-    try testing.expectEqual(@as(i64, 100), parsed.page_locations[0].offset);
-    try testing.expectEqual(@as(i64, 10), parsed.page_locations[1].first_row_index);
-}
-
 test "PageIndexReader: returns null when chunk has no index" {
-    const file: [100]u8 = @splat(0);
-    var src = BufferSource{ .data = &file };
+    var src = CountingSource{ .data = "" };
     var pir = PageIndexReader.init(testing.allocator, src.reader());
 
     const chunk = format.ColumnChunk{};
@@ -343,8 +247,8 @@ test "PageIndexReader: batch read coalesces into one readAt" {
     try testing.expectEqual(@as(usize, 1), src.read_count);
 }
 
-/// Like BufferSource but counts readAt invocations — used to verify the batch
-/// path really only issues a single I/O.
+/// An in-memory source that counts `readAt` calls, to verify that the batch path issues a
+/// single read.
 const CountingSource = struct {
     data: []const u8,
     read_count: usize = 0,

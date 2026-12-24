@@ -81,9 +81,9 @@ pub const DynamicReader = struct {
     /// Holds the footer and `metadata` (`parquet_reader.FooterInfo.arena`).
     footer_arena: std.heap.ArenaAllocator,
     checksum_options: ChecksumOptions,
-    /// `DynamicReaderOptions.io`.
     /// `DynamicReaderOptions.limits`.
     limits: parquet_reader.AllocationLimits = .{},
+    /// `DynamicReaderOptions.io`.
     decode_io: ?std.Io = null,
     _backend_cleanup: ?BackendCleanup = null,
     /// Storage of the read in progress (see `value_mod.RowStorage`): rows'
@@ -188,11 +188,7 @@ pub const DynamicReader = struct {
         column_index: usize,
         row_group_index: usize,
     ) ?format.Statistics {
-        if (row_group_index >= self.metadata.row_groups.len) return null;
-        const rg = self.metadata.row_groups[row_group_index];
-        if (column_index >= rg.columns.len) return null;
-        const col = rg.columns[column_index];
-        const meta = col.meta_data orelse return null;
+        const meta = self.getColumnMetaData(column_index, row_group_index) orelse return null;
         return meta.statistics;
     }
 
@@ -278,14 +274,9 @@ pub const DynamicReader = struct {
     /// Create a row iterator with column projection.
     /// Only the specified top-level columns are read and returned.
     pub fn rowIteratorProjected(self: *Self, col_indices: []const usize) RowIterator {
-        return .{
-            .reader = self,
-            .current_rows = null,
-            .cursor = 0,
-            .current_rg = 0,
-            .num_rgs = self.metadata.row_groups.len,
-            .col_indices = col_indices,
-        };
+        var iterator = self.rowIterator();
+        iterator.col_indices = col_indices;
+        return iterator;
     }
 
     /// Reads the columns of a row group as Arrow arrays: one `ArrowArray` per top-level
@@ -529,7 +520,7 @@ pub const DynamicReader = struct {
         // finish. Without a `decode_io`, each column is completed in its turn.
         const slots = try self.allocator.alloc(ColumnSlot, num_out);
         defer self.allocator.free(slots);
-        @memset(slots, .{});
+        @memset(slots, .empty);
         defer for (slots) |*slot| slot.release(self.allocator);
         const columns: RowColumnTask = .{
             .reader = self,
@@ -657,20 +648,23 @@ pub const DynamicReader = struct {
         ErrorSetOf(nested_rows.nodeValues) || std.mem.Allocator.Error || error{InvalidRowCount};
 
     /// What a column task leaves for `finishColumn`.
-    const ColumnSlot = struct {
+    const ColumnSlot = union(enum) {
+        empty,
         /// A flat byte-array column's values buffer, which its rows' values reference.
-        bytes: ?RowLeaf = null,
+        bytes: RowLeaf,
         /// A nested column whose leaves are decoded and whose values are not yet assembled.
-        node: ?*const schema_tree.Node = null,
-        leaves: ?[]RowLeaf = null,
+        nested: struct { node: *const schema_tree.Node, leaves: []RowLeaf },
 
         fn release(self: *ColumnSlot, allocator: std.mem.Allocator) void {
-            if (self.bytes) |*rl| rl.leaf.deinit(allocator);
-            if (self.leaves) |leaves| {
-                for (leaves) |*rl| rl.leaf.deinit(allocator);
-                allocator.free(leaves);
+            switch (self.*) {
+                .empty => {},
+                .bytes => |*rl| rl.leaf.deinit(allocator),
+                .nested => |column| {
+                    for (column.leaves) |*rl| rl.leaf.deinit(allocator);
+                    allocator.free(column.leaves);
+                },
             }
-            self.* = .{};
+            self.* = .empty;
         }
     };
 
@@ -696,10 +690,11 @@ pub const DynamicReader = struct {
                 const leaf_idx = if (node) |n| n.physical_start else top_idx;
                 // A byte-array leaf, which the written values reference, goes to the slot;
                 // from there `ColumnSlot.release` or `finishColumn` frees it.
-                slot.bytes = try self.writeLeaf(leaf_idx, i) orelse return;
+                const bytes = try self.writeLeaf(leaf_idx, i) orelse return;
+                slot.* = .{ .bytes = bytes };
             } else {
-                slot.node = node.?;
-                slot.leaves = try self.decodeNodeLeaves(node.?);
+                const leaves = try self.decodeNodeLeaves(node.?);
+                slot.* = .{ .nested = .{ .node = node.?, .leaves = leaves } };
             }
             if (self.in_task) try r.finishColumn(slot, try self.values.column(r, i), self.values.num_out, self.values.num_rows);
         }
@@ -741,14 +736,14 @@ pub const DynamicReader = struct {
     /// assembles a nested column's values into every `stride`-th entry of `out`. Not
     /// thread-safe.
     fn finishColumn(self: *Self, slot: *ColumnSlot, out: []Value, stride: usize, num_rows: usize) !void {
-        if (slot.bytes) |*rl| {
-            try self.adoptBytes(rl);
-            rl.leaf.deinit(self.allocator);
-            slot.bytes = null;
+        switch (slot.*) {
+            .empty => return,
+            .bytes => |*rl| try self.adoptBytes(rl),
+            .nested => |column| {
+                for (column.leaves) |*rl| try self.adoptBytes(rl);
+                try self.assembleNodeIntoRows(column.node, column.leaves, out, stride, num_rows);
+            },
         }
-        const leaves = slot.leaves orelse return;
-        for (leaves) |*rl| try self.adoptBytes(rl);
-        try self.assembleNodeIntoRows(slot.node.?, leaves, out, stride, num_rows);
         slot.release(self.allocator);
     }
 
@@ -823,13 +818,9 @@ pub const DynamicReader = struct {
 
     /// Read raw page data for a column chunk
     fn readColumnChunkData(self: *Self, chunk: *const format.ColumnChunk) ![]u8 {
-        return parquet_reader.readColumnChunkData(self.allocator, self.getSource(), chunk) catch |e| {
-            return switch (e) {
-                error.InvalidArgument => error.InvalidArgument,
-                error.OutOfMemory => error.OutOfMemory,
-                error.InputOutput => error.InputOutput,
-                else => error.InputOutput,
-            };
+        return parquet_reader.readColumnChunkData(self.allocator, self.getSource(), chunk) catch |e| switch (e) {
+            error.InvalidArgument, error.OutOfMemory => |kept| kept,
+            else => error.InputOutput,
         };
     }
 };
@@ -849,8 +840,7 @@ fn keptEntryRanges(
     defer if (starts) |s| allocator.free(s);
     if (rep_levels) |rep| {
         if (rep.len != num_entries) return error.InvalidPageData;
-        var count: usize = 0;
-        for (rep) |lv| count += @intFromBool(lv == 0);
+        const count = std.mem.countScalar(leaf_decoder.Level, rep, 0);
         const s = try allocator.alloc(usize, count + 1);
         starts = s;
         var k: usize = 0;
