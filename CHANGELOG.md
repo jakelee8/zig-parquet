@@ -5,8 +5,8 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Breaking changes
-- Both writers, and with them the C and WASM writers, split data pages at about 1 MiB by default; they wrote one page per column chunk. A null `max_page_size` still writes one page. `DynamicWriter.setMaxPageSize` takes `?usize`.
-- `max_page_size` (default 128 MiB) also limits uncompressed and dictionary pages on read. Files that the writers of 0.3.0 wrote uncompressed, with a column above that size in one row group, need a raised `max_page_size`; the C and WASM row readers have no option for it.
+- Both writers, and with them the C and WASM writers, split data pages at about 1 MiB by default; they wrote one page per column chunk. With a null `max_page_size`, a page ends only at 64 Mi entries. `DynamicWriter.setMaxPageSize` takes `?usize`.
+- `max_page_size` (default 128 MiB) also limits uncompressed and dictionary pages on read. Files that the writers of 0.3.0 wrote uncompressed, with a column above that size in one row group, need a raised `max_page_size`; `zp_row_reader_set_limits` raises it for the C and WASM row readers.
 - The row API returns an error for a row group that claims no rows while its columns hold some, or that lacks column chunks. It returned no rows.
 - An encoding that does not fit a column returns `error.UnsupportedEncoding` where it is set: `addColumn`, `addColumnNested`, `setPathProperties`, `setIntEncoding`, `setFloatEncoding`, and `Writer` init for `ColumnDef.value_encoding`. `.rle_dictionary` asks for a dictionary; BOOLEAN and FIXED_LEN_BYTE_ARRAY columns have none. `DynamicWriter` now accepts `.delta_length_byte_array` and `.delta_byte_array` for byte array columns and `.byte_stream_split` for fixed-length ones.
 - The typed `Writer` applies `ColumnDef.value_encoding` to every leaf of every column, not only to flat FIXED_LEN_BYTE_ARRAY columns.
@@ -20,7 +20,7 @@ All notable changes to this project will be documented in this file.
 - `pqi validate` ends with `Invalid` when the footer's row count differs from the sum of its row groups'. `pqi cat`, `head`, `count` and `stats` count the rows of the row groups.
 - `pqi` names a nested column by its dotted path, such as `address.city`. `pqi column` rejects a name that several columns have, and lists their numbers and paths; `[2]` selects a column by its number. `pqi cat` and `head` show nested values in a table as JSON.
 - A column whose number of rows differs from its row group's returns `error.InvalidRowCount` in the row API, `readColumns` and batches with `read_ahead`. Before, the row API filled missing rows with nulls and dropped extra ones.
-- Reads refuse a column that decodes to more than 4 GiB (1 GiB on 32-bit targets) held at once, and row reads refuse more than 256 Mi values (rows times columns) per row group, with `error.AllocationLimitExceeded`. Raise the limits with `.limits`: `max_decoded_size` and `max_row_values`. C and WASM streams take `max_decoded_size` in `zp_stream_options`; the C and WASM row readers have the default limits.
+- Reads refuse a column that decodes to more than 4 GiB (1 GiB on 32-bit targets) held at once, and row reads refuse more than 256 Mi values (rows times columns) per row group, with `error.AllocationLimitExceeded`. Raise the limits with `.limits`: `max_decoded_size` and `max_row_values`. C and WASM streams take `max_decoded_size` in `zp_stream_options`, and the C and WASM row readers take both limits in `zp_row_reader_set_limits`.
 - `pqi cat` refuses to hold more than 256 Mi values (rows times columns) at once: those of a row group with `--json`, those of the file for a table. Raise the limit with `--max-values`.
 - Arrow export writes 8-bit and 16-bit integer columns with 1 and 2 bytes per value, the width of their formats (`c`, `C`, `s`, `S`). Before, the buffers held 4-byte values, and Arrow consumers read wrong numbers. Zig code that read these buffers as `i32` must read the narrower type.
 - Arrow export ignores a logical or converted type that the Parquet format does not allow on the column's physical type, and exports the physical type.
@@ -56,6 +56,9 @@ All notable changes to this project will be documented in this file.
 - A decimal scale below 0 or above the precision is refused with `error.InvalidSchema` on Arrow import; the file could not be read.
 - Flat map columns take Arrow keys and values of logical types in their own formats, and flat list columns take large lists.
 - A C or WASM writer whose output refused the first write of the schema takes no new schema; it wrote a damaged file.
+- With a null `max_page_size`, or one above 8 MiB, the writers could put more than 64 Mi entries in a page, which this library does not read. They end the page there. A list or map row of more entries returns `error.ValueTooLarge`.
+- `PageHeader.serialize` left out the V2 data page header.
+- `pqi` repeated a long group name for each leaf and column chunk, so a footer of 1 MB could print gigabytes. Where the paths of a listing take more than 16 MiB, it prints the end of each path longer than 256 bytes or more.
 - `zp_codec_supported` (C and WASM) returned 0 for gzip, LZ4 and brotli in builds that have only the Zig codecs, which read and write them.
 - The WASM TypeScript declarations of the examples give `ZP_CODEC_BROTLI`, `ZP_CODEC_ZSTD` and `ZP_CODEC_LZ4_RAW` the values 4, 6 and 7. The freestanding WASM example's module exports the library's API again.
 - `libparquet.h` says that limit errors are `ZP_ERROR_OUT_OF_MEMORY`, that buffers and callbacks must outlive open streams, that an Arrow writer takes one row group, and that the row group size has no effect on it.
@@ -132,6 +135,7 @@ All notable changes to this project will be documented in this file.
 - `exportProjectedSchemaAsArrow` returns the Arrow schema of selected columns without reading data.
 - `AllocationLimits` is exported and configurable per read.
 - C and WASI: `zp_reader_get_stream_with_options` takes a `zp_stream_options` struct (columns, row groups, rows per batch, `ZP_STREAM_LARGE_OFFSETS`, threads, read-ahead, `max_page_size`). The struct starts with its size, so later fields can be added. The freestanding WASM build has `zp_reader_stream_init_with_options`, `zp_arrow_array_release` and `zp_arrow_schema_release`.
+- C and WASM: `zp_row_reader_set_limits` sets the page, column and value limits of a row reader.
 - `max_page_size` on the typed `Writer`; nested columns are split into pages that start at a row.
 - `ColumnDef.map_value_logical_type`.
 - Root `Makefile` (`make test`, `make test-lib FILTER=...`, `make examples`, `make wasm`, `make validate-wild`).
