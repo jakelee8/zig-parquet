@@ -10,22 +10,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
-    var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
-    const stderr = &stderr_writer.interface;
-
-    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err| {
-        try stderr.print("Error: Cannot open file '{s}': {}\n", .{ file_path, err });
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    const file = try helpers.openFile(io, file_path);
     defer file.close(io);
 
-    var reader = parquet.openFileDynamic(allocator, file, io, .{}) catch |err| {
-        try stderr.print("Error: Cannot read parquet file: {}\n", .{err});
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    var reader = try helpers.openReader(allocator, io, file, .{});
     defer reader.deinit();
 
     var leaves = try helpers.Leaves.init(allocator, reader.getSchema(), reader.metadata.row_groups);
@@ -63,12 +51,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
                 helpers.codecToString(meta.codec),
             });
 
-            // Encodings
             try stdout.writeAll("         encodings: ");
-            for (meta.encodings, 0..) |enc, i| {
-                if (i > 0) try stdout.writeAll(", ");
-                try stdout.writeAll(helpers.encodingToString(enc));
-            }
+            try helpers.printEncodings(stdout, meta.encodings);
             try stdout.writeAll("\n");
 
             // Sizes

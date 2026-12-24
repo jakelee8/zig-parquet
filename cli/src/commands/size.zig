@@ -9,29 +9,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
-    var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
-    const stderr = &stderr_writer.interface;
-
-    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err| {
-        try stderr.print("Error: Cannot open file '{s}': {}\n", .{ file_path, err });
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    const file = try helpers.openFile(io, file_path);
     defer file.close(io);
 
-    const file_stat = file.stat(io) catch |err| {
-        try stderr.print("Error: Cannot stat file: {}\n", .{err});
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    const file_stat = file.stat(io) catch |err| try helpers.fail(io, "Error: Cannot stat file: {}\n", .{err});
     const file_size = file_stat.size;
 
-    var reader = parquet.openFileDynamic(allocator, file, io, .{}) catch |err| {
-        try stderr.print("Error: Cannot read parquet file: {}\n", .{err});
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    var reader = try helpers.openReader(allocator, io, file, .{});
     defer reader.deinit();
 
     // Compute footer size from the last 8 bytes: 4 bytes footer length + 4 bytes PAR1 magic
@@ -77,10 +61,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     for (reader.metadata.row_groups) |rg| {
         for (rg.columns, 0..) |col, col_idx| {
             if (col.meta_data) |meta| {
-                const cs: u64 = if (meta.total_compressed_size > 0)
-                    @intCast(meta.total_compressed_size)
-                else
-                    0;
+                const cs = std.math.cast(u64, meta.total_compressed_size) orelse 0;
                 if (col_idx < num_columns) {
                     col_sizes[col_idx] +|= cs;
                 }

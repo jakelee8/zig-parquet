@@ -20,39 +20,28 @@ pub const ValidateOptions = struct {
     validate_checksum: bool = true,
 };
 
-pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !void {
-    return runWithOptions(allocator, io, file_path, .{});
+/// Ends the command after `step` failed.
+fn invalid(stdout: *std.Io.Writer, step: []const u8, reason: []const u8) !noreturn {
+    try stdout.print("  {s}: FAILED ({s})\nInvalid\n", .{ step, reason });
+    try stdout.flush();
+    std.process.exit(1);
 }
 
-pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, options: ValidateOptions) !void {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, options: ValidateOptions) !void {
     var stdout_buf: [8192]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
-    var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
-    const stderr = &stderr_writer.interface;
-    _ = stderr;
-
     try stdout.print("Validating: {s}\n", .{file_path});
 
     // Step 1: Open the file
-    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err| {
-        try stdout.print("  File access: FAILED ({s})\n", .{@errorName(err)});
-        try stdout.writeAll("Invalid\n");
-        try stdout.flush();
-        std.process.exit(1);
-    };
+    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err|
+        try invalid(stdout, "File access", @errorName(err));
     defer file.close(io);
 
     // Step 2: Check magic bytes
     const magic_ok = checkMagicBytes(file, io) catch false;
-    if (!magic_ok) {
-        try stdout.writeAll("  Magic bytes: FAILED (not a valid parquet file)\n");
-        try stdout.writeAll("Invalid\n");
-        try stdout.flush();
-        std.process.exit(1);
-    }
+    if (!magic_ok) try invalid(stdout, "Magic bytes", "not a valid parquet file");
     try stdout.writeAll("  Magic bytes: OK\n");
 
     // Step 3: Initialize DynamicReader (parses metadata)
@@ -62,12 +51,7 @@ pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []con
             .validate_page_checksum = options.validate_checksum,
             .strict_checksum = false, // Missing CRC is OK
         },
-    }) catch |err| {
-        try stdout.print("  Metadata: FAILED ({s})\n", .{@errorName(err)});
-        try stdout.writeAll("Invalid\n");
-        try stdout.flush();
-        std.process.exit(1);
-    };
+    }) catch |err| try invalid(stdout, "Metadata", @errorName(err));
     defer reader.deinit();
 
     const num_columns = reader.getNumColumns();
@@ -86,12 +70,7 @@ pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []con
     }
 
     // Reading needs the schema to be a tree with a root group.
-    var columns = cat.Columns.init(allocator, &reader) catch |err| {
-        try stdout.print("  Schema: FAILED ({s})\n", .{@errorName(err)});
-        try stdout.writeAll("Invalid\n");
-        try stdout.flush();
-        std.process.exit(1);
-    };
+    var columns = cat.Columns.init(allocator, &reader) catch |err| try invalid(stdout, "Schema", @errorName(err));
     defer columns.deinit(allocator);
 
     // Step 4: Validate each row group by reading all data
