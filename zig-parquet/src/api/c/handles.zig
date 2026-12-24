@@ -1,46 +1,29 @@
-//! Opaque handle types for the C ABI.
-//!
-//! ReaderHandle and WriterHandle own all resources needed for their
-//! respective Parquet operations and manage cleanup on close.
+//! The C ABI's handles: the shared handle types (`api/shared/handles.zig`) and how the C ABI
+//! opens them over its callbacks and over files.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const ErrorContext = @import("error.zig").ErrorContext;
+const shared = @import("../shared/handles.zig");
 
-const handle_helpers = @import("../handle_helpers.zig");
-const format = @import("../../core/format.zig");
-const arrow = @import("../../core/arrow.zig");
-const arrow_batch = @import("../../core/arrow_batch.zig");
 const seekable_reader = @import("../../core/seekable_reader.zig");
 const parquet_reader = @import("../../core/parquet_reader.zig");
 const write_target = @import("../../core/write_target.zig");
-const core_writer = @import("../../core/writer.zig");
-const column_def_mod = @import("../../core/column_def.zig");
-const core_dynamic = @import("../../core/dynamic_reader.zig");
-const value_mod = @import("../../core/value.zig");
 
-const BufferReader = @import("../../io/buffer_reader.zig").BufferReader;
-const CallbackReader = @import("../../io/callback_reader.zig").CallbackReader;
 const FileReader = @import("../../io/file_reader.zig").FileReader;
-const BufferTarget = @import("../../io/buffer_target.zig").BufferTarget;
-const CallbackWriter = @import("../../io/callback_writer.zig").CallbackWriter;
 const FileTarget = @import("../../io/file_target.zig").FileTarget;
 
-pub const SeekableReader = seekable_reader.SeekableReader;
-pub const WriteTarget = write_target.WriteTarget;
-pub const ArrowSchema = arrow.ArrowSchema;
-pub const ArrowArray = arrow.ArrowArray;
-pub const Writer = core_writer.Writer;
-pub const ColumnDef = column_def_mod.ColumnDef;
+const SeekableReader = seekable_reader.SeekableReader;
+const WriteTarget = write_target.WriteTarget;
+const Source = shared.Source;
+const Backend = shared.Backend;
+
+pub const ReaderHandle = shared.ReaderHandle;
+pub const WriterHandle = shared.WriterHandle;
+pub const RowReaderHandle = shared.RowReaderHandle;
+pub const RowWriterHandle = shared.RowWriterHandle;
+pub const TypeInfo = shared.TypeInfo;
 
 const Allocator = std.mem.Allocator;
-
-/// Backing allocator of the C ABI handles (readers, writers, row readers and row writers)
-/// and of the data they hold and return. `page_allocator` maps memory from the OS for each
-/// allocation: reading all columns of a 10-million-row file makes 17,000 to 25,000
-/// allocations, and with it the C stream took 194-197 ms against 150-159 ms through the
-/// Zig API with `smp_allocator`. `smp_allocator` needs a multi-threaded build.
-const backing_allocator = if (builtin.single_threaded) std.heap.page_allocator else std.heap.smp_allocator;
+const backing_allocator = shared.backing_allocator;
 
 /// Lazily-initialized blocking I/O backend for file operations.
 var c_io_threaded: ?std.Io.Threaded = null;
@@ -121,674 +104,156 @@ pub const CWriteCallbackAdapter = struct {
 };
 
 // ============================================================================
-// Reader Handle
+// Inputs and outputs
 // ============================================================================
 
-const ReaderBackend = union(enum) {
-    buffer: *BufferReader,
-    callback: *CCallbackAdapter,
-    file: *FileReader,
-};
-
-pub const ReaderHandle = struct {
-    allocator: Allocator,
-    source: SeekableReader,
-    metadata: format.FileMetaData,
-    /// Holds the footer and `metadata` (`parquet_reader.FooterInfo.arena`).
-    footer_arena: std.heap.ArenaAllocator,
-    backend: ReaderBackend,
-    err_ctx: ErrorContext = .{},
-
-    /// Streams open on this reader. They hold a pointer to it, so `requestClose` with streams
-    /// open frees the handle when the last one is released instead of at once.
-    open_streams: usize = 0,
-    close_requested: bool = false,
-
-    /// Frees the handle now, or, while streams are open, when the last is released.
-    pub fn requestClose(self: *ReaderHandle) void {
-        if (self.open_streams > 0) {
-            self.close_requested = true;
-            return;
-        }
-        self.close();
-    }
-
-    pub fn streamOpened(self: *ReaderHandle) void {
-        self.open_streams += 1;
-    }
-
-    /// Called after a stream's own memory is freed; may free the handle.
-    pub fn streamReleased(self: *ReaderHandle) void {
-        self.open_streams -= 1;
-        if (self.open_streams == 0 and self.close_requested) self.close();
-    }
-
-    /// Reads the footer through `source` into the new handle `self`. The footer is the last
-    /// thing an open does, so its arena cannot leak.
-    fn init(self: *ReaderHandle, allocator: Allocator, source: SeekableReader, backend: ReaderBackend) !void {
-        const info = try parquet_reader.parseFooter(allocator, source);
-        self.* = .{
-            .allocator = allocator,
-            .source = source,
-            .metadata = info.metadata,
-            .footer_arena = info.arena,
-            .backend = backend,
-        };
-    }
-
-    pub fn openMemory(data: [*]const u8, len: usize) !*ReaderHandle {
-        const allocator = backing_allocator;
-        const br = try allocator.create(BufferReader);
-        errdefer allocator.destroy(br);
-        br.* = BufferReader.init(data[0..len]);
-
-        const handle = try allocator.create(ReaderHandle);
-        errdefer allocator.destroy(handle);
-        try handle.init(allocator, br.reader(), .{ .buffer = br });
-        return handle;
-    }
-
-    pub fn openCallbacks(
-        ctx: ?*anyopaque,
-        read_at_fn: *const fn (?*anyopaque, u64, [*]u8, usize, *usize) callconv(.c) c_int,
-        size_fn: *const fn (?*anyopaque) callconv(.c) u64,
-    ) !*ReaderHandle {
-        const allocator = backing_allocator;
-        const adapter = try allocator.create(CCallbackAdapter);
-        errdefer allocator.destroy(adapter);
-        adapter.* = .{
-            .user_ctx = ctx,
-            .c_read_at = read_at_fn,
-            .c_size = size_fn,
-        };
-
-        const handle = try allocator.create(ReaderHandle);
-        errdefer allocator.destroy(handle);
-        try handle.init(allocator, adapter.reader(), .{ .callback = adapter });
-        return handle;
-    }
-
-    pub fn openFile(path: [*:0]const u8) !*ReaderHandle {
-        const allocator = backing_allocator;
-        const io = cIo();
-        const fr = try allocator.create(FileReader);
-        errdefer allocator.destroy(fr);
-
-        const handle = try allocator.create(ReaderHandle);
-        errdefer allocator.destroy(handle);
-
-        const file = std.Io.Dir.cwd().openFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
-        errdefer file.close(io);
-        fr.* = try FileReader.init(file, io);
-
-        try handle.init(allocator, fr.reader(), .{ .file = fr });
-        return handle;
-    }
-
-    pub fn close(self: *ReaderHandle) void {
-        const allocator = self.allocator;
-        self.footer_arena.deinit();
-
-        switch (self.backend) {
-            .buffer => |br| allocator.destroy(br),
-            .callback => |cb| allocator.destroy(cb),
-            .file => |fr| {
-                fr.file.close(fr.io);
-                allocator.destroy(fr);
-            },
-        }
-
-        allocator.destroy(self);
-    }
-};
-
-// ============================================================================
-// Writer Handle
-// ============================================================================
-
-const WriterBackend = union(enum) {
-    buffer: *BufferTarget,
-    callback: *CWriteCallbackAdapter,
-    file: *FileTarget,
-};
-
-pub const WriterHandle = struct {
-    allocator: Allocator,
-    state: union(enum) {
-        no_schema,
-        /// The output refused the magic. Another Writer would count its offsets from 0, so the
-        /// handle takes none.
-        refused,
-        open: *Writer,
-    } = .no_schema,
-    backend: WriterBackend,
-    column_defs: ?[]ColumnDef = null,
-    err_ctx: ErrorContext = .{},
-
-    pub fn openMemory() !*WriterHandle {
-        const allocator = backing_allocator;
-        const bt = try allocator.create(BufferTarget);
-        errdefer allocator.destroy(bt);
-        bt.* = BufferTarget.init(allocator);
-
-        const handle = try allocator.create(WriterHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .buffer = bt },
-        };
-        return handle;
-    }
-
-    pub fn openCallbacks(
-        ctx: ?*anyopaque,
-        write_fn: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) c_int,
-        close_fn: ?*const fn (?*anyopaque) callconv(.c) c_int,
-    ) !*WriterHandle {
-        const allocator = backing_allocator;
-        const adapter = try allocator.create(CWriteCallbackAdapter);
-        errdefer allocator.destroy(adapter);
-        adapter.* = .{
-            .user_ctx = ctx,
-            .c_write = write_fn,
-            .c_close = close_fn,
-        };
-
-        const handle = try allocator.create(WriterHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .callback = adapter },
-        };
-        return handle;
-    }
-
-    pub fn openFile(path: [*:0]const u8) !*WriterHandle {
-        const allocator = backing_allocator;
-        const io = cIo();
-        const ft = try allocator.create(FileTarget);
-        errdefer allocator.destroy(ft);
-
-        const handle = try allocator.create(WriterHandle);
-        errdefer allocator.destroy(handle);
-
-        // Last, so that a failed open leaves no descriptor behind and the file as it was.
-        const file = std.Io.Dir.cwd().createFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
-        ft.* = FileTarget.init(file, io);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .file = ft },
-        };
-        return handle;
-    }
-
-    pub fn getTarget(self: *WriterHandle) WriteTarget {
-        return switch (self.backend) {
-            .buffer => |bt| bt.target(),
-            .callback => |cb| cb.target(),
-            .file => |ft| ft.target(),
-        };
-    }
-
-    /// The Arrow writer, once a schema is set.
-    pub fn writer(self: *const WriterHandle) ?*Writer {
-        return switch (self.state) {
-            .open => |w| w,
-            .no_schema, .refused => null,
-        };
-    }
-
-    /// Whether the output refused a write, which ends the handle. The writer holds that
-    /// failure.
-    pub fn outputRefused(self: *const WriterHandle) bool {
-        return switch (self.state) {
-            .no_schema => false,
-            .refused => true,
-            .open => |w| w.target_writer.failure != null,
-        };
-    }
-
-    /// Set schema from Arrow and create the internal Writer.
-    pub fn setSchema(self: *WriterHandle, schema: *const ArrowSchema) !void {
-        if (self.state != .no_schema) return error.InvalidState;
-
-        const allocator = self.allocator;
-        const col_defs = try arrow_batch.importSchemaFromArrow(allocator, schema);
-        errdefer arrow_batch.freeImportedColumnDefs(allocator, col_defs);
-        // importSchemaFromArrow copies the names, so `schema` can be released after this.
-
-        const w = try allocator.create(Writer);
-        errdefer allocator.destroy(w);
-        w.* = Writer.initWithTarget(allocator, self.getTarget(), col_defs) catch |e| {
-            // A file or a callback refuses a write with this error only. A memory buffer that
-            // could not grow has taken nothing of the magic, so another Writer can start in it.
-            if (e == error.WriteError) self.state = .refused;
-            return e;
-        };
-
-        self.state = .{ .open = w };
-        self.column_defs = col_defs;
-    }
-
-    /// Without a schema there is no file to finalize: `error.InvalidState`.
-    pub fn close(self: *WriterHandle) !void {
-        const w = self.writer() orelse return error.InvalidState;
-        try w.close();
-    }
-
-    pub fn deinit(self: *WriterHandle) void {
-        const allocator = self.allocator;
-
-        if (self.writer()) |w| {
-            w.deinit();
-            allocator.destroy(w);
-        }
-
-        if (self.column_defs) |defs| arrow_batch.freeImportedColumnDefs(allocator, defs);
-
-        switch (self.backend) {
-            .buffer => |bt| {
-                bt.deinit();
-                allocator.destroy(bt);
-            },
-            .callback => |cb| allocator.destroy(cb),
-            .file => |ft| {
-                ft.file.close(ft.io);
-                allocator.destroy(ft);
-            },
-        }
-
-        allocator.destroy(self);
-    }
-};
-
-// ============================================================================
-// Row Reader Handle (cursor-based, non-Arrow)
-// ============================================================================
-
-pub const RowReaderHandle = struct {
-    allocator: Allocator,
-    reader: core_dynamic.DynamicReader,
-    current_rows: ?[]value_mod.Row = null,
-    cursor: usize = 0,
-    col_names: [][:0]u8,
-    auto_rg_index: usize = 0,
-    err_ctx: ErrorContext = .{},
-
-    pub fn openMemory(data: [*]const u8, len: usize) !*RowReaderHandle {
-        const allocator = backing_allocator;
-        const br = try allocator.create(BufferReader);
-        br.* = BufferReader.init(data[0..len]);
-
-        var dr = core_dynamic.DynamicReader.initFromSeekable(allocator, br.reader(), .{}) catch |e| {
-            allocator.destroy(br);
-            return e;
-        };
-        dr._backend_cleanup = .{ .ptr = @ptrCast(br), .deinit_fn = &bufferCleanup };
-        return finishInit(allocator, dr);
-    }
-
-    pub fn openCallbacks(
-        ctx: ?*anyopaque,
-        read_at_fn: *const fn (?*anyopaque, u64, [*]u8, usize, *usize) callconv(.c) c_int,
-        size_fn: *const fn (?*anyopaque) callconv(.c) u64,
-    ) !*RowReaderHandle {
-        const allocator = backing_allocator;
-        const adapter = try allocator.create(CCallbackAdapter);
-        adapter.* = .{ .user_ctx = ctx, .c_read_at = read_at_fn, .c_size = size_fn };
-
-        var dr = core_dynamic.DynamicReader.initFromSeekable(allocator, adapter.reader(), .{}) catch |e| {
-            allocator.destroy(adapter);
-            return e;
-        };
-        dr._backend_cleanup = .{ .ptr = @ptrCast(adapter), .deinit_fn = &callbackAdapterCleanup };
-        return finishInit(allocator, dr);
-    }
-
-    pub fn openFile(path: [*:0]const u8) !*RowReaderHandle {
-        const allocator = backing_allocator;
-        const io = cIo();
-        // Until the reader takes `fr`, a failure frees it and closes the file.
-        const dr = reader: {
-            const fr = try allocator.create(FileReader);
-            errdefer allocator.destroy(fr);
-
-            const file = std.Io.Dir.cwd().openFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
-            errdefer file.close(io);
-            fr.* = try FileReader.init(file, io);
-
-            var dr = try core_dynamic.DynamicReader.initFromSeekable(allocator, fr.reader(), .{});
-            dr._backend_cleanup = .{ .ptr = @ptrCast(fr), .deinit_fn = &fileReaderCleanup };
-            break :reader dr;
-        };
-        return finishInit(allocator, dr);
-    }
-
-    fn finishInit(allocator: Allocator, reader: core_dynamic.DynamicReader) !*RowReaderHandle {
-        var owned = reader;
-        errdefer owned.deinit();
-        const col_names = try handle_helpers.columnNames(allocator, owned.metadata.schema);
-        errdefer handle_helpers.freeColumnNames(allocator, col_names);
-        const handle = try allocator.create(RowReaderHandle);
-        handle.* = .{ .allocator = allocator, .reader = owned, .col_names = col_names };
-        return handle;
-    }
-
-    pub fn freeCurrentRows(self: *RowReaderHandle) void {
-        if (self.current_rows) |rows| {
-            for (rows) |row| row.deinit();
-            self.allocator.free(rows);
-            self.current_rows = null;
-        }
-        self.cursor = 0;
-    }
-
-    pub fn readRowGroup(self: *RowReaderHandle, rg_index: usize) !void {
-        self.freeCurrentRows();
-        self.current_rows = try self.reader.readAllRows(rg_index);
-        self.cursor = 0;
-    }
-
-    pub fn readRowGroupProjected(self: *RowReaderHandle, rg_index: usize, col_indices: []const usize) !void {
-        self.freeCurrentRows();
-        self.current_rows = try self.reader.readRowsProjected(rg_index, col_indices);
-        self.cursor = 0;
-    }
-
-    /// Advance cursor. Returns true if a row is available.
-    pub fn next(self: *RowReaderHandle) bool {
-        const rows = self.current_rows orelse return false;
-        if (self.cursor >= rows.len) return false;
-        self.cursor += 1;
-        return true;
-    }
-
-    /// Get the current row (after a successful next()).
-    pub fn currentRow(self: *const RowReaderHandle) ?*const value_mod.Row {
-        const rows = self.current_rows orelse return null;
-        if (self.cursor == 0) return null;
-        const idx = self.cursor - 1;
-        if (idx >= rows.len) return null;
-        return &rows[idx];
-    }
-
-    /// Advance cursor, auto-loading the next row group when needed.
-    /// Returns true if a row is available, false when all row groups are exhausted.
-    pub fn nextAll(self: *RowReaderHandle) !bool {
-        if (self.next()) return true;
-
-        while (self.auto_rg_index < self.reader.metadata.row_groups.len) {
-            const rg = self.auto_rg_index;
-            self.auto_rg_index += 1;
-            try self.readRowGroup(rg);
-            if (self.next()) return true;
-        }
-        return false;
-    }
-
-    pub fn close(self: *RowReaderHandle) void {
-        self.freeCurrentRows();
-        handle_helpers.freeColumnNames(self.allocator, self.col_names);
-        self.reader.deinit();
-        self.allocator.destroy(self);
-    }
-
-    fn bufferCleanup(ptr: *anyopaque, allocator: Allocator) void {
-        const br: *BufferReader = @ptrCast(@alignCast(ptr));
-        allocator.destroy(br);
-    }
-
-    fn callbackAdapterCleanup(ptr: *anyopaque, allocator: Allocator) void {
-        const adapter: *CCallbackAdapter = @ptrCast(@alignCast(ptr));
-        allocator.destroy(adapter);
-    }
-
-    fn fileReaderCleanup(ptr: *anyopaque, allocator: Allocator) void {
-        const fr: *FileReader = @ptrCast(@alignCast(ptr));
-        fr.file.close(fr.io);
-        allocator.destroy(fr);
-    }
-};
-
-// ============================================================================
-// Row Writer Handle (cursor-based, non-Arrow, multi-row-group)
-// Thin wrapper around DynamicWriter for C ABI usage.
-// ============================================================================
-
-const err = @import("error.zig");
-const dynamic_writer_mod = @import("../../core/dynamic_writer.zig");
-const schema_mod = @import("../../core/schema.zig");
-const SchemaNode = schema_mod.SchemaNode;
-
-pub const DynamicWriter = dynamic_writer_mod.DynamicWriter;
-pub const ColumnType = dynamic_writer_mod.ColumnType;
-pub const TypeInfo = dynamic_writer_mod.TypeInfo;
-
-pub fn typeInfoFromZpType(t: c_int) ?TypeInfo {
-    return switch (t) {
-        err.ZP_TYPE_BOOL => TypeInfo.bool_,
-        err.ZP_TYPE_INT32 => TypeInfo.int32,
-        err.ZP_TYPE_INT64 => TypeInfo.int64,
-        err.ZP_TYPE_FLOAT => TypeInfo.float_,
-        err.ZP_TYPE_DOUBLE => TypeInfo.double_,
-        err.ZP_TYPE_BYTES => TypeInfo.bytes,
-        err.ZP_TYPE_STRING => TypeInfo.string,
-        err.ZP_TYPE_DATE => TypeInfo.date,
-        err.ZP_TYPE_TIMESTAMP_MILLIS => TypeInfo.timestamp_millis,
-        err.ZP_TYPE_TIMESTAMP_MICROS => TypeInfo.timestamp_micros,
-        err.ZP_TYPE_TIMESTAMP_NANOS => TypeInfo.timestamp_nanos,
-        err.ZP_TYPE_TIME_MILLIS => TypeInfo.time_millis,
-        err.ZP_TYPE_TIME_MICROS => TypeInfo.time_micros,
-        err.ZP_TYPE_TIME_NANOS => TypeInfo.time_nanos,
-        err.ZP_TYPE_INT8 => TypeInfo.int8,
-        err.ZP_TYPE_INT16 => TypeInfo.int16,
-        err.ZP_TYPE_UINT8 => TypeInfo.uint8,
-        err.ZP_TYPE_UINT16 => TypeInfo.uint16,
-        err.ZP_TYPE_UINT32 => TypeInfo.uint32,
-        err.ZP_TYPE_UINT64 => TypeInfo.uint64,
-        err.ZP_TYPE_UUID => TypeInfo.uuid,
-        err.ZP_TYPE_JSON => TypeInfo.json,
-        err.ZP_TYPE_ENUM => TypeInfo.enum_,
-        err.ZP_TYPE_FLOAT16 => TypeInfo.float16,
-        err.ZP_TYPE_BSON => TypeInfo.bson,
-        err.ZP_TYPE_INTERVAL => TypeInfo.interval,
-        err.ZP_TYPE_GEOMETRY => TypeInfo.geometry,
-        err.ZP_TYPE_GEOGRAPHY => TypeInfo.geography,
-        else => null,
-    };
+fn callbackSource(
+    ctx: ?*anyopaque,
+    read_at_fn: *const fn (?*anyopaque, u64, [*]u8, usize, *usize) callconv(.c) c_int,
+    size_fn: *const fn (?*anyopaque) callconv(.c) u64,
+) error{OutOfMemory}!Source {
+    const adapter = try backing_allocator.create(CCallbackAdapter);
+    adapter.* = .{ .user_ctx = ctx, .c_read_at = read_at_fn, .c_size = size_fn };
+    return .{ .reader = adapter.reader(), .cleanup = shared.destroyOnly(adapter) };
 }
 
-pub const RowWriterHandle = struct {
-    allocator: Allocator,
-    backend: WriterBackend,
-    writer: DynamicWriter,
-    err_ctx: ErrorContext = .{},
+fn callbackBackend(
+    ctx: ?*anyopaque,
+    write_fn: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) c_int,
+    close_fn: ?*const fn (?*anyopaque) callconv(.c) c_int,
+) error{OutOfMemory}!Backend {
+    const adapter = try backing_allocator.create(CWriteCallbackAdapter);
+    adapter.* = .{ .user_ctx = ctx, .c_write = write_fn, .c_close = close_fn };
+    return .{ .external = .{ .target = adapter.target(), .cleanup = shared.destroyOnly(adapter) } };
+}
 
-    pub fn openMemory() !*RowWriterHandle {
-        const allocator = backing_allocator;
-        const bt = try allocator.create(BufferTarget);
-        errdefer allocator.destroy(bt);
-        bt.* = BufferTarget.init(allocator);
+/// Opens `path` into `fr`, which the returned source frees. On failure the caller still owns
+/// `fr`.
+fn openFileSource(fr: *FileReader, path: [*:0]const u8) !Source {
+    const io = cIo();
+    const file = std.Io.Dir.cwd().openFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
+    errdefer file.close(io);
+    fr.* = try FileReader.init(file, io);
+    return .{ .reader = fr.reader(), .cleanup = .{ .ptr = @ptrCast(fr), .deinit_fn = &closeFileReader } };
+}
 
-        const handle = try allocator.create(RowWriterHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .buffer = bt },
-            .writer = DynamicWriter.init(allocator, bt.target()),
-        };
-        return handle;
-    }
+fn closeFileReader(ptr: *anyopaque, allocator: Allocator) void {
+    const fr: *FileReader = @ptrCast(@alignCast(ptr));
+    fr.file.close(fr.io);
+    allocator.destroy(fr);
+}
 
-    pub fn openCallbacksC(
-        ctx: ?*anyopaque,
-        write_fn: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) c_int,
-        close_fn: ?*const fn (?*anyopaque) callconv(.c) c_int,
-    ) !*RowWriterHandle {
-        const allocator = backing_allocator;
-        const adapter = try allocator.create(CWriteCallbackAdapter);
-        errdefer allocator.destroy(adapter);
-        adapter.* = .{ .user_ctx = ctx, .c_write = write_fn, .c_close = close_fn };
+/// Creates or truncates `path` into `ft`, which the returned backend frees. On failure the
+/// caller still owns `ft`.
+fn createFileBackend(ft: *FileTarget, path: [*:0]const u8) error{InputOutput}!Backend {
+    const io = cIo();
+    const file = std.Io.Dir.cwd().createFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
+    ft.* = FileTarget.init(file, io);
+    return .{ .external = .{ .target = ft.target(), .cleanup = .{ .ptr = @ptrCast(ft), .deinit_fn = &closeFileTarget } } };
+}
 
-        const handle = try allocator.create(RowWriterHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .callback = adapter },
-            .writer = DynamicWriter.init(allocator, adapter.target()),
-        };
-        return handle;
-    }
+fn closeFileTarget(ptr: *anyopaque, allocator: Allocator) void {
+    const ft: *FileTarget = @ptrCast(@alignCast(ptr));
+    ft.file.close(ft.io);
+    allocator.destroy(ft);
+}
 
-    pub fn openFile(path: [*:0]const u8) !*RowWriterHandle {
-        const allocator = backing_allocator;
-        const io = cIo();
-        const ft = try allocator.create(FileTarget);
-        errdefer allocator.destroy(ft);
+// ============================================================================
+// Readers
+// ============================================================================
 
-        const handle = try allocator.create(RowWriterHandle);
-        errdefer allocator.destroy(handle);
+pub fn openMemoryReader(data: [*]const u8, len: usize) !*ReaderHandle {
+    return openReader(try shared.memorySource(data, len));
+}
 
-        const file = std.Io.Dir.cwd().createFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
-        ft.* = FileTarget.init(file, io);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .file = ft },
-            .writer = DynamicWriter.init(allocator, ft.target()),
-        };
-        return handle;
-    }
+pub fn openCallbackReader(
+    ctx: ?*anyopaque,
+    read_at_fn: *const fn (?*anyopaque, u64, [*]u8, usize, *usize) callconv(.c) c_int,
+    size_fn: *const fn (?*anyopaque) callconv(.c) u64,
+) !*ReaderHandle {
+    return openReader(try callbackSource(ctx, read_at_fn, size_fn));
+}
 
-    // -- Delegated methods --
+/// Takes `source`, and frees it on failure. The handle is allocated before the footer is read,
+/// so a failed allocation of the handle is reported before a bad footer.
+fn openReader(source: Source) !*ReaderHandle {
+    errdefer source.deinit();
+    const handle = try backing_allocator.create(ReaderHandle);
+    errdefer backing_allocator.destroy(handle);
+    // The footer is the last thing an open does, so its arena cannot leak.
+    handle.* = .init(source, try parquet_reader.parseFooter(backing_allocator, source.reader));
+    return handle;
+}
 
-    pub fn addColumn(self: *RowWriterHandle, name: [*:0]const u8, info: TypeInfo) !void {
-        self.writer.addColumn(std.mem.sliceTo(name, 0), info, .{}) catch |e| return e;
-    }
+pub fn openFileReader(path: [*:0]const u8) !*ReaderHandle {
+    const fr = try backing_allocator.create(FileReader);
+    errdefer backing_allocator.destroy(fr);
 
-    pub fn addColumnNested(self: *RowWriterHandle, name: [*:0]const u8, node: *const SchemaNode) !void {
-        self.writer.addColumnNested(std.mem.sliceTo(name, 0), node, .{}) catch |e| return e;
-    }
+    const handle = try backing_allocator.create(ReaderHandle);
+    errdefer backing_allocator.destroy(handle);
 
-    pub fn allocSchemaNode(self: *RowWriterHandle, node: SchemaNode) !*const SchemaNode {
-        return self.writer.allocSchemaNode(node) catch |e| return e;
-    }
+    const source = try openFileSource(fr, path);
+    errdefer fr.file.close(fr.io);
+    handle.* = .init(source, try parquet_reader.parseFooter(backing_allocator, source.reader));
+    return handle;
+}
 
-    pub fn allocSchemaFields(self: *RowWriterHandle, count: usize) ![]SchemaNode.Field {
-        return self.writer.allocSchemaFields(count) catch |e| return e;
-    }
+pub fn openCallbackRowReader(
+    ctx: ?*anyopaque,
+    read_at_fn: *const fn (?*anyopaque, u64, [*]u8, usize, *usize) callconv(.c) c_int,
+    size_fn: *const fn (?*anyopaque) callconv(.c) u64,
+) !*RowReaderHandle {
+    return RowReaderHandle.open(try callbackSource(ctx, read_at_fn, size_fn));
+}
 
-    pub fn dupeSchemaName(self: *RowWriterHandle, name: []const u8) ![]const u8 {
-        return self.writer.dupeSchemaName(name) catch |e| return e;
-    }
+pub fn openFileRowReader(path: [*:0]const u8) !*RowReaderHandle {
+    const fr = try backing_allocator.create(FileReader);
+    const source = openFileSource(fr, path) catch |e| {
+        backing_allocator.destroy(fr);
+        return e;
+    };
+    return RowReaderHandle.open(source);
+}
 
-    pub fn begin(self: *RowWriterHandle) !void {
-        self.writer.begin() catch |e| return e;
-    }
+// ============================================================================
+// Writers
+// ============================================================================
 
-    pub fn setNull(self: *RowWriterHandle, col: usize) !void {
-        self.writer.setNull(col) catch |e| return e;
-    }
+pub fn openCallbackWriter(
+    ctx: ?*anyopaque,
+    write_fn: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) c_int,
+    close_fn: ?*const fn (?*anyopaque) callconv(.c) c_int,
+) !*WriterHandle {
+    return WriterHandle.create(try callbackBackend(ctx, write_fn, close_fn));
+}
 
-    pub fn setBool(self: *RowWriterHandle, col: usize, val: bool) !void {
-        self.writer.setBool(col, val) catch |e| return e;
-    }
+pub fn openCallbackRowWriter(
+    ctx: ?*anyopaque,
+    write_fn: *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) c_int,
+    close_fn: ?*const fn (?*anyopaque) callconv(.c) c_int,
+) !*RowWriterHandle {
+    return RowWriterHandle.create(try callbackBackend(ctx, write_fn, close_fn));
+}
 
-    pub fn setInt32(self: *RowWriterHandle, col: usize, val: i32) !void {
-        self.writer.setInt32(col, val) catch |e| return e;
-    }
+pub fn openFileWriter(path: [*:0]const u8) !*WriterHandle {
+    const ft = try backing_allocator.create(FileTarget);
+    errdefer backing_allocator.destroy(ft);
 
-    pub fn setInt64(self: *RowWriterHandle, col: usize, val: i64) !void {
-        self.writer.setInt64(col, val) catch |e| return e;
-    }
+    const handle = try backing_allocator.create(WriterHandle);
+    errdefer backing_allocator.destroy(handle);
 
-    pub fn setFloat(self: *RowWriterHandle, col: usize, val: f32) !void {
-        self.writer.setFloat(col, val) catch |e| return e;
-    }
+    // Last, so that a failed open leaves no descriptor behind and the file as it was.
+    handle.* = .{ .allocator = backing_allocator, .backend = try createFileBackend(ft, path) };
+    return handle;
+}
 
-    pub fn setDouble(self: *RowWriterHandle, col: usize, val: f64) !void {
-        self.writer.setDouble(col, val) catch |e| return e;
-    }
+pub fn openFileRowWriter(path: [*:0]const u8) !*RowWriterHandle {
+    const ft = try backing_allocator.create(FileTarget);
+    errdefer backing_allocator.destroy(ft);
 
-    pub fn setBytes(self: *RowWriterHandle, col: usize, data: [*]const u8, len: usize) !void {
-        self.writer.setBytes(col, data[0..len]) catch |e| return e;
-    }
+    const handle = try backing_allocator.create(RowWriterHandle);
+    errdefer backing_allocator.destroy(handle);
 
-    pub fn beginList(self: *RowWriterHandle, col: usize) !void {
-        self.writer.beginList(col) catch |e| return e;
-    }
-
-    pub fn endList(self: *RowWriterHandle, col: usize) !void {
-        self.writer.endList(col) catch |e| return e;
-    }
-
-    pub fn beginStruct(self: *RowWriterHandle, col: usize) !void {
-        self.writer.beginStruct(col) catch |e| return e;
-    }
-
-    pub fn setStructField(self: *RowWriterHandle, col: usize, field_idx: usize, val: value_mod.Value) !void {
-        self.writer.setStructField(col, field_idx, val) catch |e| return e;
-    }
-
-    pub fn setStructFieldBytes(self: *RowWriterHandle, col: usize, field_idx: usize, data: [*]const u8, len: usize) !void {
-        self.writer.setStructFieldBytes(col, field_idx, data[0..len]) catch |e| return e;
-    }
-
-    pub fn endStruct(self: *RowWriterHandle, col: usize) !void {
-        self.writer.endStruct(col) catch |e| return e;
-    }
-
-    pub fn beginMap(self: *RowWriterHandle, col: usize) !void {
-        self.writer.beginMap(col) catch |e| return e;
-    }
-
-    pub fn beginMapEntry(self: *RowWriterHandle, col: usize) !void {
-        self.writer.beginMapEntry(col) catch |e| return e;
-    }
-
-    pub fn endMapEntry(self: *RowWriterHandle, col: usize) !void {
-        self.writer.endMapEntry(col) catch |e| return e;
-    }
-
-    pub fn endMap(self: *RowWriterHandle, col: usize) !void {
-        self.writer.endMap(col) catch |e| return e;
-    }
-
-    pub fn appendNestedValue(self: *RowWriterHandle, col: usize, val: value_mod.Value) !void {
-        self.writer.appendNestedValue(col, val) catch |e| return e;
-    }
-
-    pub fn appendNestedBytes(self: *RowWriterHandle, col: usize, data: [*]const u8, len: usize) !void {
-        self.writer.appendNestedBytes(col, data[0..len]) catch |e| return e;
-    }
-
-    pub fn addRow(self: *RowWriterHandle) !void {
-        self.writer.addRow() catch |e| return e;
-    }
-
-    pub fn flush(self: *RowWriterHandle) !void {
-        self.writer.flush() catch |e| return e;
-    }
-
-    pub fn setKvMetadata(self: *RowWriterHandle, key: []const u8, value: ?[]const u8) !void {
-        self.writer.setKvMetadata(key, value) catch |e| return e;
-    }
-
-    pub fn writerClose(self: *RowWriterHandle) !void {
-        self.writer.close() catch |e| return e;
-    }
-
-    pub fn deinit(self: *RowWriterHandle) void {
-        const allocator = self.allocator;
-        self.writer.deinit();
-
-        switch (self.backend) {
-            .buffer => |bt| {
-                bt.deinit();
-                allocator.destroy(bt);
-            },
-            .callback => |cb| allocator.destroy(cb),
-            .file => |ft| {
-                ft.file.close(ft.io);
-                allocator.destroy(ft);
-            },
-        }
-
-        allocator.destroy(self);
-    }
-};
+    handle.* = .init(try createFileBackend(ft, path));
+    return handle;
+}

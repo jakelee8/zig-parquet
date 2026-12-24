@@ -147,7 +147,7 @@ The missing layer is a **batch API** in core that operates on row groups as sets
 - **Read path:** `readRowGroupAsArrow(allocator, source, metadata, rg_index, col_indices) → ArrowArray` — decodes selected columns from a row group directly into Arrow arrays. Uses the same column decoder internals as the existing Reader, but dispatches on schema metadata at runtime instead of comptime `T`.
 - **Write path:** `writeRowGroupFromArrow(allocator, target, schema, arrow_arrays) → void` — encodes Arrow arrays into Parquet column chunks. Uses the same column encoder internals as the existing Writer, but dispatches on Arrow format strings at runtime.
 
-This layer lives in `core/` because it's Parquet logic (decode/encode), not surface logic. The C ABI surface in `api/c/` is a thin wrapper that manages handles, error context, and ABI conventions on top of this batch API.
+This layer lives in `core/` because it's Parquet logic (decode/encode), not surface logic. The C ABI surface in `api/c/` is a thin wrapper over this batch API: it keeps the ABI conventions, and `api/shared/` holds the handles and entry-point bodies that it shares with the WASM surfaces.
 
 This batch API is also useful for the Zig API — Zig users who want Arrow interop can use it directly without going through the C ABI.
 
@@ -531,8 +531,9 @@ src/
 ├── io/             # Transport: SeekableReader, WriteTarget, file/buffer/callback adapters
 ├── api/
 │   ├── zig/        # Ergonomic Zig constructors and public re-exports
-│   ├── c/          # C-facing ABI wrappers, opaque handle policy
-│   └── wasm/       # WASI and freestanding wrapper surfaces
+│   ├── shared/     # Handle types and entry-point bodies of the C, WASI and freestanding surfaces
+│   ├── c/          # C ABI exports, its callback and file transports, error codes
+│   └── wasm/       # WASI and freestanding exports, their transports and handle table
 └── lib.zig         # Public Zig entry point (re-exports from api/zig/)
 ```
 

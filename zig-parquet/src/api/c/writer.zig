@@ -3,18 +3,17 @@
 //! All functions return `c_int` status codes (ZP_OK on success).
 //! Error details are available via `zp_writer_error_message` / `zp_writer_error_code`.
 
-const std = @import("std");
 const builtin = @import("builtin");
 const err = @import("error.zig");
 const handles = @import("handles.zig");
-const arrow_batch = @import("../../core/arrow_batch.zig");
-const format = @import("../../core/format.zig");
-const safe = @import("../../core/safe.zig");
+const arrow_write = @import("../shared/arrow_write.zig");
+const castHandle = @import("../shared/handles.zig").castHandle;
+const arrow = @import("../../core/arrow.zig");
 
 const is_wasm = builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64;
 
-const ArrowSchema = handles.ArrowSchema;
-const ArrowArray = handles.ArrowArray;
+const ArrowSchema = arrow.ArrowSchema;
+const ArrowArray = arrow.ArrowArray;
 const WriterHandle = handles.WriterHandle;
 
 const ZP_OK = err.ZP_OK;
@@ -28,9 +27,7 @@ pub export fn zp_writer_open_memory(
     const out = handle_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     out.* = null;
 
-    const handle = WriterHandle.openMemory() catch |e| {
-        return err.mapError(e);
-    };
+    const handle = WriterHandle.openMemory() catch |e| return err.mapError(e);
     out.* = @ptrCast(handle);
     return ZP_OK;
 }
@@ -49,9 +46,7 @@ pub export fn zp_writer_open_callbacks(
     out.* = null;
     const w_fn = write_fn orelse return err.ZP_ERROR_INVALID_ARGUMENT;
 
-    const handle = WriterHandle.openCallbacks(ctx, w_fn, close_fn) catch |e| {
-        return err.mapError(e);
-    };
+    const handle = handles.openCallbackWriter(ctx, w_fn, close_fn) catch |e| return err.mapError(e);
     out.* = @ptrCast(handle);
     return ZP_OK;
 }
@@ -66,9 +61,7 @@ pub export fn zp_writer_open_file(
     out.* = null;
     const p = path orelse return err.ZP_ERROR_INVALID_ARGUMENT;
 
-    const handle = WriterHandle.openFile(p) catch |e| {
-        return err.mapError(e);
-    };
+    const handle = handles.openFileWriter(p) catch |e| return err.mapError(e);
     out.* = @ptrCast(handle);
     return ZP_OK;
 }
@@ -83,19 +76,7 @@ pub export fn zp_writer_set_schema(
     schema: ?*const ArrowSchema,
 ) callconv(.c) c_int {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const s = schema orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.err_ctx.setOk();
-
-    if (handle.outputRefused()) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "the output refused an earlier write");
-        return handle.err_ctx.code;
-    }
-
-    handle.setSchema(s) catch |e| {
-        handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
-        return handle.err_ctx.code;
-    };
-    return ZP_OK;
+    return arrow_write.setSchema(handle, schema);
 }
 
 /// Set the compression codec for a specific column.
@@ -109,36 +90,7 @@ pub export fn zp_writer_set_column_codec(
     codec: c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.err_ctx.setOk();
-
-    const defs = handle.column_defs orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "schema not set");
-        return handle.err_ctx.code;
-    };
-
-    if (col_index < 0) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "negative column index");
-        return handle.err_ctx.code;
-    }
-    const idx = safe.castTo(usize, col_index) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "column index out of range");
-        return handle.err_ctx.code;
-    };
-    if (idx >= defs.len) {
-        handle.err_ctx.setErrorFmt(err.ZP_ERROR_INVALID_ARGUMENT, "column index {d} >= {d}", .{ idx, defs.len });
-        return handle.err_ctx.code;
-    }
-
-    const codec_i32 = safe.castTo(i32, codec) catch {
-        handle.err_ctx.setErrorFmt(err.ZP_ERROR_INVALID_ARGUMENT, "invalid codec value {d}", .{codec});
-        return handle.err_ctx.code;
-    };
-    const compression = format.CompressionCodec.fromInt(codec_i32) catch {
-        handle.err_ctx.setErrorFmt(err.ZP_ERROR_INVALID_ARGUMENT, "invalid codec value {d}", .{codec});
-        return handle.err_ctx.code;
-    };
-    defs[idx].codec = compression;
-    return ZP_OK;
+    return arrow_write.setColumnCodec(handle, col_index, codec);
 }
 
 /// Accepted for compatibility and without effect: each `zp_writer_write_row_group`
@@ -148,14 +100,7 @@ pub export fn zp_writer_set_row_group_size(
     size_bytes: i64,
 ) callconv(.c) c_int {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.err_ctx.setOk();
-
-    if (size_bytes <= 0) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "row group size must be positive");
-        return handle.err_ctx.code;
-    }
-
-    return ZP_OK;
+    return arrow_write.setRowGroupSize(handle, size_bytes);
 }
 
 /// Write a row group from Arrow arrays.
@@ -174,26 +119,7 @@ pub export fn zp_writer_write_row_group(
     schema: ?*const ArrowSchema,
 ) callconv(.c) c_int {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const b = batch orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const s = schema orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.err_ctx.setOk();
-
-    if (handle.outputRefused()) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "the output refused an earlier write");
-        return handle.err_ctx.code;
-    }
-
-    const w = handle.writer() orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "schema not set");
-        return handle.err_ctx.code;
-    };
-
-    arrow_batch.writeRowGroupFromBatch(w, handle.allocator, b, s) catch |e| {
-        const code = err.mapError(e);
-        handle.err_ctx.setErrorFmt(code, "writing the row group failed: {s}", .{err.errorMessage(e)});
-        return handle.err_ctx.code;
-    };
-    return ZP_OK;
+    return arrow_write.writeRowGroup(handle, batch, schema);
 }
 
 /// Retrieve the in-memory buffer contents after writing (memory backend only).
@@ -206,22 +132,7 @@ pub export fn zp_writer_get_buffer(
     len_out: ?*usize,
 ) callconv(.c) c_int {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const d_out = data_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.err_ctx.setOk();
-
-    switch (handle.backend) {
-        .buffer => |bt| {
-            const w = bt.written();
-            d_out.* = w.ptr;
-            l_out.* = w.len;
-            return ZP_OK;
-        },
-        .callback, .file => {
-            handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "get_buffer only available for memory writers");
-            return handle.err_ctx.code;
-        },
-    }
+    return arrow_write.getBuffer(handle, data_out, len_out, "get_buffer only available for memory writers");
 }
 
 /// Get the most recent error code for this handle.
@@ -243,18 +154,7 @@ pub export fn zp_writer_error_message(handle_ptr: ?*anyopaque) callconv(.c) [*:0
 /// `zp_writer_free`.
 pub export fn zp_writer_close(handle_ptr: ?*anyopaque) callconv(.c) c_int {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.err_ctx.setOk();
-
-    if (handle.outputRefused()) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "the output refused an earlier write");
-        return handle.err_ctx.code;
-    }
-
-    handle.close() catch |e| {
-        handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
-        return handle.err_ctx.code;
-    };
-    return ZP_OK;
+    return arrow_write.close(handle);
 }
 
 /// Free all resources associated with the writer handle.
@@ -264,8 +164,4 @@ pub export fn zp_writer_close(handle_ptr: ?*anyopaque) callconv(.c) c_int {
 pub export fn zp_writer_free(handle_ptr: ?*anyopaque) callconv(.c) void {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return;
     handle.deinit();
-}
-
-fn castHandle(comptime T: type, ptr: ?*anyopaque) ?*T {
-    return if (ptr) |p| @ptrCast(@alignCast(p)) else null;
 }
