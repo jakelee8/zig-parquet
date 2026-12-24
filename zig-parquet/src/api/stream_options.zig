@@ -1,5 +1,6 @@
 //! Options of the Arrow batch streams in the C, WASI and freestanding WASM APIs
-//! (`zp_stream_options` in libparquet.h), and their conversion to `ArrowBatchReader` options.
+//! (`zp_stream_options` in libparquet.h), and their conversion to `ArrowBatchReader` options;
+//! and the read limits of the row readers of these APIs.
 //!
 //! The struct starts with its size in bytes, so that fields can be added later. A caller built
 //! against a newer header passes a larger size; the extra bytes must then be zero, otherwise
@@ -139,14 +140,15 @@ pub fn parse(allocator: Allocator, options: ?*const StreamOptions, message: *[]c
         message.* = "zp_stream_options.threads and read_ahead must not be negative";
         return error.InvalidArgument;
     }
-    if (o.max_page_size < 0) {
+    var limits: parquet_reader.AllocationLimits = .{};
+    setLimit(&limits.max_page_size, o.max_page_size) catch |e| {
         message.* = "zp_stream_options.max_page_size must not be negative";
-        return error.InvalidArgument;
-    }
-    if (o.max_decoded_size < 0) {
+        return e;
+    };
+    setLimit(&limits.max_decoded_size, o.max_decoded_size) catch |e| {
         message.* = "zp_stream_options.max_decoded_size must not be negative";
-        return error.InvalidArgument;
-    }
+        return e;
+    };
     if (o.read_ahead > 0 and o.threads < 2) {
         message.* = "zp_stream_options.read_ahead needs threads of 2 or more";
         return error.InvalidArgument;
@@ -157,13 +159,28 @@ pub fn parse(allocator: Allocator, options: ?*const StreamOptions, message: *[]c
         .large_offsets = o.flags & ZP_STREAM_LARGE_OFFSETS != 0,
         .threads = @max(1, safe.castTo(usize, o.threads) catch unreachable), // checked non-negative above
         .read_ahead = safe.castTo(usize, o.read_ahead) catch unreachable, // checked non-negative above
+        .limits = limits,
     };
-    if (o.max_page_size > 0) parsed.limits.max_page_size = safe.castTo(usize, o.max_page_size) catch std.math.maxInt(usize);
-    if (o.max_decoded_size > 0) parsed.limits.max_decoded_size = safe.castTo(usize, o.max_decoded_size) catch std.math.maxInt(usize);
     errdefer parsed.deinit(allocator);
     if (o.col_indices) |ci| parsed.columns = try indexList(allocator, ci, o.num_cols, "zp_stream_options.col_indices", message);
     if (o.row_groups) |rg| parsed.row_groups = try indexList(allocator, rg, o.num_row_groups, "zp_stream_options.row_groups", message);
     return parsed;
+}
+
+/// Sets a read limit to a value from the caller. 0 keeps the default in `limit`; a value above
+/// the largest `usize` is no limit.
+fn setLimit(limit: *usize, value: i64) error{InvalidArgument}!void {
+    if (value < 0) return error.InvalidArgument;
+    if (value > 0) limit.* = safe.castTo(usize, value) catch std.math.maxInt(usize);
+}
+
+/// The limits that `zp_row_reader_set_limits` asks for.
+pub fn rowLimits(max_page_size: i64, max_decoded_size: i64, max_row_values: i64) error{InvalidArgument}!parquet_reader.AllocationLimits {
+    var limits: parquet_reader.AllocationLimits = .{};
+    try setLimit(&limits.max_page_size, max_page_size);
+    try setLimit(&limits.max_decoded_size, max_decoded_size);
+    try setLimit(&limits.max_row_values, max_row_values);
+    return limits;
 }
 
 /// Copies `count` non-negative indices. An empty list is allowed for row groups and columns
