@@ -86,7 +86,7 @@ pub export fn zp_writer_set_schema(
     const s = schema orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     handle.err_ctx.setOk();
 
-    if (handle.transport_failed) {
+    if (handle.outputRefused()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
         return handle.err_ctx.code;
     }
@@ -178,12 +178,12 @@ pub export fn zp_writer_write_row_group(
     const s = schema orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     handle.err_ctx.setOk();
 
-    if (handle.transport_failed) {
+    if (handle.outputRefused()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
         return handle.err_ctx.code;
     }
 
-    const w = handle.writer orelse {
+    const w = handle.writer() orelse {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "schema not set");
         return handle.err_ctx.code;
     };
@@ -191,9 +191,6 @@ pub export fn zp_writer_write_row_group(
     arrow_batch.writeRowGroupFromBatch(w, handle.allocator, b, s) catch |e| {
         const code = err.mapError(e);
         handle.err_ctx.setErrorFmt(code, "writing the row group failed: {s}", .{err.errorMessage(e)});
-        if (code == err.ZP_ERROR_IO) {
-            handle.transport_failed = true;
-        }
         return handle.err_ctx.code;
     };
     return ZP_OK;
@@ -248,7 +245,7 @@ pub export fn zp_writer_close(handle_ptr: ?*anyopaque) callconv(.c) c_int {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     handle.err_ctx.setOk();
 
-    if (handle.transport_failed) {
+    if (handle.outputRefused()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
         return handle.err_ctx.code;
     }

@@ -2387,7 +2387,7 @@ fn writeArrowColumnToParquet(
     }
 
     const fmt = std.mem.sliceTo(sch.format, 0);
-    if (std.mem.eql(u8, fmt, "+l")) return writeListFromArrow(writer, allocator, col_idx, arr, sch);
+    if (isList(fmt)) return writeListFromArrow(writer, allocator, col_idx, arr, sch);
     if (std.mem.eql(u8, fmt, "+s")) return writeStructFromArrow(writer, allocator, col_idx, arr, sch);
     if (std.mem.eql(u8, fmt, "+m")) return writeMapFromArrow(writer, allocator, col_idx, arr, sch);
 
@@ -2422,18 +2422,15 @@ fn writeNestedColumnFromArrow(
     const n = safe.castTo(usize, arr.length) catch return error.IntegerOverflow;
     var values = arena_alloc.alloc(Value, n) catch return error.OutOfMemory;
 
-    for (0..n) |i| {
-        values[i] = arrowToValue(arena_alloc, arr, sch, node, i) catch |e| return switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.IntegerOverflow => error.IntegerOverflow,
-            error.InvalidSchema, error.UnsupportedType => error.TypeMismatch,
-        };
-    }
+    for (0..n) |i| values[i] = try arrowToValue(arena_alloc, arr, sch, node, i);
 
     try writer.writeNestedColumn(col_idx, values);
 }
 
-const ArrowValueError = error{ InvalidSchema, IntegerOverflow, UnsupportedType, OutOfMemory };
+/// Whether `fmt` is a list of offsets of either width.
+fn isList(fmt: []const u8) bool {
+    return std.mem.eql(u8, fmt, "+l") or std.mem.eql(u8, fmt, "+L");
+}
 
 /// Whether a batch column of `sch`, whose tree `checkedArray` has read, is `column`: it has
 /// its name, its lists, maps and structs, each struct field's name in its order, and leaf
@@ -2443,7 +2440,7 @@ fn columnFits(sch: *const ArrowSchema, column: ColumnDef) bool {
     if (column.schema_node) |node| return nodeFits(sch, node);
     const leaf: LeafType = .{ .physical = column.type_, .logical = column.logical_type, .converted = column.converted_type, .type_length = column.type_length };
     const fmt = std.mem.sliceTo(sch.format, 0);
-    if (column.is_list) return std.mem.eql(u8, fmt, "+l") and leafFits(sch.children.?[0], leaf);
+    if (column.is_list) return isList(fmt) and leafFits(sch.children.?[0], leaf);
     if (column.is_struct) {
         const fields = column.struct_fields orelse return false;
         if (!std.mem.eql(u8, fmt, "+s") or sch.n_children != fields.len) return false;
@@ -2466,7 +2463,7 @@ fn nodeFits(sch: *const ArrowSchema, node: *const SchemaNode) bool {
     const fmt = std.mem.sliceTo(sch.format, 0);
     return switch (node.*) {
         .optional => |child| nodeFits(sch, child),
-        .list => |element| (std.mem.eql(u8, fmt, "+l") or std.mem.eql(u8, fmt, "+L")) and nodeFits(sch.children.?[0], element),
+        .list => |element| isList(fmt) and nodeFits(sch.children.?[0], element),
         .map => |map| {
             if (!std.mem.eql(u8, fmt, "+m")) return false;
             const entry = sch.children.?[0].children.?; // the key and the value
@@ -2478,17 +2475,21 @@ fn nodeFits(sch: *const ArrowSchema, node: *const SchemaNode) bool {
                 if (!hasName(child, field.name) or !nodeFits(child, field.node)) break false;
             } else true;
         },
-        .boolean => |leaf| leafFits(sch, .{ .physical = .boolean, .logical = leaf.logical }),
-        .int32 => |leaf| leafFits(sch, .{ .physical = .int32, .logical = leaf.logical }),
-        .int64 => |leaf| leafFits(sch, .{ .physical = .int64, .logical = leaf.logical }),
-        .float => |leaf| leafFits(sch, .{ .physical = .float, .logical = leaf.logical }),
-        .double => |leaf| leafFits(sch, .{ .physical = .double, .logical = leaf.logical }),
-        .byte_array => |leaf| leafFits(sch, .{ .physical = .byte_array, .logical = leaf.logical }),
-        .fixed_len_byte_array => |leaf| leafFits(sch, .{
-            .physical = .fixed_len_byte_array,
-            .logical = leaf.logical,
-            .type_length = std.math.cast(i32, leaf.len) orelse return false,
-        }),
+        .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => leafFits(sch, leafTypeOf(node)),
+    };
+}
+
+/// What the leaf node `node`, without its optional wrapper, stores.
+fn leafTypeOf(node: *const SchemaNode) LeafType {
+    return switch (node.*) {
+        .boolean => |leaf| .{ .physical = .boolean, .logical = leaf.logical },
+        .int32 => |leaf| .{ .physical = .int32, .logical = leaf.logical },
+        .int64 => |leaf| .{ .physical = .int64, .logical = leaf.logical },
+        .float => |leaf| .{ .physical = .float, .logical = leaf.logical },
+        .double => |leaf| .{ .physical = .double, .logical = leaf.logical },
+        .byte_array => |leaf| .{ .physical = .byte_array, .logical = leaf.logical },
+        .fixed_len_byte_array => |leaf| .{ .physical = .fixed_len_byte_array, .logical = leaf.logical, .type_length = std.math.cast(i32, leaf.len) },
+        .optional, .list, .map, .struct_ => unreachable,
     };
 }
 
@@ -2587,7 +2588,7 @@ fn leafFits(sch: *const ArrowSchema, to: LeafType) bool {
 }
 
 /// `optional_node` is the schema node that the value is written to, which `nodeFits`.
-fn arrowToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, optional_node: *const SchemaNode, idx: usize) ArrowValueError!Value {
+fn arrowToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, optional_node: *const SchemaNode, idx: usize) WriterError!Value {
     const fmt = std.mem.sliceTo(sch.format, 0);
     if (!Validity.of(arr).has(idx)) return .null_val;
     const node = optional_node.unwrapOptional();
@@ -2602,139 +2603,48 @@ fn arrowToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, optiona
     };
 }
 
-/// The value of leaf `node`, which `leafFits`. `allocator` holds the bytes of
-/// FIXED_LEN_BYTE_ARRAY decimal values.
-fn arrowLeafToValue(allocator: Allocator, arr: ArrowArray, fmt: []const u8, node: *const SchemaNode, idx: usize) ArrowValueError!Value {
-    const int_target: IntTarget = .ofNode(node);
-    if (fmt.len == 1) {
-        switch (fmt[0]) {
-            'b' => {
-                const data: [*]const u8 = @ptrCast(arr.buffers[1].?);
-                const n = safe.castTo(usize, arr.length) catch return error.InvalidSchema;
-                return .{ .bool_val = arrow.getBit(data[0 .. (n + 7) / 8], idx) };
-            },
-            'c' => {
-                const data: [*]const i8 = @ptrCast(arr.buffers[1].?);
-                return .{ .int32_val = safe.castTo(i32, data[idx]) catch unreachable }; // i8 always fits in i32
-            },
-            'C' => {
-                const data: [*]const u8 = @ptrCast(arr.buffers[1].?);
-                return .{ .int32_val = safe.castTo(i32, data[idx]) catch unreachable }; // u8 always fits in i32
-            },
-            's' => {
-                const data: [*]align(1) const i16 = @ptrCast(arr.buffers[1].?);
-                return .{ .int32_val = safe.castTo(i32, data[idx]) catch unreachable }; // i16 always fits in i32
-            },
-            'S' => {
-                const data: [*]align(1) const u16 = @ptrCast(arr.buffers[1].?);
-                return .{ .int32_val = safe.castTo(i32, data[idx]) catch unreachable }; // u16 always fits in i32
-            },
-            'i' => {
-                const data: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
-                return .{ .int32_val = data[idx] };
-            },
-            'I' => {
-                const data: [*]align(1) const u32 = @ptrCast(arr.buffers[1].?);
-                return switch (int_target) {
-                    .unsigned32 => .{ .int32_val = @bitCast(data[idx]) },
-                    .int32 => .{ .int32_val = try safe.castTo(i32, data[idx]) },
-                    .int64, .unsigned64 => .{ .int64_val = data[idx] },
-                };
-            },
-            'l' => {
-                const data: [*]align(1) const i64 = @ptrCast(arr.buffers[1].?);
-                return .{ .int64_val = data[idx] };
-            },
-            'L' => {
-                const data: [*]align(1) const u64 = @ptrCast(arr.buffers[1].?);
-                return .{ .int64_val = if (int_target == .unsigned64) @bitCast(data[idx]) else try safe.castTo(i64, data[idx]) };
-            },
-            'f' => {
-                const data: [*]align(1) const f32 = @ptrCast(arr.buffers[1].?);
-                return .{ .float_val = data[idx] };
-            },
-            'g' => {
-                const data: [*]align(1) const f64 = @ptrCast(arr.buffers[1].?);
-                return .{ .double_val = data[idx] };
-            },
-            'u', 'z' => {
-                const offsets: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
-                const data: [*]const u8 = if (arr.buffers[2]) |b| @ptrCast(b) else @as([*]const u8, &[_]u8{});
-                const s: usize = try safe.cast(offsets[idx]);
-                const e: usize = try safe.cast(offsets[idx + 1]);
-                return .{ .bytes_val = data[s..e] };
-            },
-            'U', 'Z' => {
-                const offsets: [*]align(1) const i64 = @ptrCast(arr.buffers[1].?);
-                const data: [*]const u8 = if (arr.buffers[2]) |b| @ptrCast(b) else @as([*]const u8, &[_]u8{});
-                const s: usize = try safe.cast(offsets[idx]);
-                const e: usize = try safe.cast(offsets[idx + 1]);
-                return .{ .bytes_val = data[s..e] };
-            },
-            'e' => {
-                const data: [*]const u8 = @ptrCast(arr.buffers[1].?);
-                return .{ .fixed_bytes_val = data[idx * 2 ..][0..2] };
-            },
-            else => return error.UnsupportedType,
-        }
+/// The value of entry `idx`, which is not null, of the leaf `node`, which `leafFits`.
+/// `allocator` holds the bytes of FIXED_LEN_BYTE_ARRAY decimals.
+fn arrowLeafToValue(allocator: Allocator, arr: ArrowArray, fmt: []const u8, node: *const SchemaNode, idx: usize) WriterError!Value {
+    const to = leafTypeOf(node);
+    const fixed = to.physical == .fixed_len_byte_array;
+    // `readLeaf` reads decimals as integers; other storage takes their bytes.
+    if (std.mem.startsWith(u8, fmt, "d:") and fixed) {
+        const src_width = arrowDecimalWidth(fmt) catch return error.TypeMismatch;
+        const width = safe.castTo(usize, to.type_length orelse return error.InvalidFixedLength) catch return error.IntegerOverflow;
+        const bytes = allocator.alloc(u8, width) catch return error.OutOfMemory;
+        if (!intToBigEndian(arrowDecimalAt(@ptrCast(arr.buffers[1].?), src_width, idx), bytes)) return error.IntegerOverflow;
+        return .{ .fixed_bytes_val = bytes };
     }
-
-    // Multi-char: temporal types → int32/int64 values
-    if (std.mem.eql(u8, fmt, "tdD")) {
-        const data: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
-        return .{ .int32_val = data[idx] };
-    }
-    if (std.mem.eql(u8, fmt, "tdm")) {
-        const data: [*]align(1) const i64 = @ptrCast(arr.buffers[1].?);
-        return .{ .int32_val = safe.castTo(i32, @divTrunc(data[idx], 86_400_000)) catch return error.IntegerOverflow };
-    }
-    if (std.mem.eql(u8, fmt, "ttm")) {
-        const data: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
-        return .{ .int32_val = data[idx] };
-    }
-    if (std.mem.eql(u8, fmt, "tts")) {
-        const data: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
-        return .{ .int32_val = std.math.mul(i32, data[idx], 1000) catch return error.IntegerOverflow };
-    }
-    if (std.mem.eql(u8, fmt, "ttu") or std.mem.eql(u8, fmt, "ttn")) {
-        const data: [*]align(1) const i64 = @ptrCast(arr.buffers[1].?);
-        return .{ .int64_val = data[idx] };
-    }
-    if (fmt.len >= 4 and std.mem.eql(u8, fmt[0..2], "ts")) {
-        const data: [*]align(1) const i64 = @ptrCast(arr.buffers[1].?);
-        if (fmt[2] == 's') {
-            return .{ .int64_val = std.math.mul(i64, data[idx], 1000) catch return error.IntegerOverflow };
-        }
-        return .{ .int64_val = data[idx] };
-    }
-    if (fmt.len >= 2 and fmt[0] == 'w' and fmt[1] == ':') {
-        const type_len = std.fmt.parseInt(usize, fmt[2..], 10) catch return error.InvalidSchema;
-        const data: [*]const u8 = @ptrCast(arr.buffers[1].?);
-        return .{ .fixed_bytes_val = data[idx * type_len ..][0..type_len] };
-    }
-    if (fmt.len >= 4 and fmt[0] == 'd' and fmt[1] == ':') {
-        // Decimal: the Arrow value, as the storage of the column, which can be wider than the
-        // one that its own precision maps to.
-        const width = arrowDecimalWidth(fmt) catch return error.InvalidSchema;
-        const data: [*]const u8 = @ptrCast(arr.buffers[1] orelse return error.InvalidSchema);
-        const value = arrowDecimalAt(data, width, idx);
-        switch (node.*) {
-            .int32 => return .{ .int32_val = std.math.cast(i32, value) orelse return error.IntegerOverflow },
-            .int64 => return .{ .int64_val = std.math.cast(i64, value) orelse return error.IntegerOverflow },
-            .fixed_len_byte_array => |leaf| {
-                const bytes = allocator.alloc(u8, leaf.len) catch return error.OutOfMemory;
-                if (!intToBigEndian(value, bytes)) return error.IntegerOverflow;
-                return .{ .fixed_bytes_val = bytes };
-            },
-            else => return error.UnsupportedType,
-        }
-    }
-
-    return error.UnsupportedType;
+    var value: Value = undefined;
+    const sink: ValueSink = .{ .idx = idx, .fixed = fixed, .out = &value };
+    try readLeaf(arr, fmt, to.physical, .of(to.physical, to.logical, null), sink);
+    return value;
 }
 
+/// Stores the value of entry `idx` that `readLeaf` reads.
+const ValueSink = struct {
+    idx: usize,
+    /// Whether the column stores FIXED_LEN_BYTE_ARRAY.
+    fixed: bool,
+    out: *Value,
+
+    fn write(self: ValueSink, reader: anytype) WriterError!void {
+        const value = try reader.get(self.idx);
+        self.out.* = switch (@TypeOf(reader).Value) {
+            bool => .{ .bool_val = value },
+            i32 => .{ .int32_val = value },
+            i64 => .{ .int64_val = value },
+            f32 => .{ .float_val = value },
+            f64 => .{ .double_val = value },
+            []const u8 => if (self.fixed) .{ .fixed_bytes_val = value } else .{ .bytes_val = value },
+            else => unreachable,
+        };
+    }
+};
+
 /// The child entries of list or map `idx` of `arr`, whose offsets are of type `Offset`.
-fn listRange(comptime Offset: type, arr: ArrowArray, idx: usize) ArrowValueError!struct { start: usize, len: usize } {
+fn listRange(comptime Offset: type, arr: ArrowArray, idx: usize) WriterError!struct { start: usize, len: usize } {
     const offsets: [*]align(1) const Offset = @ptrCast(arr.buffers[1].?);
     const start = safe.castTo(usize, offsets[idx]) catch return error.IntegerOverflow;
     const end = safe.castTo(usize, offsets[idx + 1]) catch return error.IntegerOverflow;
@@ -2742,7 +2652,7 @@ fn listRange(comptime Offset: type, arr: ArrowArray, idx: usize) ArrowValueError
     return .{ .start = start, .len = end - start };
 }
 
-fn arrowListToValue(comptime Offset: type, allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, element: *const SchemaNode, idx: usize) ArrowValueError!Value {
+fn arrowListToValue(comptime Offset: type, allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, element: *const SchemaNode, idx: usize) WriterError!Value {
     const child_arr = arr.children.?[0];
     const child_sch = sch.children.?[0];
 
@@ -2754,7 +2664,7 @@ fn arrowListToValue(comptime Offset: type, allocator: Allocator, arr: ArrowArray
     return .{ .list_val = elems };
 }
 
-fn arrowStructToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, node_fields: []const SchemaNode.Field, idx: usize) ArrowValueError!Value {
+fn arrowStructToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, node_fields: []const SchemaNode.Field, idx: usize) WriterError!Value {
     const fields = allocator.alloc(Value.FieldValue, node_fields.len) catch return error.OutOfMemory;
     for (fields, node_fields, arr.children.?, sch.children.?) |*field, node_field, child_arr, child_sch| {
         field.* = .{
@@ -2769,7 +2679,7 @@ fn hasName(sch: *const ArrowSchema, name: []const u8) bool {
     return std.mem.eql(u8, if (sch.name) |n| std.mem.sliceTo(n, 0) else "", name);
 }
 
-fn arrowMapToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, key_node: *const SchemaNode, value_node: *const SchemaNode, idx: usize) ArrowValueError!Value {
+fn arrowMapToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, key_node: *const SchemaNode, value_node: *const SchemaNode, idx: usize) WriterError!Value {
     const arrays = arr.children.?[0].children.?;
     const schemas = sch.children.?[0].children.?;
 
@@ -2798,7 +2708,8 @@ fn writeListFromArrow(
     const child_arr = arr.children.?[0];
     const child_sch = sch.children.?[0];
 
-    const sink: ListSink = .{ .writer = writer, .allocator = allocator, .col_idx = col_idx, .lists = arr, .elements = child_arr.* };
+    const large = std.mem.eql(u8, std.mem.sliceTo(sch.format, 0), "+L");
+    const sink: ListSink = .{ .writer = writer, .allocator = allocator, .col_idx = col_idx, .lists = arr, .large = large, .elements = child_arr.* };
     try readLeaf(child_arr.*, std.mem.sliceTo(child_sch.format, 0), writer.columns[col_idx].type_, .ofColumn(writer, col_idx), sink);
 }
 
@@ -2808,12 +2719,13 @@ const ListSink = struct {
     allocator: Allocator,
     col_idx: usize,
     lists: ArrowArray,
+    /// Whether the lists have 64-bit offsets.
+    large: bool,
     elements: ArrowArray,
 
     fn write(self: ListSink, reader: anytype) WriterError!void {
         const T = @TypeOf(reader).Value;
         const n = safe.castTo(usize, self.lists.length) catch return error.IntegerOverflow;
-        const offsets: [*]align(1) const i32 = @ptrCast(self.lists.buffers[1].?);
 
         const lists = self.allocator.alloc(Optional([]const Optional(T)), n) catch return error.OutOfMemory;
         defer self.allocator.free(lists);
@@ -2829,12 +2741,12 @@ const ListSink = struct {
                 list.* = .null_value;
                 continue;
             }
-            const start = safe.castTo(usize, offsets[i]) catch return error.IntegerOverflow;
-            const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
-            for (elements[start..end], start..) |*element, j| {
+            const range = if (self.large) try listRange(i64, self.lists, i) else try listRange(i32, self.lists, i);
+            const items = elements[range.start..][0..range.len];
+            for (items, range.start..) |*element, j| {
                 element.* = if (validity.has(j)) .{ .value = try reader.get(j) } else .null_value;
             }
-            list.* = .{ .value = elements[start..end] };
+            list.* = .{ .value = items };
         }
         try self.writer.writeListColumn(T, self.col_idx, lists);
     }
@@ -2858,7 +2770,8 @@ const Validity = struct {
 /// Calls `sink.write` with the reader of `arr`, an array of `checkedArray` with the leaf format
 /// `fmt`. A reader's `get` returns the Parquet value of an entry that is not null, or
 /// `error.IntegerOverflow` when the column cannot hold it. `physical` and `ints` say what the
-/// column stores.
+/// column stores. Decimals are read as the integers of INT32 and INT64 columns; the caller
+/// converts those of FIXED_LEN_BYTE_ARRAY columns.
 fn readLeaf(arr: ArrowArray, fmt: []const u8, physical: format.PhysicalType, ints: IntTarget, sink: anytype) WriterError!void {
     if (fmt.len == 1) return switch (fmt[0]) {
         'b' => sink.write(BitReader{ .bits = @ptrCast(arr.buffers[1].?) }),
@@ -2900,7 +2813,6 @@ fn readLeaf(arr: ArrowArray, fmt: []const u8, physical: format.PhysicalType, int
     }
     if (std.mem.startsWith(u8, fmt, "d:")) {
         const width = arrowDecimalWidth(fmt) catch return error.TypeMismatch;
-        // Decimals of other storage take the schema node path.
         return switch (physical) {
             .int32 => sink.write(DecimalReader(i32){ .data = @ptrCast(arr.buffers[1].?), .width = width }),
             .int64 => sink.write(DecimalReader(i64){ .data = @ptrCast(arr.buffers[1].?), .width = width }),
@@ -3128,97 +3040,76 @@ fn writeMapFromArrow(
 ) WriterError!void {
     const kv_arr = arr.children.?[0].children.?;
     const kv_sch = sch.children.?[0].children.?;
+    const column = &writer.columns[col_idx];
 
-    const key_arr = kv_arr[0];
-    const val_arr = kv_arr[1];
-    const key_fmt = std.mem.sliceTo(kv_sch[0].format, 0);
-    const val_fmt = std.mem.sliceTo(kv_sch[1].format, 0);
-
-    // Dispatch on key type, then value type
-    if (key_fmt.len == 1 and (key_fmt[0] == 'u' or key_fmt[0] == 'z')) {
-        try dispatchMapValue([]const u8, writer, allocator, col_idx, arr, key_arr.*, val_arr.*, val_fmt);
-    } else if (key_fmt.len == 1 and key_fmt[0] == 'i') {
-        try dispatchMapValue(i32, writer, allocator, col_idx, arr, key_arr.*, val_arr.*, val_fmt);
-    } else if (key_fmt.len == 1 and key_fmt[0] == 'l') {
-        try dispatchMapValue(i64, writer, allocator, col_idx, arr, key_arr.*, val_arr.*, val_fmt);
-    } else {
-        return error.TypeMismatch;
-    }
+    const sink: KeySink = .{
+        .writer = writer,
+        .allocator = allocator,
+        .col_idx = col_idx,
+        .maps = arr,
+        .keys = kv_arr[0].*,
+        .values = kv_arr[1].*,
+        .value_format = std.mem.sliceTo(kv_sch[1].format, 0),
+    };
+    try readLeaf(kv_arr[0].*, std.mem.sliceTo(kv_sch[0].format, 0), column.type_, .of(column.type_, column.logical_type, null), sink);
 }
 
-fn dispatchMapValue(
-    comptime K: type,
+/// Takes the reader of a map column's keys, and reads its values with it.
+const KeySink = struct {
     writer: *Writer,
     allocator: Allocator,
     col_idx: usize,
-    parent_arr: ArrowArray,
-    key_arr: ArrowArray,
-    val_arr: ArrowArray,
-    val_fmt: []const u8,
-) WriterError!void {
-    if (val_fmt.len == 1) {
-        switch (val_fmt[0]) {
-            'b' => try writeMapColumnTyped(K, bool, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
-            'i' => try writeMapColumnTyped(K, i32, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
-            'l' => try writeMapColumnTyped(K, i64, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
-            'f' => try writeMapColumnTyped(K, f32, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
-            'g' => try writeMapColumnTyped(K, f64, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
-            'u', 'z' => try writeMapColumnTyped(K, []const u8, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
-            else => return error.TypeMismatch,
-        }
-    } else {
-        return error.TypeMismatch;
+    maps: ArrowArray,
+    keys: ArrowArray,
+    values: ArrowArray,
+    value_format: []const u8,
+
+    fn write(self: KeySink, keys: anytype) WriterError!void {
+        const column = &self.writer.columns[self.col_idx];
+        const value_type = column.map_value_type.?; // `columnFits`
+        const sink: MapSink(@TypeOf(keys)) = .{ .column = self, .keys = keys };
+        try readLeaf(self.values, self.value_format, value_type, .of(value_type, column.map_value_logical_type, null), sink);
     }
-}
+};
 
-fn writeMapColumnTyped(
-    comptime K: type,
-    comptime V: type,
-    writer: *Writer,
-    allocator: Allocator,
-    col_idx: usize,
-    parent_arr: ArrowArray,
-    key_arr: ArrowArray,
-    val_arr: ArrowArray,
-) WriterError!void {
-    const n = safe.castTo(usize, parent_arr.length) catch return error.IntegerOverflow;
-    const offsets: [*]align(1) const i32 = @ptrCast(parent_arr.buffers[1].?);
+/// Writes a map column whose keys and values `readLeaf` reads.
+fn MapSink(comptime Keys: type) type {
+    return struct {
+        column: KeySink,
+        keys: Keys,
 
-    const maps = allocator.alloc(Optional([]const MapEntry(K, V)), n) catch return error.OutOfMemory;
-    defer allocator.free(maps);
-    const entry_count = safe.castTo(usize, key_arr.length) catch return error.IntegerOverflow;
-    const entries = allocator.alloc(MapEntry(K, V), entry_count) catch return error.OutOfMemory;
-    defer allocator.free(entries);
+        fn write(self: @This(), values: anytype) WriterError!void {
+            const K = Keys.Value;
+            const V = @TypeOf(values).Value;
+            const allocator = self.column.allocator;
+            const n = safe.castTo(usize, self.column.maps.length) catch return error.IntegerOverflow;
+            const maps = allocator.alloc(Optional([]const MapEntry(K, V)), n) catch return error.OutOfMemory;
+            defer allocator.free(maps);
+            const entry_count = safe.castTo(usize, self.column.keys.length) catch return error.IntegerOverflow;
+            const entries = allocator.alloc(MapEntry(K, V), entry_count) catch return error.OutOfMemory;
+            defer allocator.free(entries);
 
-    const map_validity: Validity = .of(parent_arr);
-    const key_validity: Validity = .of(key_arr);
-    const value_validity: Validity = .of(val_arr);
-    for (maps, 0..) |*map, i| {
-        if (!map_validity.has(i)) {
-            map.* = .null_value;
-            continue;
+            const map_validity: Validity = .of(self.column.maps);
+            const key_validity: Validity = .of(self.column.keys);
+            const value_validity: Validity = .of(self.column.values);
+            for (maps, 0..) |*map, i| {
+                if (!map_validity.has(i)) {
+                    map.* = .null_value;
+                    continue;
+                }
+                const range = try listRange(i32, self.column.maps, i);
+                const items = entries[range.start..][0..range.len];
+                for (items, range.start..) |*entry, j| {
+                    if (!key_validity.has(j)) return error.NullInRequiredColumn;
+                    entry.* = .{
+                        .key = try self.keys.get(j),
+                        .value = if (value_validity.has(j)) .{ .value = try values.get(j) } else .null_value,
+                    };
+                }
+                map.* = .{ .value = items };
+            }
+            try self.column.writer.writeMapColumn(K, V, self.column.col_idx, maps);
         }
-        const start = safe.castTo(usize, offsets[i]) catch return error.IntegerOverflow;
-        const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
-        for (entries[start..end], start..) |*entry, j| {
-            if (!key_validity.has(j)) return error.NullInRequiredColumn;
-            entry.* = .{
-                .key = try readArrowValue(K, key_arr, j),
-                .value = if (value_validity.has(j)) .{ .value = try readArrowValue(V, val_arr, j) } else .null_value,
-            };
-        }
-        map.* = .{ .value = entries[start..end] };
-    }
-
-    try writer.writeMapColumn(K, V, col_idx, maps);
-}
-
-/// Entry `idx` of `arr`, which is not null.
-fn readArrowValue(comptime T: type, arr: ArrowArray, idx: usize) error{IntegerOverflow}!T {
-    return switch (T) {
-        bool => (BitReader{ .bits = @ptrCast(arr.buffers[1].?) }).get(idx),
-        []const u8 => BytesReader(i32).of(arr).get(idx),
-        else => ValueReader(T, T, same(T)).of(arr).get(idx),
     };
 }
 
@@ -3266,14 +3157,6 @@ const IntTarget = enum {
         return of(col.type_, col.logical_type, col.converted_type);
     }
 
-    /// The target of a leaf of a nested column. A node that is no integer refuses the value.
-    fn ofNode(node: *const SchemaNode) IntTarget {
-        return switch (node.*) {
-            .int32 => |leaf| of(.int32, leaf.logical, null),
-            .int64 => |leaf| of(.int64, leaf.logical, null),
-            else => .int64,
-        };
-    }
 };
 
 // ============================================================================

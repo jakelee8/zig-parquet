@@ -485,6 +485,28 @@ test "C ABI: a writer whose output refused a write takes no new schema" {
     try std.testing.expectEqual(1, failing.calls);
 }
 
+test "C ABI: a writer whose output ran out of memory takes no more calls" {
+    var child = ArrowSchema{ .format = "i", .name = "x", .metadata = null, .flags = 0, .n_children = 0, .children = null, .dictionary = null, .release = null, .private_data = null };
+    var children = [_]*ArrowSchema{&child};
+    var root = child;
+    root.format = "+s";
+    root.n_children = 1;
+    root.children = &children;
+
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_memory(&handle));
+    defer c_writer.zp_writer_free(handle);
+    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_set_schema(handle, &root));
+    // What the writer records when its target refuses a write with this error.
+    const writer_handle: *c_handles.WriterHandle = @ptrCast(@alignCast(handle));
+    writer_handle.writer().?.target_writer.failure = error.OutOfMemory;
+
+    var no_validity = [_]?*anyopaque{null};
+    var batch = ArrowArray{ .length = 0, .null_count = 0, .offset = 0, .n_buffers = 1, .n_children = 0, .buffers = &no_validity, .children = null, .dictionary = null, .release = null, .private_data = null };
+    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_STATE, c_writer.zp_writer_write_row_group(handle, &batch, &root));
+    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_STATE, c_writer.zp_writer_close(handle));
+}
+
 test "C ABI: a writer without a schema has no file to close" {
     var handle: ?*anyopaque = null;
     try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_memory(&handle));

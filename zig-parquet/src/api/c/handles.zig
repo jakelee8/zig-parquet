@@ -163,10 +163,6 @@ pub const ReaderHandle = struct {
         if (self.open_streams == 0 and self.close_requested) self.close();
     }
 
-    pub fn create(allocator: Allocator) !*ReaderHandle {
-        return try allocator.create(ReaderHandle);
-    }
-
     /// Reads the footer through `source` into the new handle `self`. The footer is the last
     /// thing an open does, so its arena cannot leak.
     fn init(self: *ReaderHandle, allocator: Allocator, source: SeekableReader, backend: ReaderBackend) !void {
@@ -258,11 +254,16 @@ const WriterBackend = union(enum) {
 
 pub const WriterHandle = struct {
     allocator: Allocator,
-    writer: ?*Writer = null,
+    state: union(enum) {
+        no_schema,
+        /// The output refused the magic. Another Writer would count its offsets from 0, so the
+        /// handle takes none.
+        refused,
+        open: *Writer,
+    } = .no_schema,
     backend: WriterBackend,
     column_defs: ?[]ColumnDef = null,
     err_ctx: ErrorContext = .{},
-    transport_failed: bool = false,
 
     pub fn openMemory() !*WriterHandle {
         const allocator = backing_allocator;
@@ -327,9 +328,27 @@ pub const WriterHandle = struct {
         };
     }
 
+    /// The Arrow writer, once a schema is set.
+    pub fn writer(self: *const WriterHandle) ?*Writer {
+        return switch (self.state) {
+            .open => |w| w,
+            .no_schema, .refused => null,
+        };
+    }
+
+    /// Whether the output refused a write, which ends the handle. The writer holds that
+    /// failure.
+    pub fn outputRefused(self: *const WriterHandle) bool {
+        return switch (self.state) {
+            .no_schema => false,
+            .refused => true,
+            .open => |w| w.target_writer.failure != null,
+        };
+    }
+
     /// Set schema from Arrow and create the internal Writer.
     pub fn setSchema(self: *WriterHandle, schema: *const ArrowSchema) !void {
-        if (self.writer != null) return error.InvalidState;
+        if (self.state != .no_schema) return error.InvalidState;
 
         const allocator = self.allocator;
         const col_defs = try arrow_batch.importSchemaFromArrow(allocator, schema);
@@ -339,26 +358,25 @@ pub const WriterHandle = struct {
         const w = try allocator.create(Writer);
         errdefer allocator.destroy(w);
         w.* = Writer.initWithTarget(allocator, self.getTarget(), col_defs) catch |e| {
-            // The target may hold part of what it refused, so another Writer, which counts
-            // its offsets from 0, would write a damaged file.
-            if (e == error.WriteError) self.transport_failed = true;
+            // The targets of a handle refuse a write with this error only.
+            if (e == error.WriteError) self.state = .refused;
             return e;
         };
 
-        self.writer = w;
+        self.state = .{ .open = w };
         self.column_defs = col_defs;
     }
 
     /// Without a schema there is no file to finalize: `error.InvalidState`.
     pub fn close(self: *WriterHandle) !void {
-        const w = self.writer orelse return error.InvalidState;
+        const w = self.writer() orelse return error.InvalidState;
         try w.close();
     }
 
     pub fn deinit(self: *WriterHandle) void {
         const allocator = self.allocator;
 
-        if (self.writer) |w| {
+        if (self.writer()) |w| {
             w.deinit();
             allocator.destroy(w);
         }

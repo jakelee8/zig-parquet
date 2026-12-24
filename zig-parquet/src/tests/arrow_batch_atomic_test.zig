@@ -818,3 +818,77 @@ test "an array whose offset and length pass the largest int64 is refused" {
     defer writer.deinit();
     try testing.expectError(error.TypeMismatch, parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{huge}, &.{schemaOf("i", "a", &.{})}));
 }
+
+test "a flat map column takes keys and values of logical types" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var date = [_]i64{86_400_000};
+    var seconds = [_]i64{2};
+    var small = [_]i8{-3};
+    var unsigned = [_]u64{5};
+    var amount = [_]i64{7};
+    var narrow = [_]u32{9};
+    const Case = struct { from: [*:0]const u8, data: *anyopaque, to: parquet.format.PhysicalType, logical: ?parquet.format.LogicalType, want: []const u8 };
+    for ([_]Case{
+        .{ .from = "tdm", .data = &date, .to = .int32, .logical = .date, .want = "1" },
+        .{ .from = "tss:", .data = &seconds, .to = .int64, .logical = .{ .timestamp = .{ .is_adjusted_to_utc = false, .unit = .millis } }, .want = "2000" },
+        .{ .from = "c", .data = &small, .to = .int32, .logical = .{ .int = .{ .bit_width = 8, .is_signed = true } }, .want = "-3" },
+        .{ .from = "L", .data = &unsigned, .to = .int64, .logical = .{ .int = .{ .bit_width = 64, .is_signed = false } }, .want = "5" },
+        .{ .from = "d:12,2,64", .data = &amount, .to = .int64, .logical = .{ .decimal = .{ .precision = 12, .scale = 2 } }, .want = "7" },
+        .{ .from = "I", .data = &narrow, .to = .int64, .logical = null, .want = "9" },
+    }) |case| {
+        var def = ColumnDef.map("m", .int32, case.to, true);
+        def.logical_type = .date;
+        def.map_value_logical_type = case.logical;
+        var keys = [_]i32{11};
+        var offsets = [_]i32{ 0, 1 };
+        var key_buffers = [_]?*anyopaque{ null, &keys };
+        var value_buffers = [_]?*anyopaque{ null, case.data };
+        var key_array = array(1, &key_buffers, &.{});
+        var value_array = array(1, &value_buffers, &.{});
+        var entry_children = [_]*ArrowArray{ &key_array, &value_array };
+        var entry_buffers = [_]?*anyopaque{null};
+        var entries = array(1, &entry_buffers, &entry_children);
+        var children = [_]*ArrowArray{&entries};
+        var buffers = [_]?*anyopaque{ null, &offsets };
+        var key_schema = schemaOf("tdD", "key", &.{});
+        var value_schema = schemaOf(case.from, "value", &.{});
+        var entry_schemas = [_]*ArrowSchema{ &key_schema, &value_schema };
+        var entries_schema = schemaOf("+s", "entries", &entry_schemas);
+        var schema_children = [_]*ArrowSchema{&entries_schema};
+
+        var writer = try parquet.writeToBuffer(testing.allocator, &.{def});
+        defer writer.deinit();
+        try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array(1, &buffers, &children)}, &.{schemaOf("+m", "m", &schema_children)});
+        try writer.close();
+        const bytes = try writer.toOwnedSlice();
+        defer testing.allocator.free(bytes);
+        var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+        defer reader.deinit();
+        const rows = try reader.readAllRows(0);
+        defer {
+            for (rows) |row| row.deinit();
+            testing.allocator.free(rows);
+        }
+        const entry = rows[0].values[0].map_val[0];
+        try testing.expectEqual(11, entry.key.int32_val);
+        const got: i64 = if (entry.value == .int32_val) entry.value.int32_val else entry.value.int64_val;
+        try testing.expectEqualStrings(case.want, try std.fmt.allocPrint(arena.allocator(), "{d}", .{got}));
+    }
+}
+
+test "a flat list column takes a large list" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var values = [_]i32{ 1, 2, 3 };
+    var offsets = [_]i64{ 0, 2, 2, 3 };
+    var value_buffers = [_]?*anyopaque{ null, &values };
+    var elements = array(3, &value_buffers, &.{});
+    var children = [_]*ArrowArray{&elements};
+    var valid: u8 = 0b101;
+    var buffers = [_]?*anyopaque{ &valid, &offsets };
+    var element_schema = schemaOf("i", "element", &.{});
+    var schemas = [_]*ArrowSchema{&element_schema};
+    const def: ColumnDef = .{ .name = "l", .type_ = .int32, .optional = true, .is_list = true };
+    try testing.expectEqualStrings("[1,2,]null,[3,]", try written(arena.allocator(), def, array(3, &buffers, &children), schemaOf("+L", "l", &schemas)));
+}
