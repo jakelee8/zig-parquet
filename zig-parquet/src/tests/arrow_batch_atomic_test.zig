@@ -893,3 +893,63 @@ test "a flat list column takes a large list" {
     const def: ColumnDef = .{ .name = "l", .type_ = .int32, .optional = true, .is_list = true };
     try testing.expectEqualStrings("[1,2,]null,[3,]", try written(arena.allocator(), def, array(3, &buffers, &children), schemaOf("+L", "l", &schemas)));
 }
+
+/// `ArrowSchema.metadata` of key and value pairs.
+fn metadataOf(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![*:0]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll(&std.mem.toBytes(@as(i32, @intCast(pairs.len))));
+    for (pairs) |pair| for (pair) |text| {
+        try out.writer.writeAll(&std.mem.toBytes(@as(i32, @intCast(text.len))));
+        try out.writer.writeAll(text);
+    };
+    return (try out.toOwnedSliceSentinel(0)).ptr;
+}
+
+test "16 bytes are a UUID only when the Arrow schema names that extension type" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const key = "ARROW:extension:name";
+    const uuid = try metadataOf(arena.allocator(), &.{ .{ "k", "" }, .{ key, "arrow.uuid" } });
+    const other = try metadataOf(arena.allocator(), &.{.{ key, "arrow.json" }});
+    const none = try metadataOf(arena.allocator(), &.{});
+
+    for ([_]struct { [*:0]const u8, ?[*:0]const u8, bool }{
+        .{ "w:16", null, false },
+        .{ "w:16", none, false },
+        .{ "w:16", other, false },
+        .{ "w:16", uuid, true },
+        .{ "w:8", uuid, false },
+    }) |case| {
+        const fmt, const metadata, const is_uuid = case;
+        // A column, the element of a list and the field of a struct.
+        var leaf = schemaOf(fmt, "x", &.{});
+        leaf.metadata = metadata;
+        var child = [_]*ArrowSchema{&leaf};
+        var list = schemaOf("+l", "l", &child);
+        var struct_ = schemaOf("+s", "s", &child);
+        var columns = [_]*ArrowSchema{ &leaf, &list, &struct_ };
+        var root = schemaOf("+s", "", &columns);
+        // The import, and the import of the schema that a file with its columns exports.
+        for (0..2) |_| {
+            const defs = try parquet.importSchemaFromArrow(testing.allocator, &root);
+            defer parquet.freeImportedColumnDefs(testing.allocator, defs);
+            var writer = try parquet.writeToBuffer(testing.allocator, defs);
+            defer writer.deinit();
+            var leaves: usize = 0;
+            for (writer.schema) |element| if (element.type_ != null) {
+                leaves += 1;
+                try testing.expectEqual(is_uuid, element.logical_type != null and element.logical_type.? == .uuid);
+            };
+            try testing.expectEqual(3, leaves);
+            root.doRelease();
+            root = try parquet.exportSchemaAsArrow(testing.allocator, .{ .schema = writer.schema });
+        }
+        root.doRelease();
+    }
+
+    var leaf = schemaOf("w:16", "x", &.{});
+    const negative = std.mem.toBytes([2]i32{ 1, -1 }) ++ [1]u8{0};
+    leaf.metadata = @ptrCast(&negative);
+    var columns = [_]*ArrowSchema{&leaf};
+    try testing.expectError(error.InvalidSchema, parquet.importSchemaFromArrow(testing.allocator, &schemaOf("+s", "", &columns)));
+}

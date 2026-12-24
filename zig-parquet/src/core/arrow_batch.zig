@@ -212,7 +212,12 @@ fn nodeSchema(allocator: Allocator, schema: []const format.SchemaElement, node: 
         defer allocator.free(fmt);
         // BYTE_ARRAY leaves read with i64 offsets: "u" -> "U", "z" -> "Z".
         if (large_offsets and elem.type_ == .byte_array and fmt.len == 1 and (fmt[0] == 'u' or fmt[0] == 'z')) fmt[0] = std.ascii.toUpper(fmt[0]);
-        return createSchemaNode(allocator, fmt, name, node.nullable, null, null);
+        var leaf = try createSchemaNode(allocator, fmt, name, node.nullable, null, null);
+        // `ArrowFormatInfo.ofLeaf` reads it back, and PyArrow exports it too.
+        if (elem.logical_type) |lt| if (lt == .uuid and logicalTypeFits(lt, elem)) {
+            leaf.metadata = arrow.uuid_metadata;
+        };
+        return leaf;
     }
 
     const n = node.children.len;
@@ -493,7 +498,7 @@ fn arrowSchemaToColumnDef(allocator: Allocator, schema: *const ArrowSchema) !Col
         return arrowStructToColumnDef(allocator, schema, name, nullable);
     }
 
-    return arrowLeafToColumnDef(fmt, name, nullable);
+    return arrowLeafToColumnDef(schema, name, nullable);
 }
 
 /// Whether a list or a struct with a child of this format is written from a schema node: the
@@ -561,7 +566,7 @@ fn arrowSchemaToSchemaNode(allocator: Allocator, schema: *const ArrowSchema, nul
         const val_node = try arrowSchemaToSchemaNode(allocator, kv_children[1], val_nullable, depth + 1);
         node.* = .{ .map = .{ .key = key_node, .value = val_node } };
     } else {
-        node.* = try arrowFormatToSchemaNode(fmt);
+        node.* = (try ArrowFormatInfo.ofLeaf(schema)).toSchemaNode();
     }
 
     if (opt_node) |o| {
@@ -578,6 +583,18 @@ const ArrowFormatInfo = struct {
     physical_type: format.PhysicalType,
     logical_type: ?format.LogicalType = null,
     type_length: ?i32 = null,
+
+    /// The type of a leaf's schema: a format, and for 16 bytes the extension type that makes
+    /// them a UUID.
+    fn ofLeaf(schema: *const ArrowSchema) !ArrowFormatInfo {
+        const fmt = try formatOf(schema);
+        var info = try parse(fmt);
+        if (std.mem.eql(u8, fmt, "w:16")) {
+            const extension = try arrow.extensionName(schema.metadata) orelse return info;
+            if (std.mem.eql(u8, extension, arrow.uuid_extension)) info.logical_type = .uuid;
+        }
+        return info;
+    }
 
     fn parse(fmt: []const u8) !ArrowFormatInfo {
         if (fmt.len == 1) {
@@ -626,8 +643,7 @@ const ArrowFormatInfo = struct {
             const type_length = std.fmt.parseInt(i32, fmt[2..], 10) catch return error.InvalidSchema;
             // toSchemaNode casts it to u32.
             if (type_length <= 0) return error.InvalidSchema;
-            const logical: ?format.LogicalType = if (type_length == 16) .uuid else null;
-            return .{ .physical_type = .fixed_len_byte_array, .type_length = type_length, .logical_type = logical };
+            return .{ .physical_type = .fixed_len_byte_array, .type_length = type_length };
         }
         if (fmt.len >= 4 and fmt[0] == 'd' and fmt[1] == ':') {
             const params = fmt[2..];
@@ -666,13 +682,8 @@ const ArrowFormatInfo = struct {
     }
 };
 
-fn arrowFormatToSchemaNode(fmt: []const u8) !SchemaNode {
-    const info = try ArrowFormatInfo.parse(fmt);
-    return info.toSchemaNode();
-}
-
-fn arrowLeafToColumnDef(fmt: []const u8, name: []const u8, nullable: bool) !ColumnDef {
-    const info = try ArrowFormatInfo.parse(fmt);
+fn arrowLeafToColumnDef(schema: *const ArrowSchema, name: []const u8, nullable: bool) !ColumnDef {
+    const info = try ArrowFormatInfo.ofLeaf(schema);
     return .{
         .name = name,
         .type_ = info.physical_type,
@@ -696,7 +707,7 @@ fn arrowListToColumnDef(allocator: Allocator, schema: *const ArrowSchema, name: 
         return ColumnDef.fromNode(name, node);
     }
 
-    var def = try arrowLeafToColumnDef(elem_fmt, name, nullable);
+    var def = try arrowLeafToColumnDef(element, name, nullable);
     def.is_list = true;
     def.element_optional = elem_nullable;
     return def;
@@ -730,10 +741,9 @@ fn arrowStructToColumnDef(allocator: Allocator, schema: *const ArrowSchema, name
 
     for (0..nc) |i| {
         const child = children[i];
-        const child_fmt = try formatOf(child);
         const child_nullable = (child.flags & arrow.ARROW_FLAG_NULLABLE) != 0;
 
-        const child_def = try arrowLeafToColumnDef(child_fmt, "", child_nullable);
+        const child_def = try arrowLeafToColumnDef(child, "", child_nullable);
         const child_name = try allocator.dupe(u8, if (child.name) |n| std.mem.sliceTo(n, 0) else "");
         built = i + 1;
         struct_fields[i] = .{
@@ -2572,7 +2582,6 @@ fn leafFits(sch: *const ArrowSchema, to: LeafType) bool {
             .string, .enum_, .json => true,
             else => false,
         }),
-        .uuid => return to.physical == .fixed_len_byte_array and to.type_length == from.type_length and (logical == null or logical.? == .uuid),
         else => {},
     }
     const want = logical orelse return false;

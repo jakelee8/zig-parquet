@@ -420,6 +420,9 @@ int zp_writer_open_file(const char* path,
  * Set the output schema from an ArrowSchema.
  * Must be called exactly once, before writing any row groups.
  * The schema is read but not retained.
+ * A "w:16" column is a UUID when its metadata gives the extension type
+ * "arrow.uuid" (key "ARROW:extension:name"), else 16 plain bytes. The schemas
+ * that this library returns have that metadata on UUID columns.
  */
 int zp_writer_set_schema(zp_writer_t handle,
                          const struct ArrowSchema* schema);
