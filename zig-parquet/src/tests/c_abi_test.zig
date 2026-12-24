@@ -24,6 +24,46 @@ const ArrowArray = parquet.ArrowArray;
 // Helpers
 // ============================================================================
 
+fn expectOk(rc: c_int) !void {
+    try std.testing.expectEqual(c_err.ZP_OK, rc);
+}
+
+/// A reader handle over `data`, for `zp_reader_close`.
+fn openReader(data: []const u8) !?*anyopaque {
+    var handle: ?*anyopaque = null;
+    try expectOk(c_reader.zp_reader_open_memory(data.ptr, data.len, &handle));
+    return handle;
+}
+
+/// A row reader handle over `data`, for `zp_row_reader_close`.
+fn openRowReader(data: []const u8) !?*anyopaque {
+    var handle: ?*anyopaque = null;
+    try expectOk(parquet.c_api.row_reader.zp_row_reader_open_memory(data.ptr, data.len, &handle));
+    return handle;
+}
+
+/// Flushes and closes a row writer over memory, frees it, and returns a copy of its file,
+/// which `std.testing.allocator` owns.
+fn finishRowWriter(handle: ?*anyopaque) ![]u8 {
+    const row_writer = parquet.c_api.row_writer;
+    try expectOk(row_writer.zp_row_writer_flush(handle));
+    try expectOk(row_writer.zp_row_writer_close(handle));
+    var data: [*]const u8 = undefined;
+    var len: usize = 0;
+    try expectOk(row_writer.zp_row_writer_get_buffer(handle, &data, &len));
+    try std.testing.expect(len > 0);
+    const written = try std.testing.allocator.dupe(u8, data[0..len]);
+    row_writer.zp_row_writer_free(handle);
+    return written;
+}
+
+fn expectValueBytes(expected: []const u8, value: ?*const anyopaque) !void {
+    var data: [*]const u8 = undefined;
+    var len: usize = 0;
+    try expectOk(parquet.c_api.row_reader.zp_value_get_bytes(value, &data, &len));
+    try std.testing.expectEqualStrings(expected, data[0..len]);
+}
+
 /// Create a simple 2-column Parquet buffer using the Zig API.
 /// Columns: "id" (int32), "name" (byte_array/string).
 fn createTestParquetBuffer(allocator: std.mem.Allocator) ![]u8 {
@@ -61,19 +101,19 @@ test "C ABI: open from memory and get schema" {
 
     var handle: ?*anyopaque = null;
     const rc = c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle);
-    try std.testing.expectEqual(c_err.ZP_OK, rc);
+    try expectOk(rc);
     try std.testing.expect(handle != null);
     defer c_reader.zp_reader_close(handle);
 
     // Row group count (output-parameter pattern)
     var num_rg: c_int = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_num_row_groups(handle, &num_rg));
+    try expectOk(c_reader.zp_reader_get_num_row_groups(handle, &num_rg));
     try std.testing.expectEqual(@as(c_int, 1), num_rg);
 
     // Schema
     var schema: ArrowSchema = undefined;
     const src = c_reader.zp_reader_get_schema(handle, &schema);
-    try std.testing.expectEqual(c_err.ZP_OK, src);
+    try expectOk(src);
     defer schema.doRelease();
 
     try std.testing.expectEqual(@as(i64, 2), schema.n_children);
@@ -93,14 +133,13 @@ test "C ABI: read row group as arrow" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     var arr: ArrowArray = undefined;
     var schema: ArrowSchema = undefined;
     const rc = c_reader.zp_reader_read_row_group(handle, 0, null, 0, &arr, &schema);
-    try std.testing.expectEqual(c_err.ZP_OK, rc);
+    try expectOk(rc);
     defer arr.doRelease();
     defer schema.doRelease();
 
@@ -121,8 +160,7 @@ test "C ABI: read specific columns" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     // Read only column 0 (id)
@@ -130,7 +168,7 @@ test "C ABI: read specific columns" {
     var arr: ArrowArray = undefined;
     var schema: ArrowSchema = undefined;
     const rc = c_reader.zp_reader_read_row_group(handle, 0, &cols, 1, &arr, &schema);
-    try std.testing.expectEqual(c_err.ZP_OK, rc);
+    try expectOk(rc);
     defer arr.doRelease();
     defer schema.doRelease();
 
@@ -158,11 +196,11 @@ test "C ABI: write and read round-trip" {
 
     // 3. Write via C ABI writer
     var w_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_memory(&w_handle));
+    try expectOk(c_writer.zp_writer_open_memory(&w_handle));
 
     // Set schema
     const set_rc = c_writer.zp_writer_set_schema(w_handle, &read_result.schema);
-    try std.testing.expectEqual(c_err.ZP_OK, set_rc);
+    try expectOk(set_rc);
 
     // Build a struct batch from the column arrays
     // We need to create a wrapper struct ArrowArray for the batch
@@ -187,15 +225,15 @@ test "C ABI: write and read round-trip" {
     };
 
     const write_rc = c_writer.zp_writer_write_row_group(w_handle, &batch_arr, &read_result.schema);
-    try std.testing.expectEqual(c_err.ZP_OK, write_rc);
+    try expectOk(write_rc);
 
     // Close finalizes footer
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_close(w_handle));
+    try expectOk(c_writer.zp_writer_close(w_handle));
 
     // Get buffer after close (data is complete now)
     var out_data: [*]const u8 = undefined;
     var out_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_get_buffer(w_handle, &out_data, &out_len));
+    try expectOk(c_writer.zp_writer_get_buffer(w_handle, &out_data, &out_len));
     try std.testing.expect(out_len > 0);
 
     // Copy buffer before free
@@ -206,17 +244,16 @@ test "C ABI: write and read round-trip" {
     c_writer.zp_writer_free(w_handle);
 
     // 4. Read back via C ABI reader and verify
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(written.ptr, written.len, &r_handle));
+    const r_handle = try openReader(written);
     defer c_reader.zp_reader_close(r_handle);
 
     var rg_count: c_int = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_num_row_groups(r_handle, &rg_count));
+    try expectOk(c_reader.zp_reader_get_num_row_groups(r_handle, &rg_count));
     try std.testing.expectEqual(@as(c_int, 1), rg_count);
 
     var result_arr: ArrowArray = undefined;
     var result_schema: ArrowSchema = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_read_row_group(r_handle, 0, null, 0, &result_arr, &result_schema));
+    try expectOk(c_reader.zp_reader_read_row_group(r_handle, 0, null, 0, &result_arr, &result_schema));
     defer result_arr.doRelease();
     defer result_schema.doRelease();
 
@@ -237,24 +274,16 @@ test "C ABI: write and read round-trip" {
 // Error handling tests
 // ============================================================================
 
-test "C ABI: open memory with bad magic returns NOT_PARQUET" {
+test "C ABI: open memory refuses bad magic and null pointers" {
     const bad_data = "This is not a parquet file at all!";
     var handle: ?*anyopaque = null;
-    const rc = c_reader.zp_reader_open_memory(bad_data.ptr, bad_data.len, &handle);
-    try std.testing.expectEqual(c_err.ZP_ERROR_NOT_PARQUET, rc);
+    try std.testing.expectEqual(c_err.ZP_ERROR_NOT_PARQUET, c_reader.zp_reader_open_memory(bad_data.ptr, bad_data.len, &handle));
     try std.testing.expect(handle == null);
-}
 
-test "C ABI: open memory with null pointer returns INVALID_ARGUMENT" {
-    var handle: ?*anyopaque = null;
-    const rc = c_reader.zp_reader_open_memory(null, 0, &handle);
-    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, rc);
-}
+    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, c_reader.zp_reader_open_memory(null, 0, &handle));
 
-test "C ABI: null handle_out returns INVALID_ARGUMENT" {
     const data = "PAR1";
-    const rc = c_reader.zp_reader_open_memory(data.ptr, data.len, null);
-    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, rc);
+    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, c_reader.zp_reader_open_memory(data.ptr, data.len, null));
 }
 
 test "C ABI: read_row_group with bad index returns error" {
@@ -262,8 +291,7 @@ test "C ABI: read_row_group with bad index returns error" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     var arr: ArrowArray = undefined;
@@ -279,29 +307,16 @@ test "C ABI: read_row_group with bad index returns error" {
     var arr2: ArrowArray = undefined;
     var schema2: ArrowSchema = undefined;
     const rc2 = c_reader.zp_reader_read_row_group(handle, 0, null, 0, &arr2, &schema2);
-    try std.testing.expectEqual(c_err.ZP_OK, rc2);
+    try expectOk(rc2);
     defer arr2.doRelease();
     defer schema2.doRelease();
-}
 
-test "C ABI: negative row group index returns error" {
-    const allocator = std.testing.allocator;
-    const buf = try createTestParquetBuffer(allocator);
-    defer allocator.free(buf);
-
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
-    defer c_reader.zp_reader_close(handle);
-
-    var arr: ArrowArray = undefined;
-    var schema: ArrowSchema = undefined;
-    const rc = c_reader.zp_reader_read_row_group(handle, -1, null, 0, &arr, &schema);
-    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, rc);
+    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, c_reader.zp_reader_read_row_group(handle, -1, null, 0, &arr, &schema));
 }
 
 test "C ABI: writer set_schema twice returns INVALID_STATE" {
     var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_memory(&handle));
+    try expectOk(c_writer.zp_writer_open_memory(&handle));
 
     // Build a minimal schema
     const child_fmt: [:0]const u8 = "i";
@@ -331,7 +346,7 @@ test "C ABI: writer set_schema twice returns INVALID_STATE" {
         .private_data = null,
     };
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_set_schema(handle, &root_schema));
+    try expectOk(c_writer.zp_writer_set_schema(handle, &root_schema));
 
     // Second set_schema should fail
     const rc2 = c_writer.zp_writer_set_schema(handle, &root_schema);
@@ -344,7 +359,7 @@ test "C ABI: writer set_schema twice returns INVALID_STATE" {
 
 test "C ABI: writer write_row_group before set_schema returns INVALID_STATE" {
     var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_memory(&handle));
+    try expectOk(c_writer.zp_writer_open_memory(&handle));
 
     var null_buf: [1]?*anyopaque = .{null};
     var batch = ArrowArray{
@@ -459,10 +474,10 @@ test "C ABI: a read_at that reports more bytes than its buffer holds fails the r
     };
     var source: Source = .{ .memory = .{ .data = buf } };
     var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_callbacks(&source, Source.readAt, Source.size, &handle));
+    try expectOk(c_reader.zp_reader_open_callbacks(&source, Source.readAt, Source.size, &handle));
     defer c_reader.zp_reader_close(handle);
     var stream: ArrowArrayStream = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream(handle, &stream));
+    try expectOk(c_reader.zp_reader_get_stream(handle, &stream));
     defer stream.release.?(&stream);
 
     source.over_report = true;
@@ -480,7 +495,7 @@ test "C ABI: a writer whose output refused a write takes no new schema" {
 
     var failing = CFailingWriter{ .fail_after = 0 };
     var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_callbacks(&failing, CFailingWriter.write, CFailingWriter.close, &handle));
+    try expectOk(c_writer.zp_writer_open_callbacks(&failing, CFailingWriter.write, CFailingWriter.close, &handle));
     defer c_writer.zp_writer_free(handle);
     try std.testing.expectEqual(c_err.ZP_ERROR_IO, c_writer.zp_writer_set_schema(handle, &root));
     failing.fail_after = 100;
@@ -497,9 +512,9 @@ test "C ABI: a writer whose output ran out of memory takes no more calls" {
     root.children = &children;
 
     var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_memory(&handle));
+    try expectOk(c_writer.zp_writer_open_memory(&handle));
     defer c_writer.zp_writer_free(handle);
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_set_schema(handle, &root));
+    try expectOk(c_writer.zp_writer_set_schema(handle, &root));
     // What the writer records when its target refuses a write with this error.
     const writer_handle: *c_handles.WriterHandle = @ptrCast(@alignCast(handle));
     writer_handle.writer().?.target_writer.failure = error.OutOfMemory;
@@ -512,7 +527,7 @@ test "C ABI: a writer whose output ran out of memory takes no more calls" {
 
 test "C ABI: a writer without a schema has no file to close" {
     var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_memory(&handle));
+    try expectOk(c_writer.zp_writer_open_memory(&handle));
     defer c_writer.zp_writer_free(handle);
     try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_STATE, c_writer.zp_writer_close(handle));
 }
@@ -532,7 +547,7 @@ test "C ABI: writer handle unusable after a write that the output refused" {
     // Open writer with a callback that fails after a few writes
     var failing = CFailingWriter{ .fail_after = 2 };
     var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_callbacks(
+    try expectOk(c_writer.zp_writer_open_callbacks(
         @ptrCast(&failing),
         CFailingWriter.write,
         CFailingWriter.close,
@@ -540,7 +555,7 @@ test "C ABI: writer handle unusable after a write that the output refused" {
     ));
 
     // Set schema (succeeds — initial magic write uses first call)
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_set_schema(handle, &read_result.schema));
+    try expectOk(c_writer.zp_writer_set_schema(handle, &read_result.schema));
 
     // Build batch from column arrays
     const num_cols = read_result.arrays.len;
@@ -594,16 +609,16 @@ test "C ABI: open from callbacks" {
         CMemorySource.size,
         &handle,
     );
-    try std.testing.expectEqual(c_err.ZP_OK, rc);
+    try expectOk(rc);
     defer c_reader.zp_reader_close(handle);
 
     var cb_rg_count: c_int = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_num_row_groups(handle, &cb_rg_count));
+    try expectOk(c_reader.zp_reader_get_num_row_groups(handle, &cb_rg_count));
     try std.testing.expectEqual(@as(c_int, 1), cb_rg_count);
 
     var arr: ArrowArray = undefined;
     var schema: ArrowSchema = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_read_row_group(handle, 0, null, 0, &arr, &schema));
+    try expectOk(c_reader.zp_reader_read_row_group(handle, 0, null, 0, &arr, &schema));
     defer arr.doRelease();
     defer schema.doRelease();
 
@@ -619,18 +634,17 @@ test "C ABI: metadata queries" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     // Total row count
     var total_rows: i64 = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_num_rows(handle, &total_rows));
+    try expectOk(c_reader.zp_reader_get_num_rows(handle, &total_rows));
     try std.testing.expectEqual(@as(i64, 5), total_rows);
 
     // Row group row count
     var rg_rows: i64 = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_row_group_num_rows(handle, 0, &rg_rows));
+    try expectOk(c_reader.zp_reader_get_row_group_num_rows(handle, 0, &rg_rows));
     try std.testing.expectEqual(@as(i64, 5), rg_rows);
 
     // Invalid row group index
@@ -639,7 +653,7 @@ test "C ABI: metadata queries" {
 
     // Column count
     var col_count: c_int = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_column_count(handle, &col_count));
+    try expectOk(c_reader.zp_reader_get_column_count(handle, &col_count));
     try std.testing.expectEqual(@as(c_int, 2), col_count);
 }
 
@@ -676,10 +690,10 @@ test "C ABI: version and codec support" {
 
 test "C ABI: writer set_row_group_size" {
     var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_memory(&handle));
+    try expectOk(c_writer.zp_writer_open_memory(&handle));
 
     // Valid size
-    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_set_row_group_size(handle, 1024 * 1024));
+    try expectOk(c_writer.zp_writer_set_row_group_size(handle, 1024 * 1024));
 
     // Invalid size (zero)
     try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, c_writer.zp_writer_set_row_group_size(handle, 0));
@@ -701,13 +715,13 @@ test "C ABI: reader get_stream iterates row groups" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     var stream: ArrowArrayStream = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream(handle, &stream));
+    try expectOk(c_reader.zp_reader_get_stream(handle, &stream));
     defer stream.release.?(&stream);
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), stream.get_last_error.?(&stream));
 
     // get_schema should succeed
     var schema: ArrowSchema = undefined;
@@ -752,14 +766,13 @@ test "C ABI: stream with options reads the selected columns" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     var cols = [_]c_int{1};
     const options = streamOptions(.{ .cols = &cols });
     var stream: ArrowArrayStream = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
+    try expectOk(c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
     defer stream.release.?(&stream);
     // The stream keeps its own copy of the indices.
     cols[0] = 0;
@@ -788,8 +801,7 @@ test "C ABI: stream with options rejects invalid options" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     const too_high = [_]c_int{ 0, 2 };
@@ -819,13 +831,12 @@ test "C ABI: stream with ZP_STREAM_LARGE_OFFSETS returns large_string" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     const options = streamOptions(.{ .cols = &.{1}, .flags = c_reader.ZP_STREAM_LARGE_OFFSETS });
     var stream: ArrowArrayStream = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
+    try expectOk(c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
     defer stream.release.?(&stream);
 
     var schema: ArrowSchema = undefined;
@@ -848,13 +859,12 @@ test "C ABI: stream with options returns batches of batch_rows rows" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     const options = streamOptions(.{ .cols = &.{ 1, 0 }, .batch_rows = 2 });
     var stream: ArrowArrayStream = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
+    try expectOk(c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
     defer stream.release.?(&stream);
 
     var schema: ArrowSchema = undefined;
@@ -904,8 +914,7 @@ test "C ABI: stream with options reads the selected row groups in the given orde
     const buf = try writer.toOwnedSlice();
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     // Row groups 2 then 0, in batches of 2: [5, 1], [2]. On the calling thread; on 4
@@ -919,7 +928,7 @@ test "C ABI: stream with options reads the selected row groups in the given orde
             options.threads = -1; // past the caller's size: not read
         }
         var stream: ArrowArrayStream = undefined;
-        try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
+        try expectOk(c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
         defer stream.release.?(&stream);
 
         const expected = [_][]const i32{ &.{ 5, 1 }, &.{2} };
@@ -942,15 +951,14 @@ test "C ABI: a stream refuses columns above max_decoded_size" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
 
     // The five INT32 ids take 20 bytes.
     for ([_]i64{ 0, 20, 19 }) |limit| {
         const options = streamOptions(.{ .cols = &.{0}, .max_decoded_size = limit });
         var stream: ArrowArrayStream = undefined;
-        try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
+        try expectOk(c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
         defer stream.release.?(&stream);
         var batch: ArrowArray = undefined;
         const rc = stream.get_next.?(&stream, &batch);
@@ -960,22 +968,6 @@ test "C ABI: a stream refuses columns above max_decoded_size" {
     const negative = streamOptions(.{ .max_decoded_size = -1 });
     var stream: ArrowArrayStream = undefined;
     try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, c_reader.zp_reader_get_stream_with_options(handle, &negative, &stream));
-}
-
-test "C ABI: stream get_last_error returns null when no error" {
-    const allocator = std.testing.allocator;
-    const buf = try createTestParquetBuffer(allocator);
-    defer allocator.free(buf);
-
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
-    defer c_reader.zp_reader_close(handle);
-
-    var stream: ArrowArrayStream = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream(handle, &stream));
-    defer stream.release.?(&stream);
-
-    try std.testing.expectEqual(@as(?[*:0]const u8, null), stream.get_last_error.?(&stream));
 }
 
 // ============================================================================
@@ -988,68 +980,56 @@ const c_row_writer = parquet.c_api.row_writer;
 test "C ABI nested: list<int32> roundtrip" {
     // Schema: {id: int32, scores: list<int32>}
     var w_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&w_handle));
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "id", c_err.ZP_TYPE_INT32));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "id", c_err.ZP_TYPE_INT32));
 
     const int32_schema = c_row_writer.zp_schema_primitive(w_handle, c_err.ZP_TYPE_INT32);
     try std.testing.expect(int32_schema != null);
     const list_schema = c_row_writer.zp_schema_list(w_handle, int32_schema);
     try std.testing.expect(list_schema != null);
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column_nested(w_handle, "scores", list_schema));
+    try expectOk(c_row_writer.zp_row_writer_add_column_nested(w_handle, "scores", list_schema));
 
     // begin() is called once to initialize the writer
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin(w_handle));
 
     // Row 1: id=1, scores=[10, 20, 30]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 0, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 1, 10));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 1, 20));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 1, 30));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 0, 1));
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 1, 10));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 1, 20));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 1, 30));
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 2: id=2, scores=[40]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 0, 2));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 1, 40));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 0, 2));
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 1, 40));
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 3: id=3, scores=[] (empty list)
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 0, 3));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 0, 3));
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
-    // Flush, close, get buffer
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_flush(w_handle));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_close(w_handle));
-
-    var out_data: [*]const u8 = undefined;
-    var out_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_get_buffer(w_handle, &out_data, &out_len));
-    try std.testing.expect(out_len > 0);
-
-    const allocator = std.testing.allocator;
-    const written = try allocator.dupe(u8, out_data[0..out_len]);
-    defer allocator.free(written);
-    c_row_writer.zp_row_writer_free(w_handle);
+    const written = try finishRowWriter(w_handle);
+    defer std.testing.allocator.free(written);
 
     // Read back
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(written.ptr, written.len, &r_handle));
+    const r_handle = try openRowReader(written);
     defer c_row_reader.zp_row_reader_close(r_handle);
 
     var col_count: c_int = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_get_column_count(r_handle, &col_count));
+    try expectOk(c_row_reader.zp_row_reader_get_column_count(r_handle, &col_count));
     try std.testing.expectEqual(@as(c_int, 2), col_count);
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
+    try expectOk(c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
 
     // Row 1
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(i32, 1), c_row_reader.zp_row_reader_get_int32(r_handle, 0));
 
     const scores_val = c_row_reader.zp_row_reader_get_value(r_handle, 1);
@@ -1068,7 +1048,7 @@ test "C ABI nested: list<int32> roundtrip" {
     try std.testing.expectEqual(@as(i32, 30), c_row_reader.zp_value_get_int32(elem2));
 
     // Row 2
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(i32, 2), c_row_reader.zp_row_reader_get_int32(r_handle, 0));
 
     const scores2 = c_row_reader.zp_row_reader_get_value(r_handle, 1);
@@ -1077,7 +1057,7 @@ test "C ABI nested: list<int32> roundtrip" {
     try std.testing.expectEqual(@as(i32, 40), c_row_reader.zp_value_get_int32(e2_0));
 
     // Row 3 (empty list)
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(i32, 3), c_row_reader.zp_row_reader_get_int32(r_handle, 0));
     const scores3 = c_row_reader.zp_row_reader_get_value(r_handle, 1);
     try std.testing.expectEqual(@as(c_int, 0), c_row_reader.zp_value_get_list_len(scores3));
@@ -1088,14 +1068,14 @@ test "C ABI nested: list<int32> roundtrip" {
 
 test "C ABI: a row writer reports a codec that it cannot write" {
     var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&handle));
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&handle));
     defer c_row_writer.zp_row_writer_free(handle);
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(handle, "id", c_err.ZP_TYPE_INT32));
+    try expectOk(c_row_writer.zp_row_writer_add_column(handle, "id", c_err.ZP_TYPE_INT32));
     const lzo = 3;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_compression(handle, lzo));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(handle));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(handle, 0, 7));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(handle));
+    try expectOk(c_row_writer.zp_row_writer_set_compression(handle, lzo));
+    try expectOk(c_row_writer.zp_row_writer_begin(handle));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(handle, 0, 7));
+    try expectOk(c_row_writer.zp_row_writer_add_row(handle));
     try std.testing.expectEqual(c_err.ZP_ERROR_UNSUPPORTED, c_row_writer.zp_row_writer_flush(handle));
     try std.testing.expectEqual(c_err.ZP_ERROR_UNSUPPORTED, c_row_writer.zp_row_writer_close(handle));
 }
@@ -1103,60 +1083,50 @@ test "C ABI: a row writer reports a codec that it cannot write" {
 test "C ABI nested: struct roundtrip" {
     // Schema: {id: int32, point: struct{x: int32, y: int32}}
     var w_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&w_handle));
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "id", c_err.ZP_TYPE_INT32));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "id", c_err.ZP_TYPE_INT32));
 
     const int32_schema = c_row_writer.zp_schema_primitive(w_handle, c_err.ZP_TYPE_INT32);
     const field_names = [_][*:0]const u8{ "x", "y" };
     const field_schemas = [_]?*const anyopaque{ int32_schema, int32_schema };
     const struct_schema = c_row_writer.zp_schema_struct(w_handle, &field_names, &field_schemas, 2);
     try std.testing.expect(struct_schema != null);
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column_nested(w_handle, "point", struct_schema));
+    try expectOk(c_row_writer.zp_row_writer_add_column_nested(w_handle, "point", struct_schema));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin(w_handle));
 
     // Row 1: id=1, point={x:10, y:20}
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 0, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_struct(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_int32(w_handle, 1, 0, 10));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_int32(w_handle, 1, 1, 20));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_struct(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 0, 1));
+    try expectOk(c_row_writer.zp_row_writer_begin_struct(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_set_field_int32(w_handle, 1, 0, 10));
+    try expectOk(c_row_writer.zp_row_writer_set_field_int32(w_handle, 1, 1, 20));
+    try expectOk(c_row_writer.zp_row_writer_end_struct(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 2: id=2, point={x:30, y:40}
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 0, 2));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_struct(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_int32(w_handle, 1, 0, 30));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_int32(w_handle, 1, 1, 40));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_struct(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 0, 2));
+    try expectOk(c_row_writer.zp_row_writer_begin_struct(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_set_field_int32(w_handle, 1, 0, 30));
+    try expectOk(c_row_writer.zp_row_writer_set_field_int32(w_handle, 1, 1, 40));
+    try expectOk(c_row_writer.zp_row_writer_end_struct(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_flush(w_handle));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_close(w_handle));
-
-    var out_data: [*]const u8 = undefined;
-    var out_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_get_buffer(w_handle, &out_data, &out_len));
-
-    const allocator = std.testing.allocator;
-    const written = try allocator.dupe(u8, out_data[0..out_len]);
-    defer allocator.free(written);
-    c_row_writer.zp_row_writer_free(w_handle);
+    const written = try finishRowWriter(w_handle);
+    defer std.testing.allocator.free(written);
 
     // Read back
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(written.ptr, written.len, &r_handle));
+    const r_handle = try openRowReader(written);
     defer c_row_reader.zp_row_reader_close(r_handle);
 
     var col_count: c_int = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_get_column_count(r_handle, &col_count));
+    try expectOk(c_row_reader.zp_row_reader_get_column_count(r_handle, &col_count));
     try std.testing.expectEqual(@as(c_int, 2), col_count);
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
+    try expectOk(c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
 
     // Row 1
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(i32, 1), c_row_reader.zp_row_reader_get_int32(r_handle, 0));
 
     const point_val = c_row_reader.zp_row_reader_get_value(r_handle, 1);
@@ -1172,7 +1142,7 @@ test "C ABI nested: struct roundtrip" {
     try std.testing.expectEqual(@as(i32, 20), c_row_reader.zp_value_get_int32(fy));
 
     // Row 2
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(i32, 2), c_row_reader.zp_row_reader_get_int32(r_handle, 0));
 
     const point2 = c_row_reader.zp_row_reader_get_value(r_handle, 1);
@@ -1187,68 +1157,58 @@ test "C ABI nested: struct roundtrip" {
 test "C ABI nested: map<bytes, int32> roundtrip" {
     // Schema: {id: int32, props: map<bytes, int32>}
     var w_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&w_handle));
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "id", c_err.ZP_TYPE_INT32));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "id", c_err.ZP_TYPE_INT32));
 
     const key_schema = c_row_writer.zp_schema_primitive(w_handle, c_err.ZP_TYPE_BYTES);
     const val_schema = c_row_writer.zp_schema_primitive(w_handle, c_err.ZP_TYPE_INT32);
     const map_schema = c_row_writer.zp_schema_map(w_handle, key_schema, val_schema);
     try std.testing.expect(map_schema != null);
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column_nested(w_handle, "props", map_schema));
+    try expectOk(c_row_writer.zp_row_writer_add_column_nested(w_handle, "props", map_schema));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin(w_handle));
 
     // Row 1: id=1, props={"a":100, "b":200}
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 0, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_map(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 0, 1));
+    try expectOk(c_row_writer.zp_row_writer_begin_map(w_handle, 1));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_map_entry(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_bytes(w_handle, 1, "a", 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 1, 100));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_map_entry(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_begin_map_entry(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_append_bytes(w_handle, 1, "a", 1));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 1, 100));
+    try expectOk(c_row_writer.zp_row_writer_end_map_entry(w_handle, 1));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_map_entry(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_bytes(w_handle, 1, "b", 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 1, 200));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_map_entry(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_begin_map_entry(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_append_bytes(w_handle, 1, "b", 1));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 1, 200));
+    try expectOk(c_row_writer.zp_row_writer_end_map_entry(w_handle, 1));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_map(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_end_map(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 2: id=2, props={"c":300}
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 0, 2));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_map(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 0, 2));
+    try expectOk(c_row_writer.zp_row_writer_begin_map(w_handle, 1));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_map_entry(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_bytes(w_handle, 1, "c", 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 1, 300));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_map_entry(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_begin_map_entry(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_append_bytes(w_handle, 1, "c", 1));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 1, 300));
+    try expectOk(c_row_writer.zp_row_writer_end_map_entry(w_handle, 1));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_map(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_end_map(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_flush(w_handle));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_close(w_handle));
-
-    var out_data: [*]const u8 = undefined;
-    var out_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_get_buffer(w_handle, &out_data, &out_len));
-
-    const allocator = std.testing.allocator;
-    const written = try allocator.dupe(u8, out_data[0..out_len]);
-    defer allocator.free(written);
-    c_row_writer.zp_row_writer_free(w_handle);
+    const written = try finishRowWriter(w_handle);
+    defer std.testing.allocator.free(written);
 
     // Read back
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(written.ptr, written.len, &r_handle));
+    const r_handle = try openRowReader(written);
     defer c_row_reader.zp_row_reader_close(r_handle);
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
+    try expectOk(c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
 
     // Row 1
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(i32, 1), c_row_reader.zp_row_reader_get_int32(r_handle, 0));
 
     const map_val = c_row_reader.zp_row_reader_get_value(r_handle, 1);
@@ -1258,25 +1218,19 @@ test "C ABI nested: map<bytes, int32> roundtrip" {
 
     const key0 = c_row_reader.zp_value_get_map_key(map_val, 0);
     try std.testing.expect(key0 != null);
-    var key0_data: [*]const u8 = undefined;
-    var key0_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_value_get_bytes(key0, &key0_data, &key0_len));
-    try std.testing.expectEqualStrings("a", key0_data[0..key0_len]);
+    try expectValueBytes("a", key0);
 
     const val0 = c_row_reader.zp_value_get_map_value(map_val, 0);
     try std.testing.expectEqual(@as(i32, 100), c_row_reader.zp_value_get_int32(val0));
 
     const key1 = c_row_reader.zp_value_get_map_key(map_val, 1);
-    var key1_data: [*]const u8 = undefined;
-    var key1_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_value_get_bytes(key1, &key1_data, &key1_len));
-    try std.testing.expectEqualStrings("b", key1_data[0..key1_len]);
+    try expectValueBytes("b", key1);
 
     const val1 = c_row_reader.zp_value_get_map_value(map_val, 1);
     try std.testing.expectEqual(@as(i32, 200), c_row_reader.zp_value_get_int32(val1));
 
     // Row 2
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     const map2 = c_row_reader.zp_row_reader_get_value(r_handle, 1);
     try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_value_get_map_len(map2));
 
@@ -1285,69 +1239,59 @@ test "C ABI nested: map<bytes, int32> roundtrip" {
 
 test "C ABI flat: all primitive types roundtrip" {
     var w_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&w_handle));
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "col_bool", c_err.ZP_TYPE_BOOL));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "col_int32", c_err.ZP_TYPE_INT32));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "col_int64", c_err.ZP_TYPE_INT64));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "col_float", c_err.ZP_TYPE_FLOAT));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "col_double", c_err.ZP_TYPE_DOUBLE));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "col_bytes", c_err.ZP_TYPE_BYTES));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "col_bool", c_err.ZP_TYPE_BOOL));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "col_int32", c_err.ZP_TYPE_INT32));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "col_int64", c_err.ZP_TYPE_INT64));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "col_float", c_err.ZP_TYPE_FLOAT));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "col_double", c_err.ZP_TYPE_DOUBLE));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "col_bytes", c_err.ZP_TYPE_BYTES));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin(w_handle));
 
     // Row 1: all values set
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_bool(w_handle, 0, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 1, 42));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int64(w_handle, 2, 1234567890123));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_float(w_handle, 3, 3.14));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_double(w_handle, 4, 2.718281828));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_bytes(w_handle, 5, "hello", 5));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_set_bool(w_handle, 0, 1));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 1, 42));
+    try expectOk(c_row_writer.zp_row_writer_set_int64(w_handle, 2, 1234567890123));
+    try expectOk(c_row_writer.zp_row_writer_set_float(w_handle, 3, 3.14));
+    try expectOk(c_row_writer.zp_row_writer_set_double(w_handle, 4, 2.718281828));
+    try expectOk(c_row_writer.zp_row_writer_set_bytes(w_handle, 5, "hello", 5));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 2: different values
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_bool(w_handle, 0, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 1, -99));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int64(w_handle, 2, -1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_float(w_handle, 3, 0.0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_double(w_handle, 4, -1.0e10));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_bytes(w_handle, 5, "", 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_set_bool(w_handle, 0, 0));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 1, -99));
+    try expectOk(c_row_writer.zp_row_writer_set_int64(w_handle, 2, -1));
+    try expectOk(c_row_writer.zp_row_writer_set_float(w_handle, 3, 0.0));
+    try expectOk(c_row_writer.zp_row_writer_set_double(w_handle, 4, -1.0e10));
+    try expectOk(c_row_writer.zp_row_writer_set_bytes(w_handle, 5, "", 0));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 3: null for all columns
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_null(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_null(w_handle, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_null(w_handle, 2));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_null(w_handle, 3));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_null(w_handle, 4));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_null(w_handle, 5));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_set_null(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_set_null(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_set_null(w_handle, 2));
+    try expectOk(c_row_writer.zp_row_writer_set_null(w_handle, 3));
+    try expectOk(c_row_writer.zp_row_writer_set_null(w_handle, 4));
+    try expectOk(c_row_writer.zp_row_writer_set_null(w_handle, 5));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_flush(w_handle));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_close(w_handle));
-
-    var out_data: [*]const u8 = undefined;
-    var out_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_get_buffer(w_handle, &out_data, &out_len));
-
-    const allocator = std.testing.allocator;
-    const written = try allocator.dupe(u8, out_data[0..out_len]);
-    defer allocator.free(written);
-    c_row_writer.zp_row_writer_free(w_handle);
+    const written = try finishRowWriter(w_handle);
+    defer std.testing.allocator.free(written);
 
     // Read back
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(written.ptr, written.len, &r_handle));
+    const r_handle = try openRowReader(written);
     defer c_row_reader.zp_row_reader_close(r_handle);
 
     var col_count: c_int = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_get_column_count(r_handle, &col_count));
+    try expectOk(c_row_reader.zp_row_reader_get_column_count(r_handle, &col_count));
     try std.testing.expectEqual(@as(c_int, 6), col_count);
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
+    try expectOk(c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
 
     // Row 1
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_row_reader_get_bool(r_handle, 0));
     try std.testing.expectEqual(@as(i32, 42), c_row_reader.zp_row_reader_get_int32(r_handle, 1));
     try std.testing.expectEqual(@as(i64, 1234567890123), c_row_reader.zp_row_reader_get_int64(r_handle, 2));
@@ -1356,12 +1300,12 @@ test "C ABI flat: all primitive types roundtrip" {
     {
         var data: [*]const u8 = undefined;
         var len: usize = 0;
-        try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_get_bytes(r_handle, 5, &data, &len));
+        try expectOk(c_row_reader.zp_row_reader_get_bytes(r_handle, 5, &data, &len));
         try std.testing.expectEqualStrings("hello", data[0..len]);
     }
 
     // Row 2
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(c_int, 0), c_row_reader.zp_row_reader_get_bool(r_handle, 0));
     try std.testing.expectEqual(@as(i32, -99), c_row_reader.zp_row_reader_get_int32(r_handle, 1));
     try std.testing.expectEqual(@as(i64, -1), c_row_reader.zp_row_reader_get_int64(r_handle, 2));
@@ -1370,12 +1314,12 @@ test "C ABI flat: all primitive types roundtrip" {
     {
         var data: [*]const u8 = undefined;
         var len: usize = 0;
-        try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_get_bytes(r_handle, 5, &data, &len));
+        try expectOk(c_row_reader.zp_row_reader_get_bytes(r_handle, 5, &data, &len));
         try std.testing.expectEqual(@as(usize, 0), len);
     }
 
     // Row 3: all nulls
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_row_reader_is_null(r_handle, 0));
     try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_row_reader_is_null(r_handle, 1));
     try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_row_reader_is_null(r_handle, 2));
@@ -1388,7 +1332,7 @@ test "C ABI flat: all primitive types roundtrip" {
 
 test "C ABI struct with bool field roundtrip" {
     var w_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&w_handle));
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
     const bool_schema = c_row_writer.zp_schema_primitive(w_handle, c_err.ZP_TYPE_BOOL);
     const int_schema = c_row_writer.zp_schema_primitive(w_handle, c_err.ZP_TYPE_INT32);
@@ -1396,44 +1340,34 @@ test "C ABI struct with bool field roundtrip" {
     const field_schemas = [_]?*const anyopaque{ bool_schema, int_schema };
     const struct_schema = c_row_writer.zp_schema_struct(w_handle, &field_names, &field_schemas, 2);
     try std.testing.expect(struct_schema != null);
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column_nested(w_handle, "data", struct_schema));
+    try expectOk(c_row_writer.zp_row_writer_add_column_nested(w_handle, "data", struct_schema));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin(w_handle));
 
     // Row 1: {flag: true, val: 10}
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_bool(w_handle, 0, 0, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 10));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_set_field_bool(w_handle, 0, 0, 1));
+    try expectOk(c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 10));
+    try expectOk(c_row_writer.zp_row_writer_end_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 2: {flag: false, val: 20}
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_bool(w_handle, 0, 0, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 20));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_set_field_bool(w_handle, 0, 0, 0));
+    try expectOk(c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 20));
+    try expectOk(c_row_writer.zp_row_writer_end_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_flush(w_handle));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_close(w_handle));
+    const written = try finishRowWriter(w_handle);
+    defer std.testing.allocator.free(written);
 
-    var out_data: [*]const u8 = undefined;
-    var out_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_get_buffer(w_handle, &out_data, &out_len));
-
-    const allocator = std.testing.allocator;
-    const written = try allocator.dupe(u8, out_data[0..out_len]);
-    defer allocator.free(written);
-    c_row_writer.zp_row_writer_free(w_handle);
-
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(written.ptr, written.len, &r_handle));
+    const r_handle = try openRowReader(written);
     defer c_row_reader.zp_row_reader_close(r_handle);
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
+    try expectOk(c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
 
     // Row 1
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     const val1 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
     try std.testing.expect(val1 != null);
     try std.testing.expectEqual(c_err.ZP_TYPE_STRUCT, c_row_reader.zp_value_get_type(val1));
@@ -1443,7 +1377,7 @@ test "C ABI struct with bool field roundtrip" {
     try std.testing.expectEqual(@as(i32, 10), c_row_reader.zp_value_get_int32(f1_val));
 
     // Row 2
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     const val2 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
     const f2_flag = c_row_reader.zp_value_get_struct_field_value(val2, 0);
     try std.testing.expectEqual(@as(c_int, 0), c_row_reader.zp_value_get_bool(f2_flag));
@@ -1456,42 +1390,32 @@ test "C ABI struct with bool field roundtrip" {
 test "C ABI row writer options: compression, kv metadata" {
     if (!build_options.supports_snappy) return;
     var w_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&w_handle));
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column(w_handle, "x", c_err.ZP_TYPE_INT32));
+    try expectOk(c_row_writer.zp_row_writer_add_column(w_handle, "x", c_err.ZP_TYPE_INT32));
 
     // Set compression (SNAPPY = 1)
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_compression(w_handle, 1));
+    try expectOk(c_row_writer.zp_row_writer_set_compression(w_handle, 1));
     // Set row group size
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_row_group_size(w_handle, 100));
+    try expectOk(c_row_writer.zp_row_writer_set_row_group_size(w_handle, 100));
     // Set kv metadata
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_kv_metadata(w_handle, "author", 6, "test", 4));
+    try expectOk(c_row_writer.zp_row_writer_set_kv_metadata(w_handle, "author", 6, "test", 4));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin(w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_int32(w_handle, 0, 42));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_set_int32(w_handle, 0, 42));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_flush(w_handle));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_close(w_handle));
-
-    var out_data: [*]const u8 = undefined;
-    var out_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_get_buffer(w_handle, &out_data, &out_len));
-
-    const allocator = std.testing.allocator;
-    const written = try allocator.dupe(u8, out_data[0..out_len]);
-    defer allocator.free(written);
-    c_row_writer.zp_row_writer_free(w_handle);
+    const written = try finishRowWriter(w_handle);
+    defer std.testing.allocator.free(written);
 
     // Read back and verify data + metadata
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(written.ptr, written.len, &r_handle));
+    const r_handle = try openRowReader(written);
     defer c_row_reader.zp_row_reader_close(r_handle);
 
     // Verify kv metadata
     var kv_count: c_int = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_get_kv_metadata_count(r_handle, &kv_count));
+    try expectOk(c_row_reader.zp_row_reader_get_kv_metadata_count(r_handle, &kv_count));
     try std.testing.expect(kv_count >= 1);
 
     // Find our "author" key
@@ -1504,7 +1428,7 @@ test "C ABI row writer options: compression, kv metadata" {
             if (std.mem.eql(u8, key_data[0..key_len], "author")) {
                 var val_data: [*]const u8 = undefined;
                 var val_len: usize = 0;
-                try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_get_kv_metadata_value(r_handle, i, &val_data, &val_len));
+                try expectOk(c_row_reader.zp_row_reader_get_kv_metadata_value(r_handle, i, &val_data, &val_len));
                 try std.testing.expectEqualStrings("test", val_data[0..val_len]);
                 found_author = true;
             }
@@ -1513,456 +1437,10 @@ test "C ABI row writer options: compression, kv metadata" {
     try std.testing.expect(found_author);
 
     // Verify data
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     try std.testing.expectEqual(@as(i32, 42), c_row_reader.zp_row_reader_get_int32(r_handle, 0));
     try std.testing.expectEqual(c_err.ZP_ROW_END, c_row_reader.zp_row_reader_next(r_handle));
-}
-
-// ============================================================================
-// Focused isolation tests (work backward from known-good)
-// ============================================================================
-
-const WriteTargetWriter = parquet.WriteTargetWriter;
-const BufferTarget = parquet.io.BufferTarget;
-const RowWriterHandle = c_handles.RowWriterHandle;
-const TypeInfo = c_handles.TypeInfo;
-
-test "Test A: WriteTargetWriter -> BufferTarget I/O path" {
-    const allocator = std.testing.allocator;
-    var bt = BufferTarget.init(allocator);
-    defer bt.deinit();
-
-    var target_writer = WriteTargetWriter.init(bt.target());
-    const writer = target_writer.writer();
-
-    const payload1 = "Hello, Parquet!";
-    const payload2 = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
-    writer.writeAll(payload1) catch return error.TestFailed;
-    writer.writeAll(&payload2) catch return error.TestFailed;
-
-    const written = bt.written();
-    try std.testing.expectEqual(payload1.len + payload2.len, written.len);
-    try std.testing.expectEqualStrings(payload1, written[0..payload1.len]);
-    try std.testing.expectEqualSlices(u8, &payload2, written[payload1.len..]);
-}
-
-test "Test B: Regular Writer baseline (known-good)" {
-    const allocator = std.testing.allocator;
-    const columns = [_]parquet.ColumnDef{
-        .{ .name = "x", .type_ = .int32, .optional = true },
-    };
-    var writer = try parquet.writeToBuffer(allocator, &columns);
-    defer writer.deinit();
-
-    const vals = [_]parquet.Optional(i32){
-        .{ .value = 10 },
-        .{ .value = 20 },
-        .{ .value = 30 },
-    };
-    try writer.writeColumnOptional(i32, 0, &vals);
-    try writer.close();
-
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-
-    try std.testing.expectEqualStrings("PAR1", buf[0..4]);
-    try std.testing.expectEqualStrings("PAR1", buf[buf.len - 4 ..]);
-
-    var reader = try parquet.openBufferDynamic(allocator, buf, .{});
-    defer reader.deinit();
-    var rr = try reader.readColumns(0, .{});
-    defer rr.deinit();
-    try std.testing.expectEqual(@as(i64, 3), rr.arrays[0].length);
-}
-
-test "Test C: RowWriterHandle minimal flat write via Zig methods" {
-    const allocator = std.testing.allocator;
-
-    const handle = try RowWriterHandle.openMemory();
-
-    try handle.addColumn("x", .{ .physical = .int32, .logical = null, .type_length = null });
-    try handle.begin();
-
-    try handle.setInt32(0, 10);
-    try handle.addRow();
-    try handle.setInt32(0, 20);
-    try handle.addRow();
-    try handle.setInt32(0, 30);
-    try handle.addRow();
-
-    try handle.flush();
-    try handle.writerClose();
-
-    // Dupe the buffer before deinit frees it (handle uses page_allocator)
-    const raw = switch (handle.backend) {
-        .buffer => |bt| bt.written(),
-        else => {
-            handle.deinit();
-            return error.TestFailed;
-        },
-    };
-    const written = try allocator.dupe(u8, raw);
-    defer allocator.free(written);
-    handle.deinit();
-
-    try std.testing.expect(written.len > 8);
-    try std.testing.expectEqualStrings("PAR1", written[0..4]);
-    try std.testing.expectEqualStrings("PAR1", written[written.len - 4 ..]);
-
-    // Try to read it back
-    var reader = try parquet.openBufferDynamic(allocator, written, .{});
-    defer reader.deinit();
-    try std.testing.expectEqual(@as(usize, 1), reader.metadata.schema.len - 1);
-    var rr = try reader.readColumns(0, .{});
-    defer rr.deinit();
-    try std.testing.expectEqual(@as(i64, 3), rr.arrays[0].length);
-}
-
-test "Test D: RowWriterHandle vs Writer both produce readable files" {
-    const allocator = std.testing.allocator;
-
-    // -- Path 1: Regular Writer (known-good) --
-    const columns = [_]parquet.ColumnDef{
-        .{ .name = "x", .type_ = .int32, .optional = true },
-    };
-    var zig_writer = try parquet.writeToBuffer(allocator, &columns);
-    defer zig_writer.deinit();
-    const vals = [_]parquet.Optional(i32){
-        .{ .value = 10 },
-        .{ .value = 20 },
-        .{ .value = 30 },
-    };
-    try zig_writer.writeColumnOptional(i32, 0, &vals);
-    try zig_writer.close();
-    const good_buf = try zig_writer.toOwnedSlice();
-    defer allocator.free(good_buf);
-
-    // -- Path 2: RowWriterHandle --
-    const rw_handle = try RowWriterHandle.openMemory();
-    try rw_handle.addColumn("x", .{ .physical = .int32, .logical = null, .type_length = null });
-    try rw_handle.begin();
-    try rw_handle.setInt32(0, 10);
-    try rw_handle.addRow();
-    try rw_handle.setInt32(0, 20);
-    try rw_handle.addRow();
-    try rw_handle.setInt32(0, 30);
-    try rw_handle.addRow();
-    try rw_handle.flush();
-    try rw_handle.writerClose();
-    const rw_raw = switch (rw_handle.backend) {
-        .buffer => |bt| bt.written(),
-        else => {
-            rw_handle.deinit();
-            return error.TestFailed;
-        },
-    };
-    const rw_buf = try allocator.dupe(u8, rw_raw);
-    defer allocator.free(rw_buf);
-    rw_handle.deinit();
-
-    // Both must be valid Parquet files
-    try std.testing.expectEqualStrings("PAR1", good_buf[0..4]);
-    try std.testing.expectEqualStrings("PAR1", rw_buf[0..4]);
-    try std.testing.expectEqualStrings("PAR1", good_buf[good_buf.len - 4 ..]);
-    try std.testing.expectEqualStrings("PAR1", rw_buf[rw_buf.len - 4 ..]);
-
-    // Both must be readable
-    {
-        var reader = try parquet.openBufferDynamic(allocator, good_buf, .{});
-        defer reader.deinit();
-        var rr = try reader.readColumns(0, .{});
-        defer rr.deinit();
-        try std.testing.expectEqual(@as(i64, 3), rr.arrays[0].length);
-    }
-    {
-        var reader = try parquet.openBufferDynamic(allocator, rw_buf, .{});
-        defer reader.deinit();
-        var rr = try reader.readColumns(0, .{});
-        defer rr.deinit();
-        try std.testing.expectEqual(@as(i64, 3), rr.arrays[0].length);
-    }
-}
-
-test "Test E: RowWriterHandle list<int32> roundtrip via Zig" {
-    const allocator = std.testing.allocator;
-
-    const handle = try RowWriterHandle.openMemory();
-
-    try handle.addColumn("id", .{ .physical = .int32, .logical = null, .type_length = null });
-
-    const schema_arena = handle.writer.schema_arena.allocator();
-    const element_node = try schema_arena.create(parquet.SchemaNode);
-    element_node.* = .{ .int32 = .{ .logical = null } };
-    const list_node = try schema_arena.create(parquet.SchemaNode);
-    list_node.* = .{ .list = element_node };
-    const opt_node = try schema_arena.create(parquet.SchemaNode);
-    opt_node.* = .{ .optional = list_node };
-    try handle.addColumnNested("scores", opt_node);
-
-    try handle.begin();
-
-    // Row 1: id=1, scores=[10,20,30]
-    try handle.setInt32(0, 1);
-    try handle.beginList(1);
-    try handle.appendNestedValue(1, .{ .int32_val = 10 });
-    try handle.appendNestedValue(1, .{ .int32_val = 20 });
-    try handle.appendNestedValue(1, .{ .int32_val = 30 });
-    try handle.endList(1);
-    try handle.addRow();
-
-    // Row 2: id=2, scores=[40]
-    try handle.setInt32(0, 2);
-    try handle.beginList(1);
-    try handle.appendNestedValue(1, .{ .int32_val = 40 });
-    try handle.endList(1);
-    try handle.addRow();
-
-    try handle.flush();
-    try handle.writerClose();
-
-    const raw = switch (handle.backend) {
-        .buffer => |bt| bt.written(),
-        else => { handle.deinit(); return error.TestFailed; },
-    };
-    const written = try allocator.dupe(u8, raw);
-    defer allocator.free(written);
-    handle.deinit();
-
-    try std.testing.expectEqualStrings("PAR1", written[0..4]);
-    try std.testing.expectEqualStrings("PAR1", written[written.len - 4 ..]);
-
-    // Read back via DynamicReader
-    var dyn = try parquet.openBufferDynamic(allocator, written, .{});
-    defer dyn.deinit();
-    const rows = try dyn.readAllRows(0);
-    defer freeRows(allocator, rows);
-    try std.testing.expectEqual(@as(usize, 2), rows.len);
-}
-
-test "Test F: RowWriterHandle struct roundtrip via Zig" {
-    const allocator = std.testing.allocator;
-
-    const handle = try RowWriterHandle.openMemory();
-
-    try handle.addColumn("id", .{ .physical = .int32, .logical = null, .type_length = null });
-
-    const schema_arena = handle.writer.schema_arena.allocator();
-    const x_node = try schema_arena.create(parquet.SchemaNode);
-    x_node.* = .{ .int32 = .{ .logical = null } };
-    const y_node = try schema_arena.create(parquet.SchemaNode);
-    y_node.* = .{ .int32 = .{ .logical = null } };
-
-    const fields = try schema_arena.alloc(parquet.SchemaNode.Field, 2);
-    fields[0] = .{ .name = "x", .node = x_node };
-    fields[1] = .{ .name = "y", .node = y_node };
-
-    const struct_node = try schema_arena.create(parquet.SchemaNode);
-    struct_node.* = .{ .struct_ = .{ .fields = fields } };
-
-    try handle.addColumnNested("point", struct_node);
-    try handle.begin();
-
-    // Row 1: id=1, point={x:10, y:20}
-    try handle.setInt32(0, 1);
-    try handle.beginStruct(1);
-    try handle.setStructField(1, 0, .{ .int32_val = 10 });
-    try handle.setStructField(1, 1, .{ .int32_val = 20 });
-    try handle.endStruct(1);
-    try handle.addRow();
-
-    // Row 2: id=2, point={x:30, y:40}
-    try handle.setInt32(0, 2);
-    try handle.beginStruct(1);
-    try handle.setStructField(1, 0, .{ .int32_val = 30 });
-    try handle.setStructField(1, 1, .{ .int32_val = 40 });
-    try handle.endStruct(1);
-    try handle.addRow();
-
-    try handle.flush();
-    try handle.writerClose();
-
-    const raw = switch (handle.backend) {
-        .buffer => |bt| bt.written(),
-        else => { handle.deinit(); return error.TestFailed; },
-    };
-    const written = try allocator.dupe(u8, raw);
-    defer allocator.free(written);
-    handle.deinit();
-
-    try std.testing.expectEqualStrings("PAR1", written[0..4]);
-    try std.testing.expectEqualStrings("PAR1", written[written.len - 4 ..]);
-
-    var dyn = try parquet.openBufferDynamic(allocator, written, .{});
-    defer dyn.deinit();
-    const dyn_rows = try dyn.readAllRows(0);
-    defer freeRows(allocator, dyn_rows);
-    try std.testing.expectEqual(@as(usize, 2), dyn_rows.len);
-}
-
-// ============================================================================
-// C ABI reader tests for nested types written by Zig API
-// ============================================================================
-
-test "C ABI reader: nested list (list<list<int32>>)" {
-    const allocator = std.testing.allocator;
-
-    var rw = try parquet.createBufferDynamic(allocator);
-    defer rw.deinit();
-
-    const int32_node = try rw.allocSchemaNode(.{ .int32 = .{ .logical = null } });
-    const inner_list = try rw.allocSchemaNode(.{ .list = int32_node });
-    const outer_list = try rw.allocSchemaNode(.{ .list = inner_list });
-    try rw.addColumnNested("matrix", outer_list, .{});
-    try rw.begin();
-
-    // Row 1: [[1,2],[3]]
-    try rw.beginList(0);
-    try rw.beginList(0);
-    try rw.appendNestedValue(0, .{ .int32_val = 1 });
-    try rw.appendNestedValue(0, .{ .int32_val = 2 });
-    try rw.endList(0);
-    try rw.beginList(0);
-    try rw.appendNestedValue(0, .{ .int32_val = 3 });
-    try rw.endList(0);
-    try rw.endList(0);
-    try rw.addRow();
-
-    // Row 2: [[10,20,30]]
-    try rw.beginList(0);
-    try rw.beginList(0);
-    try rw.appendNestedValue(0, .{ .int32_val = 10 });
-    try rw.appendNestedValue(0, .{ .int32_val = 20 });
-    try rw.appendNestedValue(0, .{ .int32_val = 30 });
-    try rw.endList(0);
-    try rw.endList(0);
-    try rw.addRow();
-
-    try rw.close();
-    const buffer = try rw.toOwnedSlice();
-    defer allocator.free(buffer);
-
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(buffer.ptr, buffer.len, &r_handle));
-    defer c_row_reader.zp_row_reader_close(r_handle);
-
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
-
-    // Row 1: [[1,2],[3]]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
-    const v0 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
-    try std.testing.expect(v0 != null);
-    try std.testing.expectEqual(c_err.ZP_TYPE_LIST, c_row_reader.zp_value_get_type(v0));
-    try std.testing.expectEqual(@as(c_int, 2), c_row_reader.zp_value_get_list_len(v0));
-
-    const inner0 = c_row_reader.zp_value_get_list_element(v0, 0);
-    try std.testing.expectEqual(c_err.ZP_TYPE_LIST, c_row_reader.zp_value_get_type(inner0));
-    try std.testing.expectEqual(@as(c_int, 2), c_row_reader.zp_value_get_list_len(inner0));
-    try std.testing.expectEqual(@as(i32, 1), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(inner0, 0)));
-    try std.testing.expectEqual(@as(i32, 2), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(inner0, 1)));
-
-    const inner1 = c_row_reader.zp_value_get_list_element(v0, 1);
-    try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_value_get_list_len(inner1));
-    try std.testing.expectEqual(@as(i32, 3), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(inner1, 0)));
-
-    // Row 2: [[10,20,30]]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
-    const v1 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
-    try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_value_get_list_len(v1));
-
-    const inner2 = c_row_reader.zp_value_get_list_element(v1, 0);
-    try std.testing.expectEqual(@as(c_int, 3), c_row_reader.zp_value_get_list_len(inner2));
-    try std.testing.expectEqual(@as(i32, 10), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(inner2, 0)));
-    try std.testing.expectEqual(@as(i32, 30), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(inner2, 2)));
-}
-
-test "C ABI reader: list of struct" {
-    const allocator = std.testing.allocator;
-
-    var rw = try parquet.createBufferDynamic(allocator);
-    defer rw.deinit();
-
-    const name_node = try rw.allocSchemaNode(.{ .byte_array = .{ .logical = .string } });
-    const qty_node = try rw.allocSchemaNode(.{ .int32 = .{ .logical = null } });
-    const fields = try rw.allocSchemaFields(2);
-    fields[0] = .{ .name = try rw.dupeSchemaName("name"), .node = name_node };
-    fields[1] = .{ .name = try rw.dupeSchemaName("qty"), .node = qty_node };
-    const struct_node = try rw.allocSchemaNode(.{ .struct_ = .{ .fields = fields } });
-    const list_node = try rw.allocSchemaNode(.{ .list = struct_node });
-    try rw.addColumnNested("items", list_node, .{});
-    try rw.begin();
-
-    // Row 1: [{name:"apple", qty:3}, {name:"banana", qty:5}]
-    try rw.beginList(0);
-    try rw.beginStruct(0);
-    try rw.setStructFieldBytes(0, 0, "apple");
-    try rw.setStructField(0, 1, .{ .int32_val = 3 });
-    try rw.endStruct(0);
-    try rw.beginStruct(0);
-    try rw.setStructFieldBytes(0, 0, "banana");
-    try rw.setStructField(0, 1, .{ .int32_val = 5 });
-    try rw.endStruct(0);
-    try rw.endList(0);
-    try rw.addRow();
-
-    // Row 2: [{name:"cherry", qty:1}]
-    try rw.beginList(0);
-    try rw.beginStruct(0);
-    try rw.setStructFieldBytes(0, 0, "cherry");
-    try rw.setStructField(0, 1, .{ .int32_val = 1 });
-    try rw.endStruct(0);
-    try rw.endList(0);
-    try rw.addRow();
-
-    try rw.close();
-    const buffer = try rw.toOwnedSlice();
-    defer allocator.free(buffer);
-
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(buffer.ptr, buffer.len, &r_handle));
-    defer c_row_reader.zp_row_reader_close(r_handle);
-
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
-
-    // Row 1: [{name:"apple", qty:3}, {name:"banana", qty:5}]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
-    const v0 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
-    try std.testing.expect(v0 != null);
-    try std.testing.expectEqual(c_err.ZP_TYPE_LIST, c_row_reader.zp_value_get_type(v0));
-    try std.testing.expectEqual(@as(c_int, 2), c_row_reader.zp_value_get_list_len(v0));
-
-    const s0 = c_row_reader.zp_value_get_list_element(v0, 0);
-    try std.testing.expectEqual(c_err.ZP_TYPE_STRUCT, c_row_reader.zp_value_get_type(s0));
-    const name_val0 = c_row_reader.zp_value_get_struct_field_value(s0, 0);
-    var name_len: usize = 0;
-    var name_ptr: [*]const u8 = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_value_get_bytes(name_val0, &name_ptr, &name_len));
-    try std.testing.expectEqualStrings("apple", name_ptr[0..name_len]);
-    const qty_val0 = c_row_reader.zp_value_get_struct_field_value(s0, 1);
-    try std.testing.expectEqual(@as(i32, 3), c_row_reader.zp_value_get_int32(qty_val0));
-
-    const s1 = c_row_reader.zp_value_get_list_element(v0, 1);
-    const name_val1 = c_row_reader.zp_value_get_struct_field_value(s1, 0);
-    var name1_len: usize = 0;
-    var name1_ptr: [*]const u8 = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_value_get_bytes(name_val1, &name1_ptr, &name1_len));
-    try std.testing.expectEqualStrings("banana", name1_ptr[0..name1_len]);
-    const qty_val1 = c_row_reader.zp_value_get_struct_field_value(s1, 1);
-    try std.testing.expectEqual(@as(i32, 5), c_row_reader.zp_value_get_int32(qty_val1));
-
-    // Row 2: [{name:"cherry", qty:1}]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
-    const v1 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
-    try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_value_get_list_len(v1));
-
-    const s2 = c_row_reader.zp_value_get_list_element(v1, 0);
-    const name_val2 = c_row_reader.zp_value_get_struct_field_value(s2, 0);
-    var name2_len: usize = 0;
-    var name2_ptr: [*]const u8 = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_value_get_bytes(name_val2, &name2_ptr, &name2_len));
-    try std.testing.expectEqualStrings("cherry", name2_ptr[0..name2_len]);
-    const qty_val2 = c_row_reader.zp_value_get_struct_field_value(s2, 1);
-    try std.testing.expectEqual(@as(i32, 1), c_row_reader.zp_value_get_int32(qty_val2));
 }
 
 // ============================================================================
@@ -1970,64 +1448,56 @@ test "C ABI reader: list of struct" {
 // ============================================================================
 
 test "C ABI writer: nested list (list<list<int32>>) roundtrip" {
-    const allocator = std.testing.allocator;
 
     var w_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&w_handle));
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
     const int32_schema = c_row_writer.zp_schema_primitive(w_handle, c_err.ZP_TYPE_INT32);
     const inner_list = c_row_writer.zp_schema_list(w_handle, int32_schema);
     const outer_list = c_row_writer.zp_schema_list(w_handle, inner_list);
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column_nested(w_handle, "matrix", outer_list));
+    try expectOk(c_row_writer.zp_row_writer_add_column_nested(w_handle, "matrix", outer_list));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin(w_handle));
 
     // Row 1: [[1,2],[3]]
     try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0)); // outer list
     try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0)); // inner list [1,2]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 0, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 0, 2));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 0, 1));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 0, 2));
     try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0)); // end inner
     try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0)); // inner list [3]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 0, 3));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 0, 3));
     try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0)); // end inner
     try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0)); // end outer
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 2: [[10,20,30]]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 0, 10));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 0, 20));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_append_int32(w_handle, 0, 30));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 0, 10));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 0, 20));
+    try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 0, 30));
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_flush(w_handle));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_close(w_handle));
-
-    var out_data: [*]const u8 = undefined;
-    var out_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_get_buffer(w_handle, &out_data, &out_len));
-
-    const written = try allocator.dupe(u8, out_data[0..out_len]);
-    defer allocator.free(written);
-    c_row_writer.zp_row_writer_free(w_handle);
+    const written = try finishRowWriter(w_handle);
+    defer std.testing.allocator.free(written);
 
     // Read back with C ABI reader
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(written.ptr, written.len, &r_handle));
+    const r_handle = try openRowReader(written);
     defer c_row_reader.zp_row_reader_close(r_handle);
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
+    try expectOk(c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
 
     // Row 1: [[1,2],[3]]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     const rv0 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
+    try std.testing.expectEqual(c_err.ZP_TYPE_LIST, c_row_reader.zp_value_get_type(rv0));
     try std.testing.expectEqual(@as(c_int, 2), c_row_reader.zp_value_get_list_len(rv0));
 
     const ri0 = c_row_reader.zp_value_get_list_element(rv0, 0);
+    try std.testing.expectEqual(c_err.ZP_TYPE_LIST, c_row_reader.zp_value_get_type(ri0));
     try std.testing.expectEqual(@as(c_int, 2), c_row_reader.zp_value_get_list_len(ri0));
     try std.testing.expectEqual(@as(i32, 1), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(ri0, 0)));
     try std.testing.expectEqual(@as(i32, 2), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(ri0, 1)));
@@ -2037,7 +1507,7 @@ test "C ABI writer: nested list (list<list<int32>>) roundtrip" {
     try std.testing.expectEqual(@as(i32, 3), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(ri1, 0)));
 
     // Row 2: [[10,20,30]]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     const rv1 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
     try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_value_get_list_len(rv1));
 
@@ -2048,10 +1518,9 @@ test "C ABI writer: nested list (list<list<int32>>) roundtrip" {
 }
 
 test "C ABI writer: list<struct> roundtrip" {
-    const allocator = std.testing.allocator;
 
     var w_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_open_memory(&w_handle));
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
     const name_schema = c_row_writer.zp_schema_primitive(w_handle, c_err.ZP_TYPE_BYTES);
     const qty_schema = c_row_writer.zp_schema_primitive(w_handle, c_err.ZP_TYPE_INT32);
@@ -2060,149 +1529,65 @@ test "C ABI writer: list<struct> roundtrip" {
     const field_schemas = [_]?*const anyopaque{ @ptrCast(name_schema), @ptrCast(qty_schema) };
     const struct_schema = c_row_writer.zp_schema_struct(w_handle, &field_names, &field_schemas, 2);
     const list_schema = c_row_writer.zp_schema_list(w_handle, struct_schema);
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_column_nested(w_handle, "items", list_schema));
+    try expectOk(c_row_writer.zp_row_writer_add_column_nested(w_handle, "items", list_schema));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin(w_handle));
 
     // Row 1: [{name:"apple",qty:3},{name:"banana",qty:5}]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_bytes(w_handle, 0, 0, "apple", 5));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 3));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_bytes(w_handle, 0, 0, "banana", 6));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 5));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_set_field_bytes(w_handle, 0, 0, "apple", 5));
+    try expectOk(c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 3));
+    try expectOk(c_row_writer.zp_row_writer_end_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_set_field_bytes(w_handle, 0, 0, "banana", 6));
+    try expectOk(c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 5));
+    try expectOk(c_row_writer.zp_row_writer_end_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 2: [{name:"cherry",qty:1}]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_bytes(w_handle, 0, 0, "cherry", 6));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 1));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_struct(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_add_row(w_handle));
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_begin_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_set_field_bytes(w_handle, 0, 0, "cherry", 6));
+    try expectOk(c_row_writer.zp_row_writer_set_field_int32(w_handle, 0, 1, 1));
+    try expectOk(c_row_writer.zp_row_writer_end_struct(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 0));
+    try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_flush(w_handle));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_close(w_handle));
-
-    var out_data: [*]const u8 = undefined;
-    var out_len: usize = 0;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_get_buffer(w_handle, &out_data, &out_len));
-
-    const written = try allocator.dupe(u8, out_data[0..out_len]);
-    defer allocator.free(written);
-    c_row_writer.zp_row_writer_free(w_handle);
+    const written = try finishRowWriter(w_handle);
+    defer std.testing.allocator.free(written);
 
     // Read back with C ABI reader
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(written.ptr, written.len, &r_handle));
+    const r_handle = try openRowReader(written);
     defer c_row_reader.zp_row_reader_close(r_handle);
 
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
+    try expectOk(c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
 
     // Row 1
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     const lv0 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
+    try std.testing.expectEqual(c_err.ZP_TYPE_LIST, c_row_reader.zp_value_get_type(lv0));
     try std.testing.expectEqual(@as(c_int, 2), c_row_reader.zp_value_get_list_len(lv0));
 
     const sv0 = c_row_reader.zp_value_get_list_element(lv0, 0);
     try std.testing.expectEqual(c_err.ZP_TYPE_STRUCT, c_row_reader.zp_value_get_type(sv0));
     const nv0 = c_row_reader.zp_value_get_struct_field_value(sv0, 0);
-    var nl0: usize = 0;
-    var np0: [*]const u8 = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_value_get_bytes(nv0, &np0, &nl0));
-    try std.testing.expectEqualStrings("apple", np0[0..nl0]);
+    try expectValueBytes("apple", nv0);
     try std.testing.expectEqual(@as(i32, 3), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_struct_field_value(sv0, 1)));
 
     const sv1 = c_row_reader.zp_value_get_list_element(lv0, 1);
     const nv1 = c_row_reader.zp_value_get_struct_field_value(sv1, 0);
-    var nl1: usize = 0;
-    var np1: [*]const u8 = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_value_get_bytes(nv1, &np1, &nl1));
-    try std.testing.expectEqualStrings("banana", np1[0..nl1]);
+    try expectValueBytes("banana", nv1);
     try std.testing.expectEqual(@as(i32, 5), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_struct_field_value(sv1, 1)));
 
     // Row 2
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
+    try expectOk(c_row_reader.zp_row_reader_next(r_handle));
     const lv1 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
     try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_value_get_list_len(lv1));
     const sv2 = c_row_reader.zp_value_get_list_element(lv1, 0);
-    var nl2: usize = 0;
-    var np2: [*]const u8 = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_value_get_bytes(c_row_reader.zp_value_get_struct_field_value(sv2, 0), &np2, &nl2));
-    try std.testing.expectEqualStrings("cherry", np2[0..nl2]);
+    try expectValueBytes("cherry", c_row_reader.zp_value_get_struct_field_value(sv2, 0));
     try std.testing.expectEqual(@as(i32, 1), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_struct_field_value(sv2, 1)));
-}
-
-test "C ABI reader: struct<id:i32, tags:list<i32>>" {
-    const allocator = std.testing.allocator;
-
-    var rw = try parquet.createBufferDynamic(allocator);
-    defer rw.deinit();
-
-    try rw.addColumn("id", parquet.TypeInfo.int32, .{});
-    const int32_node = try rw.allocSchemaNode(.{ .int32 = .{ .logical = null } });
-    const list_node = try rw.allocSchemaNode(.{ .list = int32_node });
-    try rw.addColumnNested("tags", list_node, .{});
-    try rw.begin();
-
-    // Row 1: id=1, tags=[10,20,30]
-    try rw.setInt32(0, 1);
-    try rw.beginList(1);
-    try rw.appendNestedValue(1, .{ .int32_val = 10 });
-    try rw.appendNestedValue(1, .{ .int32_val = 20 });
-    try rw.appendNestedValue(1, .{ .int32_val = 30 });
-    try rw.endList(1);
-    try rw.addRow();
-
-    // Row 2: id=2, tags=[40]
-    try rw.setInt32(0, 2);
-    try rw.beginList(1);
-    try rw.appendNestedValue(1, .{ .int32_val = 40 });
-    try rw.endList(1);
-    try rw.addRow();
-
-    try rw.close();
-    const buffer = try rw.toOwnedSlice();
-    defer allocator.free(buffer);
-
-    var r_handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_open_memory(buffer.ptr, buffer.len, &r_handle));
-    defer c_row_reader.zp_row_reader_close(r_handle);
-
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_read_row_group(r_handle, 0));
-
-    // Row 1: {id: 1, tags: [10, 20, 30]}
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
-
-    // Column 0 is "id"
-    const id0 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
-    try std.testing.expect(id0 != null);
-    try std.testing.expectEqual(@as(i32, 1), c_row_reader.zp_value_get_int32(id0));
-
-    // Column 1 is "tags" (list<i32>)
-    const tags0 = c_row_reader.zp_row_reader_get_value(r_handle, 1);
-    try std.testing.expect(tags0 != null);
-    try std.testing.expectEqual(c_err.ZP_TYPE_LIST, c_row_reader.zp_value_get_type(tags0));
-    try std.testing.expectEqual(@as(c_int, 3), c_row_reader.zp_value_get_list_len(tags0));
-    try std.testing.expectEqual(@as(i32, 10), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(tags0, 0)));
-    try std.testing.expectEqual(@as(i32, 20), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(tags0, 1)));
-    try std.testing.expectEqual(@as(i32, 30), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(tags0, 2)));
-
-    // Row 2: {id: 2, tags: [40]}
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_reader.zp_row_reader_next(r_handle));
-
-    const id1 = c_row_reader.zp_row_reader_get_value(r_handle, 0);
-    try std.testing.expectEqual(@as(i32, 2), c_row_reader.zp_value_get_int32(id1));
-
-    const tags1 = c_row_reader.zp_row_reader_get_value(r_handle, 1);
-    try std.testing.expectEqual(c_err.ZP_TYPE_LIST, c_row_reader.zp_value_get_type(tags1));
-    try std.testing.expectEqual(@as(c_int, 1), c_row_reader.zp_value_get_list_len(tags1));
-    try std.testing.expectEqual(@as(i32, 40), c_row_reader.zp_value_get_int32(c_row_reader.zp_value_get_list_element(tags1, 0)));
 }
 
 test "C ABI: a stream outlives zp_reader_close until it is released" {
@@ -2210,10 +1595,9 @@ test "C ABI: a stream outlives zp_reader_close until it is released" {
     const buf = try createTestParquetBuffer(allocator);
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     var stream: ArrowArrayStream = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream(handle, &stream));
+    try expectOk(c_reader.zp_reader_get_stream(handle, &stream));
 
     // Closed while the stream is open: the stream still reads from the reader, and releasing
     // the stream frees it. Before, the stream read freed memory.
@@ -2251,12 +1635,11 @@ test "page size limit: readColumns and the C stream refuse pages above max_page_
     var result = try reader.readColumns(0, .{});
     result.deinit();
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openReader(buf);
     defer c_reader.zp_reader_close(handle);
     const options = streamOptions(.{ .max_page_size = 4096 });
     var stream: ArrowArrayStream = undefined;
-    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
+    try expectOk(c_reader.zp_reader_get_stream_with_options(handle, &options, &stream));
     defer stream.release.?(&stream);
     var batch: ArrowArray = undefined;
     try std.testing.expect(stream.get_next.?(&stream, &batch) != 0);
@@ -2280,18 +1663,17 @@ test "zp_row_reader_set_limits sets each limit of the row reads" {
     const buf = try writer.toOwnedSlice();
     defer allocator.free(buf);
 
-    var handle: ?*anyopaque = null;
-    try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_open_memory(buf.ptr, buf.len, &handle));
+    const handle = try openRowReader(buf);
     defer row_reader.zp_row_reader_close(handle);
     for ([_][4]i64{ .{ 4096, 0, 0, 0 }, .{ 0, 4096, 0, 0 }, .{ 0, 0, 4096, 0 }, .{ 0, 0, 0, 1999 } }) |limits| {
-        try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_set_limits(handle, limits[0], limits[1], limits[2], limits[3]));
+        try expectOk(row_reader.zp_row_reader_set_limits(handle, limits[0], limits[1], limits[2], limits[3]));
         try std.testing.expectEqual(c_err.ZP_ERROR_OUT_OF_MEMORY, row_reader.zp_row_reader_read_row_group(handle, 0));
         // A negative limit changes none.
         try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, row_reader.zp_row_reader_set_limits(handle, 0, 0, 0, -1));
         try std.testing.expectEqual(c_err.ZP_ERROR_OUT_OF_MEMORY, row_reader.zp_row_reader_read_row_group(handle, 0));
     }
     for ([_][4]i64{ .{ 0, 0, 0, 0 }, .{ 9000, 9000, 1 << 20, 2000 }, @splat(std.math.maxInt(i64)) }) |limits| {
-        try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_set_limits(handle, limits[0], limits[1], limits[2], limits[3]));
-        try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_read_row_group(handle, 0));
+        try expectOk(row_reader.zp_row_reader_set_limits(handle, limits[0], limits[1], limits[2], limits[3]));
+        try expectOk(row_reader.zp_row_reader_read_row_group(handle, 0));
     }
 }

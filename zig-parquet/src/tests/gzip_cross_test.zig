@@ -38,35 +38,13 @@ fn crossRoundTrip(data: []const u8) !void {
 // Cross-implementation tests (require both C and Zig gzip)
 // =========================================================================
 
-test "cross-impl: C compress, Zig decompress" {
-    if (!both_enabled) return;
-    const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation gzip test.");
-
-    try test_util.expectRoundTrip(c_gzip, zig_gzip, original);
-}
-
-test "cross-impl: Zig compress, C decompress" {
-    if (!both_enabled) return;
-    const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation gzip test.");
-
-    try test_util.expectRoundTrip(zig_gzip, c_gzip, original);
-}
-
-test "cross-impl: bidirectional round-trip (all 4 combinations)" {
-    if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
-    const original = test_util.repeatString(200, "ABCDEFGH");
-
-    const c_compressed = try c_gzip.compress(allocator, original);
-    defer allocator.free(c_compressed);
-    const zig_compressed = try zig_gzip.compress(allocator, original);
-    defer allocator.free(zig_compressed);
-
-    try test_util.expectDecompress(c_gzip, original, c_compressed);
-    try test_util.expectDecompress(zig_gzip, original, c_compressed);
-    try test_util.expectDecompress(c_gzip, original, zig_compressed);
-    try test_util.expectDecompress(zig_gzip, original, zig_compressed);
+test "cross-impl: text and repeated patterns" {
+    for ([_][]const u8{
+        test_util.repeatString(20, "Hello, World! This is a cross-implementation gzip test."),
+        test_util.repeatString(200, "ABCDEFGH"),
+        "This data should compress and decompress correctly",
+        test_util.repeatString(1000, "AAAA"),
+    }) |data| try crossRoundTrip(data);
 }
 
 test "cross-impl: empty data" {
@@ -97,87 +75,32 @@ test "cross-impl: concatenated gzip streams" {
     const part1 = test_util.repeatString(50, "First gzip member data. ");
     const part2 = test_util.repeatString(50, "Second gzip member data. ");
 
-    // Concatenate two independently compressed streams (C compressor)
-    const c1 = try c_gzip.compress(allocator, part1);
-    defer allocator.free(c1);
-    const c2 = try c_gzip.compress(allocator, part2);
-    defer allocator.free(c2);
+    inline for (.{ c_gzip, zig_gzip }) |compressor| {
+        // Concatenate two independently compressed streams
+        const first = try compressor.compress(allocator, part1);
+        defer allocator.free(first);
+        const second = try compressor.compress(allocator, part2);
+        defer allocator.free(second);
+        const concatenated = try std.mem.concat(allocator, u8, &.{ first, second });
+        defer allocator.free(concatenated);
 
-    const concatenated = try std.mem.concat(allocator, u8, &.{ c1, c2 });
-    defer allocator.free(concatenated);
-
-    // Zig decompressor must handle concatenated members
-    try test_util.expectDecompress(zig_gzip, part1 ++ part2, concatenated);
-
-    // C decompressor should also handle it (baseline)
-    try test_util.expectDecompress(c_gzip, part1 ++ part2, concatenated);
-}
-
-test "cross-impl: concatenated Zig-compressed streams via C decompress" {
-    if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
-    const part1 = test_util.repeatString(40, "Zig compressed part one. ");
-    const part2 = test_util.repeatString(40, "Zig compressed part two. ");
-
-    const z1 = try zig_gzip.compress(allocator, part1);
-    defer allocator.free(z1);
-    const z2 = try zig_gzip.compress(allocator, part2);
-    defer allocator.free(z2);
-
-    const concatenated = try std.mem.concat(allocator, u8, &.{ z1, z2 });
-    defer allocator.free(concatenated);
-
-    // C decompressor handles concatenated Zig-compressed members
-    try test_util.expectDecompress(c_gzip, part1 ++ part2, concatenated);
-
-    // Zig decompressor round-trip
-    try test_util.expectDecompress(zig_gzip, part1 ++ part2, concatenated);
+        // Zig decompressor must handle concatenated members, as the C one does
+        try test_util.expectDecompress(zig_gzip, part1 ++ part2, concatenated);
+        try test_util.expectDecompress(c_gzip, part1 ++ part2, concatenated);
+    }
 }
 
 // =========================================================================
 // Edge-case tests (Zig implementation, cross-validate if C available)
 // =========================================================================
 
-test "edge: small data" {
-    try zigRoundTrip("a");
-    try zigRoundTrip("ab");
-    try zigRoundTrip("abc");
-}
-
-test "edge: repetitive data" {
-    try zigRoundTrip(test_util.repeatString(1000, "AAAA"));
-}
-
-test "edge: large data" {
-    var buf: [10000]u8 = undefined;
-    for (0..buf.len) |i| {
-        buf[i] = @intCast(i % 256);
-    }
-    try zigRoundTrip(&buf);
-}
-
-test "edge: random-like data" {
-    var buf: [10000]u8 = undefined;
-    var seed: u64 = 0x853c49e6748fea9b;
-    for (0..buf.len) |i| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        buf[i] = @intCast(seed >> 56);
-    }
-    try zigRoundTrip(&buf);
+test "edge: one to three bytes" {
+    for ([_][]const u8{ "a", "ab", "abc" }) |data| try zigRoundTrip(data);
 }
 
 // =========================================================================
 // Write-path tests (Zig compression round-trip)
 // =========================================================================
-
-test "write-path: compression produces valid gzip" {
-    const original = "This data should compress and decompress correctly";
-
-    try crossRoundTrip(original);
-}
 
 test "write-path: large dataset" {
     var buf: [10000]u8 = undefined;

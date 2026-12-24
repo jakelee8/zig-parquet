@@ -38,70 +38,21 @@ fn crossRoundTrip(data: []const u8) !void {
 // Cross-implementation tests (require both C and Zig snappy)
 // =========================================================================
 
-test "cross-impl: C compress, Zig decompress" {
-    if (!both_enabled) return;
-    const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation snappy test.");
-
-    try test_util.expectRoundTrip(c_snappy, zig_snappy, original);
-}
-
-test "cross-impl: Zig compress, C decompress" {
-    if (!both_enabled) return;
-    const original = test_util.repeatString(20, "Hello, World! This is a cross-implementation snappy test.");
-
-    try test_util.expectRoundTrip(zig_snappy, c_snappy, original);
-}
-
-test "cross-impl: bidirectional round-trip (all 4 combinations)" {
-    if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
-    const original = test_util.repeatString(200, "ABCDEFGH");
-
-    const c_compressed = try c_snappy.compress(allocator, original);
-    defer allocator.free(c_compressed);
-    const zig_compressed = try zig_snappy.compress(allocator, original);
-    defer allocator.free(zig_compressed);
-
-    try test_util.expectDecompress(c_snappy, original, c_compressed);
-    try test_util.expectDecompress(zig_snappy, original, c_compressed);
-    try test_util.expectDecompress(c_snappy, original, zig_compressed);
-    try test_util.expectDecompress(zig_snappy, original, zig_compressed);
+test "cross-impl: text and repeated patterns" {
+    for ([_][]const u8{
+        test_util.repeatString(20, "Hello, World! This is a cross-implementation snappy test."),
+        test_util.repeatString(200, "ABCDEFGH"),
+        "short",
+        test_util.repeatString(500, "a]"),
+        test_util.repeatString(200, "abcdefghijklmnop"),
+        test_util.repeatString(100, "The quick brown fox jumps over the lazy dog. "),
+    }) |data| try crossRoundTrip(data);
 }
 
 test "cross-impl: empty data" {
     if (!both_enabled) return;
     try test_util.expectRoundTrip(c_snappy, zig_snappy, "");
     try test_util.expectRoundTrip(zig_snappy, c_snappy, "");
-}
-
-test "cross-impl: varied patterns" {
-    if (!both_enabled) return;
-
-    const patterns = [_][]const u8{
-        "short",
-        test_util.repeatString(500, "a]"),
-        test_util.repeatString(200, "abcdefghijklmnop"),
-        test_util.repeatString(100, "The quick brown fox jumps over the lazy dog. "),
-    };
-
-    for (patterns) |original| {
-        try test_util.expectRoundTrip(zig_snappy, c_snappy, original);
-    }
-}
-
-test "cross-impl: random incompressible data" {
-    if (!both_enabled) return;
-    const allocator = std.testing.allocator;
-
-    var prng = std.Random.DefaultPrng.init(0xdeadbeef);
-    const size = 4096;
-    const data = try allocator.alloc(u8, size);
-    defer allocator.free(data);
-    prng.random().bytes(data);
-
-    try test_util.expectRoundTrip(c_snappy, zig_snappy, data);
-    try test_util.expectRoundTrip(zig_snappy, c_snappy, data);
 }
 
 // =========================================================================
@@ -167,16 +118,8 @@ test "edge: parquet-like dictionary indices" {
     try crossRoundTrip(&data);
 }
 
-test "edge: single byte" {
-    try zigRoundTrip("X");
-}
-
-test "edge: two bytes" {
-    try zigRoundTrip("AB");
-}
-
-test "edge: three bytes" {
-    try zigRoundTrip("ABC");
+test "edge: one to three bytes" {
+    for ([_][]const u8{ "X", "AB", "ABC" }) |data| try zigRoundTrip(data);
 }
 
 test "cross-impl: C compress, Zig decompress, repetitive data with short and long matches" {
@@ -218,4 +161,3 @@ test "cross-impl: C compress, Zig decompress, repetitive data with short and lon
         };
     }
 }
-

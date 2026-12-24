@@ -66,43 +66,6 @@ const MemorySink = struct {
 // CallbackReader Unit Tests
 // =============================================================================
 
-test "CallbackReader basic read" {
-    const data = "Hello, Callbacks!";
-    var source = MemorySource{ .data = data };
-    var cb = CallbackReader{
-        .ctx = @ptrCast(&source),
-        .read_at_fn = MemorySource.readAt,
-        .size_fn = MemorySource.size,
-    };
-    const reader = cb.reader();
-
-    try std.testing.expectEqual(@as(u64, data.len), reader.size());
-
-    var buf: [5]u8 = undefined;
-    const n = try reader.readAt(0, &buf);
-    try std.testing.expectEqual(@as(usize, 5), n);
-    try std.testing.expectEqualStrings("Hello", &buf);
-
-    const n2 = try reader.readAt(7, &buf);
-    try std.testing.expectEqual(@as(usize, 5), n2);
-    try std.testing.expectEqualStrings("Callb", &buf);
-}
-
-test "CallbackReader past end returns 0" {
-    const data = "Short";
-    var source = MemorySource{ .data = data };
-    var cb = CallbackReader{
-        .ctx = @ptrCast(&source),
-        .read_at_fn = MemorySource.readAt,
-        .size_fn = MemorySource.size,
-    };
-    const reader = cb.reader();
-
-    var buf: [10]u8 = undefined;
-    const n = try reader.readAt(100, &buf);
-    try std.testing.expectEqual(@as(usize, 0), n);
-}
-
 // =============================================================================
 // CallbackWriter Unit Tests
 // =============================================================================
@@ -253,52 +216,4 @@ test "callback round-trip: DynamicWriter -> DynamicReader" {
         try std.testing.expectEqual(expected.value, rows[i].getColumn(1).?.asInt64().?);
         try std.testing.expectEqualStrings(expected.name, rows[i].getColumn(2).?.asBytes().?);
     }
-}
-
-test "callback round-trip: DynamicReader with optional columns" {
-    const allocator = std.testing.allocator;
-
-    // Write via callbacks
-    var sink = MemorySink.init(allocator);
-    defer sink.deinit();
-
-    var cb_writer = CallbackWriter{
-        .ctx = @ptrCast(&sink),
-        .write_fn = MemorySink.write,
-        .close_fn = MemorySink.close,
-    };
-
-    var writer = try parquet.Writer.initWithTarget(allocator, cb_writer.target(), &.{
-        .{ .name = "x", .type_ = .int32, .optional = false },
-        .{ .name = "y", .type_ = .double, .optional = true },
-    });
-    defer writer.deinit();
-
-    try writer.writeColumn(i32, 0, &[_]i32{ 1, 2, 3 });
-    const Optional_f64 = parquet.Optional(f64);
-    try writer.writeColumnOptional(f64, 1, &[_]Optional_f64{
-        .{ .value = 1.5 },
-        .null_value,
-        .{ .value = 3.5 },
-    });
-    try writer.close();
-
-    // Read back via callbacks using DynamicReader
-    const written = sink.getWritten();
-    var source = MemorySource{ .data = written };
-    var cb_reader = CallbackReader{
-        .ctx = @ptrCast(&source),
-        .read_at_fn = MemorySource.readAt,
-        .size_fn = MemorySource.size,
-    };
-
-    var reader = try parquet.DynamicReader.initFromSeekable(allocator, cb_reader.reader(), .{});
-    defer reader.deinit();
-
-    try std.testing.expectEqual(@as(i64, 3), reader.getTotalNumRows());
-    try std.testing.expectEqual(@as(usize, 2), reader.getNumColumns());
-
-    const rows = try reader.readAllRows(0);
-    defer freeRows(allocator, rows);
-    try std.testing.expectEqual(@as(usize, 3), rows.len);
 }

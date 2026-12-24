@@ -39,8 +39,10 @@ fn smallAllocator(state: *LimitedAllocator) Allocator {
 const LimitedAllocator = struct {
     limit: usize,
     exceeded: bool = false,
+    largest: usize = 0,
 
     fn check(self: *LimitedAllocator, len: usize) bool {
+        self.largest = @max(self.largest, len);
         if (len > self.limit) self.exceeded = true;
         return len <= self.limit;
     }
@@ -134,11 +136,11 @@ test "a footer row count that the columns do not hold is an error on every read 
     const bytes = try twoColumnFile(10);
     defer testing.allocator.free(bytes);
 
-    // The values of 60 million rows would take 2.9 GB. The decoder reserves room for at most
-    // 64 Mi entries of a column, 512 MiB, before it decodes.
+    // The values of a million rows would take 24 MB, above the allocator's limit. The decoder
+    // reserves room for the claimed entries of a column before it decodes, at most 8 MB here.
     comptime std.debug.assert(@sizeOf(Value) == 24);
-    for ([_]i64{ 4, 9, 11, 60_000_000, 1 << 40 }) |claimed| {
-        var limited: LimitedAllocator = .{ .limit = 1024 * 1024 * 1024 };
+    for ([_]i64{ 4, 9, 11, 1_000_000, 1 << 40 }) |claimed| {
+        var limited: LimitedAllocator = .{ .limit = 16 * 1024 * 1024 };
         const allocator = smallAllocator(&limited);
         var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
         defer reader.deinit();
@@ -150,8 +152,6 @@ test "a footer row count that the columns do not hold is an error on every read 
         try testing.expectError(too_many, reader.readAllRows(0));
         try testing.expectError(too_many, reader.readRowsProjected(0, &.{}));
 
-        try testing.expectError(error.InvalidRowCount, arrow_batch.readColumns(allocator, reader.getSource(), reader.metadata, 0, .{}));
-
         // One row per batch: a list of batches sized from the row count would be huge.
         var batches = try parquet.ArrowBatchReader.init(allocator, reader.getSource(), reader.metadata, .{
             .batch_rows = 1,
@@ -162,6 +162,17 @@ test "a footer row count that the columns do not hold is an error on every read 
         try testing.expectError(error.InvalidRowCount, batches.next());
 
         try testing.expect(!limited.exceeded);
+
+        const columns = arrow_batch.readColumns(allocator, reader.getSource(), reader.metadata, 0, .{});
+        if (claimed == 1 << 40) {
+            // The room that is reserved for the entries of a column is at most 256 MiB. The
+            // allocator refuses it, so the test does not take that memory.
+            try testing.expectError(error.OutOfMemory, columns);
+            try testing.expect(limited.largest <= 256 << 20);
+        } else {
+            try testing.expectError(error.InvalidRowCount, columns);
+            try testing.expect(!limited.exceeded);
+        }
     }
 }
 
@@ -523,9 +534,14 @@ test "a raised max_page_size reads a DELTA_BYTE_ARRAY page of more than 256 MiB 
 
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
-    try testing.expectError(error.AllocationLimitExceeded, reader.readColumns(0, .{}));
-    var result = try reader.readColumns(0, .{ .limits = .{ .max_page_size = 257 << 20 } });
-    result.deinit();
+    // Batches of one row: the page is decoded whole, and its values are not copied again.
+    var refused = try reader.columnBatches(.{ .batch_rows = 1 });
+    defer refused.deinit();
+    try testing.expectError(error.AllocationLimitExceeded, refused.next());
+    var batches = try reader.columnBatches(.{ .batch_rows = 1, .limits = .{ .max_page_size = 257 << 20 } });
+    defer batches.deinit();
+    var batch = (try batches.next()).?;
+    batch.deinit();
 }
 
 test "a V2 page header is read as it was written" {

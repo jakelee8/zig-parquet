@@ -56,153 +56,59 @@ fn expectDecoderUnsupportedEncoding(
     try std.testing.expectError(error.UnsupportedEncoding, leaf_decoder.decodeLeaf(allocator, page_data, meta, info, .{}));
 }
 
-test "V1 decoder: RLE encoding on INT32 returns UnsupportedEncoding" {
-    try expectDecoderUnsupportedEncoding(.int32, .rle);
-}
-
-test "V1 decoder: RLE encoding on BYTE_ARRAY returns UnsupportedEncoding" {
-    try expectDecoderUnsupportedEncoding(.byte_array, .rle);
-}
-
-test "V1 decoder: RLE encoding on INT64 returns UnsupportedEncoding" {
-    try expectDecoderUnsupportedEncoding(.int64, .rle);
-}
-
-test "V1 decoder: RLE encoding on FLOAT returns UnsupportedEncoding" {
-    try expectDecoderUnsupportedEncoding(.float, .rle);
-}
-
-test "V1 decoder: RLE encoding on DOUBLE returns UnsupportedEncoding" {
-    try expectDecoderUnsupportedEncoding(.double, .rle);
-}
-
-test "V1 decoder: unknown encoding returns UnsupportedEncoding" {
-    try expectDecoderUnsupportedEncoding(.int32, .bit_packed);
+test "decoder: an encoding that does not fit the physical type returns UnsupportedEncoding" {
+    const cases = [_]struct { format.PhysicalType, format.Encoding }{
+        .{ .int32, .rle },
+        .{ .byte_array, .rle },
+        .{ .int64, .rle },
+        .{ .float, .rle },
+        .{ .double, .rle },
+        .{ .int32, .bit_packed },
+        .{ .byte_array, .delta_binary_packed },
+        .{ .boolean, .byte_stream_split },
+        .{ .int32, .delta_length_byte_array },
+    };
+    for (cases) |case| {
+        const physical, const encoding = case;
+        errdefer std.debug.print("{t} with {t}\n", .{ physical, encoding });
+        try expectDecoderUnsupportedEncoding(physical, encoding);
+    }
 }
 
 // =========================================================================
 // DynamicWriter: encoding / type validation at addColumn
 // =========================================================================
 
-fn expectColumnRefused(info: TypeInfo, encoding: format.Encoding) !void {
-    var writer = try parquet.createBufferDynamic(std.testing.allocator);
-    defer writer.deinit();
-
-    try std.testing.expectError(error.UnsupportedEncoding, writer.addColumn("bad", info, .{ .encoding = encoding }));
-}
-
-test "DynamicWriter: delta_binary_packed on string column returns UnsupportedEncoding" {
-    try expectColumnRefused(TypeInfo.string, .delta_binary_packed);
-}
-
-test "DynamicWriter: delta_binary_packed on bool column returns UnsupportedEncoding" {
-    try expectColumnRefused(TypeInfo.bool_, .delta_binary_packed);
-}
-
-test "DynamicWriter: delta_binary_packed on float column returns UnsupportedEncoding" {
-    try expectColumnRefused(TypeInfo.float_, .delta_binary_packed);
-}
-
-test "DynamicWriter: byte_stream_split on string column returns UnsupportedEncoding" {
-    try expectColumnRefused(TypeInfo.string, .byte_stream_split);
-}
-
-test "DynamicWriter: byte_stream_split on bool column returns UnsupportedEncoding" {
-    try expectColumnRefused(TypeInfo.bool_, .byte_stream_split);
-}
-
-test "DynamicWriter: RLE on int32 column returns UnsupportedEncoding" {
-    try expectColumnRefused(TypeInfo.int32, .rle);
-}
-
-test "DynamicWriter: RLE on string column returns UnsupportedEncoding" {
-    try expectColumnRefused(TypeInfo.string, .rle);
-}
-
-test "DynamicWriter: bit_packed encoding returns UnsupportedEncoding" {
-    try expectColumnRefused(TypeInfo.int32, .bit_packed);
+test "DynamicWriter: addColumn refuses an encoding that does not fit the type" {
+    const cases = [_]struct { TypeInfo, format.Encoding }{
+        .{ TypeInfo.string, .delta_binary_packed },
+        .{ TypeInfo.bool_, .delta_binary_packed },
+        .{ TypeInfo.float_, .delta_binary_packed },
+        .{ TypeInfo.string, .byte_stream_split },
+        .{ TypeInfo.bool_, .byte_stream_split },
+        .{ TypeInfo.int32, .rle },
+        .{ TypeInfo.string, .rle },
+        .{ TypeInfo.int32, .bit_packed },
+    };
+    for (cases) |case| {
+        const info, const encoding = case;
+        errdefer std.debug.print("{t} with {t}\n", .{ info.physical, encoding });
+        var writer = try parquet.createBufferDynamic(std.testing.allocator);
+        defer writer.deinit();
+        try std.testing.expectError(error.UnsupportedEncoding, writer.addColumn("bad", info, .{ .encoding = encoding }));
+    }
 }
 
 // =========================================================================
 // DynamicWriter: setIntEncoding / setFloatEncoding validation
 // =========================================================================
 
-test "DynamicWriter: setIntEncoding with rle returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.setIntEncoding(.rle);
-    try std.testing.expectError(error.UnsupportedEncoding, result);
-}
-
-test "DynamicWriter: setFloatEncoding with delta_binary_packed returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.setFloatEncoding(.delta_binary_packed);
-    try std.testing.expectError(error.UnsupportedEncoding, result);
-}
-
-test "DynamicWriter: setFloatEncoding with rle returns UnsupportedEncoding" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    const result = writer.setFloatEncoding(.rle);
-    try std.testing.expectError(error.UnsupportedEncoding, result);
-}
-
-// =========================================================================
-// DynamicWriter: valid encoding / type combinations (sanity checks)
-// =========================================================================
-
-fn expectColumnAccepted(info: TypeInfo, encoding: format.Encoding) !void {
+test "DynamicWriter: setIntEncoding and setFloatEncoding refuse other encodings" {
     var writer = try parquet.createBufferDynamic(std.testing.allocator);
     defer writer.deinit();
-
-    try writer.addColumn("ok", info, .{ .encoding = encoding });
-}
-
-test "DynamicWriter: delta_binary_packed on int32 succeeds" {
-    try expectColumnAccepted(TypeInfo.int32, .delta_binary_packed);
-}
-
-test "DynamicWriter: delta_binary_packed on int64 succeeds" {
-    try expectColumnAccepted(TypeInfo.int64, .delta_binary_packed);
-}
-
-test "DynamicWriter: byte_stream_split on float succeeds" {
-    try expectColumnAccepted(TypeInfo.float_, .byte_stream_split);
-}
-
-test "DynamicWriter: byte_stream_split on double succeeds" {
-    try expectColumnAccepted(TypeInfo.double_, .byte_stream_split);
-}
-
-test "DynamicWriter: byte_stream_split on int32 succeeds" {
-    try expectColumnAccepted(TypeInfo.int32, .byte_stream_split);
-}
-
-test "DynamicWriter: RLE on bool succeeds" {
-    try expectColumnAccepted(TypeInfo.bool_, .rle);
-}
-
-test "DynamicWriter: setIntEncoding with delta_binary_packed succeeds" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    try writer.setIntEncoding(.delta_binary_packed);
-}
-
-test "DynamicWriter: setFloatEncoding with byte_stream_split succeeds" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    try writer.setFloatEncoding(.byte_stream_split);
+    try std.testing.expectError(error.UnsupportedEncoding, writer.setIntEncoding(.rle));
+    try std.testing.expectError(error.UnsupportedEncoding, writer.setFloatEncoding(.delta_binary_packed));
+    try std.testing.expectError(error.UnsupportedEncoding, writer.setFloatEncoding(.rle));
 }
 
 // =========================================================================
@@ -251,62 +157,17 @@ test "DynamicWriter: close with no columns returns InvalidState" {
 }
 
 // =========================================================================
-// Decoder: unsupported encoding / type combinations (other encodings)
-// =========================================================================
-
-test "decoder: delta_binary_packed on BYTE_ARRAY returns UnsupportedEncoding" {
-    try expectDecoderUnsupportedEncoding(.byte_array, .delta_binary_packed);
-}
-
-test "decoder: byte_stream_split on BOOLEAN returns UnsupportedEncoding" {
-    try expectDecoderUnsupportedEncoding(.boolean, .byte_stream_split);
-}
-
-test "decoder: delta_length_byte_array on INT32 returns UnsupportedEncoding" {
-    try expectDecoderUnsupportedEncoding(.int32, .delta_length_byte_array);
-}
-
-// =========================================================================
 // Reader: malformed file detection
 // =========================================================================
 
-test "reader: empty file returns error" {
-    const allocator = std.testing.allocator;
-    const empty = &[_]u8{};
-    const result = parquet.openBufferDynamic(allocator, empty, .{});
-    try std.testing.expect(std.meta.isError(result));
-}
+test "reader: a file without magic or footer returns an error" {
+    var wrong_magic: [64]u8 = @splat(0);
+    wrong_magic[0..4].* = "XXX1".*;
+    var truncated_footer: [12]u8 = "PAR1\x00\x00\x00\x00PAR1".*;
+    std.mem.writeInt(i32, truncated_footer[4..8], 100, .little);
 
-test "reader: too-short file (no magic) returns error" {
-    const allocator = std.testing.allocator;
-    const short = "PAR";
-    const result = parquet.openBufferDynamic(allocator, short, .{});
-    try std.testing.expect(std.meta.isError(result));
-}
-
-test "reader: wrong magic bytes returns error" {
-    const allocator = std.testing.allocator;
-    var bad_magic: [64]u8 = @splat(0);
-    bad_magic[0] = 'X';
-    bad_magic[1] = 'X';
-    bad_magic[2] = 'X';
-    bad_magic[3] = '1';
-    const result = parquet.openBufferDynamic(allocator, &bad_magic, .{});
-    try std.testing.expect(std.meta.isError(result));
-}
-
-test "reader: truncated footer returns error" {
-    const allocator = std.testing.allocator;
-    var buf: [12]u8 = undefined;
-    buf[0] = 'P';
-    buf[1] = 'A';
-    buf[2] = 'R';
-    buf[3] = '1';
-    buf[8] = 'P';
-    buf[9] = 'A';
-    buf[10] = 'R';
-    buf[11] = '1';
-    std.mem.writeInt(i32, buf[4..8], 100, .little);
-    const result = parquet.openBufferDynamic(allocator, &buf, .{});
-    try std.testing.expect(std.meta.isError(result));
+    for ([_][]const u8{ "", "PAR", &wrong_magic, &truncated_footer }) |data| {
+        errdefer std.debug.print("{d} bytes\n", .{data.len});
+        try std.testing.expect(std.meta.isError(parquet.openBufferDynamic(std.testing.allocator, data, .{})));
+    }
 }

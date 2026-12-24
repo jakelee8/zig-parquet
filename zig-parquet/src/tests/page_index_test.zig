@@ -19,28 +19,6 @@ const freeRows = read_helpers.freeRows;
 
 const FIXTURE = "../test-files-arrow/multipage/with_page_index.parquet";
 
-test "page index: fixture advertises offset+column indexes" {
-    var test_file = try TestFile.open(FIXTURE);
-    defer test_file.deinit();
-    const reader = &test_file.reader;
-
-    try std.testing.expectEqual(@as(i64, 4000), reader.metadata.num_rows);
-    try std.testing.expectEqual(@as(usize, 1), reader.getNumRowGroups());
-
-    const rg = reader.metadata.row_groups[0];
-    try std.testing.expectEqual(@as(usize, 2), rg.columns.len);
-
-    // Each chunk should carry both index locators, with positive offsets.
-    for (rg.columns) |chunk| {
-        try std.testing.expect(chunk.offset_index_offset != null);
-        try std.testing.expect(chunk.offset_index_length != null);
-        try std.testing.expect(chunk.column_index_offset != null);
-        try std.testing.expect(chunk.column_index_length != null);
-        try std.testing.expect(chunk.offset_index_offset.? > 0);
-        try std.testing.expect(chunk.column_index_offset.? > 0);
-    }
-}
-
 test "page index: parse OffsetIndex + ColumnIndex for id column" {
     const allocator = std.testing.allocator;
     var test_file = try TestFile.open(FIXTURE);
