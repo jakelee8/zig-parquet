@@ -79,10 +79,11 @@ fn selectLeaf(stderr: *std.Io.Writer, leaves: *const helpers.Leaves, name: []con
     std.process.exit(1);
 }
 
-/// The column that `name` gives by number, such as `[2]`; null when it gives none.
+/// The column that `name` gives by number, such as `[2]`, or `[ 2]` as `pqi rowgroups` pads it;
+/// null when it gives none.
 fn numberedLeaf(leaves: *const helpers.Leaves, name: []const u8) ?usize {
     if (name.len < 2 or name[0] != '[' or name[name.len - 1] != ']') return null;
-    const index = std.fmt.parseUnsigned(usize, name[1 .. name.len - 1], 10) catch return null;
+    const index = std.fmt.parseUnsigned(usize, std.mem.trimStart(u8, name[1 .. name.len - 1], " "), 10) catch return null;
     return if (index < leaves.columns.len) index else null;
 }
 

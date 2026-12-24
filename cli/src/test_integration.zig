@@ -387,6 +387,7 @@ test "pqi column selects a leaf by its dotted path or by a name that only one ha
     try expectFails(&.{ "column", dotted, "a.id" }, "  [0] a.id\n  [1] a.id\n");
     try expectPrints(&.{ "column", dotted, "[0]" }, 0, &.{"INT64"});
     try expectPrints(&.{ "column", dotted, "[1]" }, 0, &.{"INT32"});
+    try expectPrints(&.{ "column", dotted, "[ 1]" }, 0, &.{"INT32"});
     try expectFails(&.{ "column", dotted, "[2]" }, "Column '[2]' not found");
 }
 
