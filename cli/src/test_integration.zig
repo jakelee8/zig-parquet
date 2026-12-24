@@ -534,6 +534,11 @@ test "pqi does not repeat a long group name without bound" {
         try testing.expect(std.mem.find(u8, out, "éé.x") != null);
         try testing.expect(std.mem.find(u8, out, "\\x") == null);
     }
+    // One column's own view has its whole path.
+    const detail = try expectExit(&.{ "column", path, "[199]" }, 0);
+    defer allocator.free(detail);
+    try testing.expect(std.mem.startsWith(u8, detail, "Column: é"));
+    try testing.expect(detail.len > name.len);
 }
 
 test "pqi page-index fails for a damaged index" {
@@ -878,6 +883,31 @@ test "pq schema without file shows error" {
     try testing.expect(result.term == .exited);
     try testing.expect(result.term.exited != 0);
     try testing.expect(std.mem.containsAtLeast(u8, result.stderr, 1, "Error"));
+}
+
+test "pqi cat does not pad every row to a long column name" {
+    const allocator = testing.allocator;
+    const letters: [100_000]u8 = @splat('n');
+    var writer = try parquet.createBufferDynamic(allocator);
+    defer writer.deinit();
+    try writer.addColumn(&letters, parquet.TypeInfo.int32, .{});
+    try writer.addColumn("b", parquet.TypeInfo.int32, .{});
+    try writer.begin();
+    for (0..500) |i| {
+        try writer.setInt32(0, @intCast(i));
+        try writer.setInt32(1, 7);
+        try writer.addRow();
+    }
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer allocator.free(bytes);
+    const path = try writeTemp("long_column_name.parquet", bytes);
+    defer allocator.free(path);
+    const out = try expectExit(&.{ "cat", path }, 0);
+    defer allocator.free(out);
+    try testing.expect(out.len < 400_000);
+    try testing.expect(std.mem.find(u8, out, letters ++ " | b |") != null);
+    try testing.expect(std.mem.find(u8, out, "| 499 ") != null);
 }
 
 test "pqi column finds only the leaves that the schema tree reaches" {

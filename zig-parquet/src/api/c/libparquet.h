@@ -724,15 +724,19 @@ int zp_row_reader_set_checksum_validation(zp_row_reader_t handle,
  * Set the limits of subsequent reads; 0 sets a limit to its default. A read
  * that exceeds one fails with ZP_ERROR_OUT_OF_MEMORY. The limits bound the
  * memory that a small file can claim: raise them only for files you trust.
- * @param max_page_size     Largest decompressed page in bytes; default 128 MiB.
- * @param max_decoded_size  Largest decoded data held for one column in bytes;
- *                          default 4 GiB (1 GiB on 32-bit targets).
- * @param max_row_values    Most values of one row group read, rows times
- *                          columns; default 256 Mi.
+ * @param max_page_size       Largest decompressed page in bytes, also for a
+ *                            dictionary page; default 128 MiB.
+ * @param max_dictionary_size Largest decompressed dictionary page in bytes;
+ *                            default 64 MiB.
+ * @param max_decoded_size    Largest decoded data held for one column in
+ *                            bytes; default 4 GiB (1 GiB on 32-bit targets).
+ * @param max_row_values      Most values of one row group read, rows times
+ *                            columns; default 256 Mi.
  * @return ZP_OK, or ZP_ERROR_INVALID_ARGUMENT for a negative limit, which
  *         changes none.
  */
 int zp_row_reader_set_limits(zp_row_reader_t handle, int64_t max_page_size,
+                             int64_t max_dictionary_size,
                              int64_t max_decoded_size, int64_t max_row_values);
 
 /* ---- Row Reader Column Statistics ---- */

@@ -66,7 +66,7 @@ pub const Leaves = struct {
     schema: []const parquet.format.SchemaElement,
     columns: []const parquet.format.ColumnInfo,
     positions: parquet.internals.schema_utils.LeafPositions,
-    /// The most bytes of a path that are printed, before their escapes.
+    /// The most bytes of a path that a listing prints, before their escapes.
     max_path_bytes: usize,
 
     /// A listing whose paths take at most this many bytes prints them whole. A group's name is
@@ -121,9 +121,14 @@ pub const Leaves = struct {
         self.arena.deinit();
     }
 
-    /// The name of column chunk `index`, for `{f}`.
+    /// The name of column chunk `index` in a listing, for `{f}`.
     pub fn path(self: *const Leaves, index: usize) Path {
-        return .{ .leaves = self, .index = index };
+        return .{ .leaves = self, .index = index, .max_bytes = self.max_path_bytes };
+    }
+
+    /// As `path`, for a command that prints the name once: it is never cut.
+    pub fn wholePath(self: *const Leaves, index: usize) Path {
+        return .{ .leaves = self, .index = index, .max_bytes = std.math.maxInt(usize) };
     }
 
     pub fn column(self: *const Leaves, index: usize) ?parquet.format.ColumnInfo {
@@ -135,16 +140,17 @@ pub const Leaves = struct {
     pub const Path = struct {
         leaves: *const Leaves,
         index: usize,
+        max_bytes: usize,
 
         /// Writes the path escaped as `text` does, or "?" for a chunk without a leaf: a row
         /// group can hold more chunks than the schema has leaves. Of a path longer than
-        /// `max_path_bytes`, it writes "…" and the end.
+        /// `max_bytes`, it writes "…" and the end.
         pub fn format(self: Path, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             if (self.index >= self.leaves.positions.leaves.len) return writer.writeAll("?");
             var chain: [parquet.internals.schema_utils.LeafPositions.max_path_len]usize = undefined;
             var len: usize = 0;
             var element = self.leaves.positions.leaves[self.index];
-            var room = self.leaves.max_path_bytes;
+            var room = self.max_bytes;
             // The bytes left out at the start of the first name that is written.
             var skipped: usize = 0;
             while (true) {

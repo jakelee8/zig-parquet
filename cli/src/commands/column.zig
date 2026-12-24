@@ -48,7 +48,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
 
         for (selected, 0..) |index, i| {
             if (i > 0) try stdout.writeAll("\n");
-            try printColumnDetail(stdout, &reader, leaves.columns[index], leaves.path(index));
+            try printColumnDetail(stdout, &reader, leaves.columns[index], leaves.wholePath(index));
         }
     }
 

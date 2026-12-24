@@ -315,7 +315,7 @@ async function main() {
     console.error(`Failed to open reader: error code ${-arrowReader}`);
     Deno.exit(1);
   }
-  // zp_stream_options (40 bytes on wasm32): size, flags, col_indices, num_cols,
+  // The first 40 bytes of zp_stream_options, a size that the library accepts: size, flags, col_indices, num_cols,
   // row_groups, num_row_groups, batch_rows, threads, read_ahead. WASM builds
   // decode on the calling thread and ignore threads and read_ahead.
   const colsPtr = zp.zp_alloc(4);

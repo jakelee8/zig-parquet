@@ -481,12 +481,13 @@ pub export fn zp_row_reader_set_checksum_validation(
 pub export fn zp_row_reader_set_limits(
     handle_ptr: ?*anyopaque,
     max_page_size: i64,
+    max_dictionary_size: i64,
     max_decoded_size: i64,
     max_row_values: i64,
 ) callconv(.c) c_int {
     const handle = castHandle(handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     handle.err_ctx.setOk();
-    handle.reader.limits = stream_options.rowLimits(max_page_size, max_decoded_size, max_row_values) catch {
+    handle.reader.limits = stream_options.rowLimits(max_page_size, max_dictionary_size, max_decoded_size, max_row_values) catch {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "a limit must not be negative");
         return handle.err_ctx.code;
     };

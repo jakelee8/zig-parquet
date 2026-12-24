@@ -1017,10 +1017,10 @@ export fn zp_row_reader_set_checksum_validation(handle_id: i32, validate: i32, s
     return ZP_OK;
 }
 
-export fn zp_row_reader_set_limits(handle_id: i32, max_page_size: i64, max_decoded_size: i64, max_row_values: i64) i32 {
+export fn zp_row_reader_set_limits(handle_id: i32, max_page_size: i64, max_dictionary_size: i64, max_decoded_size: i64, max_row_values: i64) i32 {
     const handle = getRowReaderHandle(handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     handle.err_ctx.setOk();
-    handle.reader.limits = stream_options.rowLimits(max_page_size, max_decoded_size, max_row_values) catch {
+    handle.reader.limits = stream_options.rowLimits(max_page_size, max_dictionary_size, max_decoded_size, max_row_values) catch {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "a limit must not be negative");
         return handle.err_ctx.code;
     };

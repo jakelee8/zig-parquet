@@ -175,9 +175,10 @@ fn setLimit(limit: *usize, value: i64) error{InvalidArgument}!void {
 }
 
 /// The limits that `zp_row_reader_set_limits` asks for.
-pub fn rowLimits(max_page_size: i64, max_decoded_size: i64, max_row_values: i64) error{InvalidArgument}!parquet_reader.AllocationLimits {
+pub fn rowLimits(max_page_size: i64, max_dictionary_size: i64, max_decoded_size: i64, max_row_values: i64) error{InvalidArgument}!parquet_reader.AllocationLimits {
     var limits: parquet_reader.AllocationLimits = .{};
     try setLimit(&limits.max_page_size, max_page_size);
+    try setLimit(&limits.max_dictionary_size, max_dictionary_size);
     try setLimit(&limits.max_decoded_size, max_decoded_size);
     try setLimit(&limits.max_row_values, max_row_values);
     return limits;

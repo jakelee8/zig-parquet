@@ -2269,14 +2269,15 @@ test "page size limit: readColumns and the C stream refuse pages above max_page_
 test "zp_row_reader_set_limits sets each limit of the row reads" {
     const allocator = std.testing.allocator;
     const row_reader = parquet.c_api.row_reader;
-    // One uncompressed page of 8,000 bytes of values.
+    // Per column, a page of 8,000 bytes of values: data in `x`, a dictionary in `y`.
     var writer = try parquet.createBufferDynamic(allocator);
     defer writer.deinit();
-    writer.use_dictionary = false;
-    try writer.addColumn("x", parquet.TypeInfo.int64, .{});
+    try writer.addColumn("x", parquet.TypeInfo.int64, .{ .use_dictionary = false });
+    try writer.addColumn("y", parquet.TypeInfo.int64, .{ .use_dictionary = true });
     try writer.begin();
     for (0..1000) |i| {
         try writer.setInt64(0, @intCast(i));
+        try writer.setInt64(1, @intCast(i));
         try writer.addRow();
     }
     try writer.close();
@@ -2286,15 +2287,15 @@ test "zp_row_reader_set_limits sets each limit of the row reads" {
     var handle: ?*anyopaque = null;
     try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_open_memory(buf.ptr, buf.len, &handle));
     defer row_reader.zp_row_reader_close(handle);
-    for ([_][3]i64{ .{ 4096, 0, 0 }, .{ 0, 4096, 0 }, .{ 0, 0, 999 } }) |limits| {
-        try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_set_limits(handle, limits[0], limits[1], limits[2]));
+    for ([_][4]i64{ .{ 4096, 0, 0, 0 }, .{ 0, 4096, 0, 0 }, .{ 0, 0, 4096, 0 }, .{ 0, 0, 0, 1999 } }) |limits| {
+        try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_set_limits(handle, limits[0], limits[1], limits[2], limits[3]));
         try std.testing.expectEqual(c_err.ZP_ERROR_OUT_OF_MEMORY, row_reader.zp_row_reader_read_row_group(handle, 0));
         // A negative limit changes none.
-        try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, row_reader.zp_row_reader_set_limits(handle, 0, 0, -1));
+        try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, row_reader.zp_row_reader_set_limits(handle, 0, 0, 0, -1));
         try std.testing.expectEqual(c_err.ZP_ERROR_OUT_OF_MEMORY, row_reader.zp_row_reader_read_row_group(handle, 0));
     }
-    for ([_][3]i64{ .{ 0, 0, 0 }, .{ 9000, 1 << 20, 1000 }, @splat(std.math.maxInt(i64)) }) |limits| {
-        try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_set_limits(handle, limits[0], limits[1], limits[2]));
+    for ([_][4]i64{ .{ 0, 0, 0, 0 }, .{ 9000, 9000, 1 << 20, 2000 }, @splat(std.math.maxInt(i64)) }) |limits| {
+        try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_set_limits(handle, limits[0], limits[1], limits[2], limits[3]));
         try std.testing.expectEqual(c_err.ZP_OK, row_reader.zp_row_reader_read_row_group(handle, 0));
     }
 }
