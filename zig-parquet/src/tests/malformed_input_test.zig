@@ -509,26 +509,46 @@ test "an uncompressed page above max_page_size is refused" {
     try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, chunkMeta(.byte_array, 1000, page.len, &path), byte_column, .{ .limits = .{ .max_page_size = 2000 } }));
 }
 
+test "a V2 page header is read as it was written" {
+    var min = "a".*;
+    for ([_]bool{ true, false }) |is_compressed| {
+        const written: format.PageHeader = .{
+            .type_ = .data_page_v2,
+            .uncompressed_page_size = 100,
+            .compressed_page_size = 90,
+            .crc = -5,
+            .data_page_header_v2 = .{
+                .num_values = 7,
+                .num_nulls = 2,
+                .num_rows = 3,
+                .encoding = .rle_dictionary,
+                .definition_levels_byte_length = 11,
+                .repetition_levels_byte_length = 12,
+                .is_compressed = is_compressed,
+                .statistics = .{ .min_value = &min },
+            },
+        };
+        var writer = thrift.CompactWriter.init(testing.allocator);
+        defer writer.deinit();
+        try written.serialize(&writer);
+        var reader = thrift.CompactReader.init(writer.getWritten());
+        var read = try format.PageHeader.parse(testing.allocator, &reader);
+        defer read.deinit(testing.allocator);
+        try testing.expectEqualDeep(written, read);
+        try testing.expectEqual(writer.getWritten().len, reader.pos);
+    }
+}
+
 test "bytes of a V2 page are not values when its header declares no value bytes" {
     var writer = thrift.CompactWriter.init(testing.allocator);
     defer writer.deinit();
-    // `PageHeader.serialize` writes no V2 header. The page header: type, uncompressed and
-    // compressed size, then the V2 header of one value of a required column, no level bytes,
-    // compressed.
-    for ([_]struct { id: i16, value: i32 }{ .{ .id = 1, .value = 3 }, .{ .id = 2, .value = 0 }, .{ .id = 3, .value = 8 } }) |field| {
-        try writer.writeFieldHeader(field.id, .i32);
-        try writer.writeI32(field.value);
-    }
-    try writer.writeFieldHeader(8, .struct_);
-    const saved = writer.saveFieldId();
-    writer.resetFieldTracking();
-    for ([_]i32{ 1, 0, 1, 0, 0, 0 }, 1..) |value, id| {
-        try writer.writeFieldHeader(@intCast(id), .i32);
-        try writer.writeI32(value);
-    }
-    try writer.writeStructEnd();
-    writer.restoreFieldId(saved);
-    try writer.writeStructEnd();
+    const header: format.PageHeader = .{
+        .type_ = .data_page_v2,
+        .uncompressed_page_size = 0,
+        .compressed_page_size = 8,
+        .data_page_header_v2 = .{ .num_values = 1, .num_rows = 1 },
+    };
+    try header.serialize(&writer);
     const page = try std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), "8 bytes." });
     defer testing.allocator.free(page);
     var path = [_][]const u8{"i"};

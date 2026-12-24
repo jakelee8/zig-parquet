@@ -122,6 +122,33 @@ pub const DataPageHeaderV2 = struct {
         reader.last_field_id = saved_field_id;
         return header;
     }
+
+    /// Serialize to Thrift Compact Protocol
+    pub fn serialize(self: *const Self, writer: *thrift.CompactWriter) !void {
+        const saved = writer.saveFieldId();
+        writer.resetFieldTracking();
+
+        const fields = [_]i32{
+            self.num_values,
+            self.num_nulls,
+            self.num_rows,
+            @intFromEnum(self.encoding),
+            self.definition_levels_byte_length,
+            self.repetition_levels_byte_length,
+        };
+        for (fields, 1..) |value, id| {
+            try writer.writeFieldHeader(@intCast(id), .i32); // 1 to 6
+            try writer.writeI32(value);
+        }
+        try writer.writeBoolField(7, self.is_compressed);
+        if (self.statistics) |*stats| {
+            try writer.writeFieldHeader(8, .struct_);
+            try stats.serialize(writer);
+        }
+
+        try writer.writeStructEnd();
+        writer.restoreFieldId(saved);
+    }
 };
 
 /// Dictionary page header
@@ -245,6 +272,11 @@ pub const PageHeader = struct {
 
         if (self.dictionary_page_header) |*dph| {
             try writer.writeFieldHeader(7, .struct_);
+            try dph.serialize(writer);
+        }
+
+        if (self.data_page_header_v2) |*dph| {
+            try writer.writeFieldHeader(8, .struct_);
             try dph.serialize(writer);
         }
 
