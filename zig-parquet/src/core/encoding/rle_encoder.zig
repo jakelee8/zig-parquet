@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const safe = @import("../safe.zig");
+const computeBitWidth = @import("../format/schema_utils.zig").computeBitWidth;
 
 /// Encode values using RLE/bit-packed hybrid encoding
 /// For simplicity, we primarily use RLE runs since definition levels often repeat.
@@ -188,13 +189,6 @@ pub fn encodeLevelsWithLength(allocator: std.mem.Allocator, levels: []const u32,
     @memcpy(result[4..], encoded);
 
     return result;
-}
-
-/// Compute the bit width needed to encode values up to max_level
-fn computeBitWidth(max_level: u8) u5 {
-    if (max_level == 0) return 0;
-    // log2_int(max_level) for max_level=255 is 7. +1 is 8. Safely fits in u5.
-    return safe.castTo(u5, std.math.log2_int(u8, max_level) + 1) catch unreachable; // max_level is u8, so log2 + 1 <= 8, fits u5
 }
 
 /// Encode definition levels with a 4-byte length prefix (for V1 data pages)
@@ -394,13 +388,4 @@ test "encode booleans with runs" {
     for (10..20) |i| {
         try std.testing.expectEqual(@as(u32, 0), decoded[i]);
     }
-}
-
-test "computeBitWidth" {
-    try std.testing.expectEqual(@as(u5, 0), computeBitWidth(0));
-    try std.testing.expectEqual(@as(u5, 1), computeBitWidth(1));
-    try std.testing.expectEqual(@as(u5, 2), computeBitWidth(2));
-    try std.testing.expectEqual(@as(u5, 2), computeBitWidth(3));
-    try std.testing.expectEqual(@as(u5, 3), computeBitWidth(4));
-    try std.testing.expectEqual(@as(u5, 3), computeBitWidth(7));
 }

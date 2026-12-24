@@ -32,10 +32,7 @@ pub const ColumnInfo = struct {
 
 /// Compute the bit width needed to encode values up to max_level
 pub fn computeBitWidth(max_level: u8) u5 {
-    if (max_level == 0) return 0;
-    // Number of bits needed = floor(log2(max_level)) + 1
-    // log2_int(max_level) for max_level=255 is 7. +1 is 8. Safely fits in u5.
-    return safe.castTo(u5, std.math.log2_int(u8, max_level) + 1) catch unreachable; // max_level is u8, so log2 + 1 <= 8, fits u5
+    return @as(u5, 8) - @clz(max_level);
 }
 
 /// Get information about a leaf column by its index.
@@ -255,6 +252,9 @@ test "computeBitWidth" {
     try std.testing.expectEqual(@as(u5, 3), computeBitWidth(7));
     try std.testing.expectEqual(@as(u5, 4), computeBitWidth(8));
     try std.testing.expectEqual(@as(u5, 4), computeBitWidth(15));
+    try std.testing.expectEqual(@as(u5, 7), computeBitWidth(127));
+    try std.testing.expectEqual(@as(u5, 8), computeBitWidth(128));
+    try std.testing.expectEqual(@as(u5, 8), computeBitWidth(255));
 }
 
 test "flat schema with required column" {

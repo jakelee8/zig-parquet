@@ -4,10 +4,6 @@
 //! chunk is written, then produces `OffsetIndex` + `ColumnIndex` at row-group
 //! flush time.
 //!
-//! In the current first cut the single-data-page writer path produces exactly
-//! one entry per chunk. Multi-page support is just "append more entries" —
-//! nothing else changes at this layer.
-//!
 //! A column chunk gets no `ColumnIndex` when its type has no order, or a page of it has
 //! values but no bounds. `OffsetIndex` is always emitted.
 
@@ -195,7 +191,6 @@ pub const PageIndexBuilder = struct {
         if (descending) return .descending;
         return .unordered;
     }
-
 };
 
 // =============================================================================

@@ -422,6 +422,10 @@ test "a column whose write failed can be written again" {
     for (rows, [_][]const u8{ "xxxx", "yyyy", "zzzz" }) |row, want| {
         try testing.expectEqualStrings(want, row.getColumn(0).?.asBytes().?);
     }
+    // The row group starts at its first page, after the pages of the failed write.
+    const row_group = reader.metadata.row_groups[0];
+    try testing.expectEqual(row_group.columns[0].file_offset, row_group.file_offset.?);
+    try testing.expect(row_group.file_offset.? > 4);
 }
 
 test "a column with a refused row count can be written again" {

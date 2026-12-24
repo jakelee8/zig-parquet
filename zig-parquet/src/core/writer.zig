@@ -659,7 +659,11 @@ pub const Writer = struct {
     /// Writes the footer of the one row group of `chunks`, its length and the closing magic.
     fn writeFooter(self: *Self, chunks: []format.ColumnChunk) WriterError!void {
         var total_byte_size: i64 = 0;
+        // The first page of the row group. Columns are written in any order, and a failed write
+        // leaves unused bytes.
+        var file_offset = self.target_writer.position;
         for (chunks) |chunk| {
+            file_offset = @min(file_offset, chunk.file_offset);
             if (chunk.meta_data) |md| {
                 total_byte_size = std.math.add(i64, total_byte_size, md.total_compressed_size) catch return error.IntegerOverflow;
             }
@@ -670,7 +674,7 @@ pub const Writer = struct {
             .total_byte_size = total_byte_size,
             .num_rows = self.num_rows orelse 0,
             .sorting_columns = self.sorting_columns,
-            .file_offset = 4, // After PAR1
+            .file_offset = file_offset,
             .total_compressed_size = total_byte_size,
             .ordinal = 0,
         };

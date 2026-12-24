@@ -18,7 +18,8 @@ const LeafEntries = values_writer.LeafEntries;
 const max_nesting_depth: u32 = 64;
 
 /// Whether the writers accept the schema: at most 64 levels of lists, maps, structs and
-/// optional nodes, and a length from 1 to `maxInt(i32)` for each fixed-length leaf.
+/// optional nodes, at least one field in each struct, and a length from 1 to `maxInt(i32)`
+/// for each fixed-length leaf.
 pub fn schemaSupported(node: *const SchemaNode) bool {
     return schemaSupportedFrom(node, 0);
 }
@@ -28,7 +29,7 @@ fn schemaSupportedFrom(node: *const SchemaNode, depth: u32) bool {
     return switch (node.*) {
         .optional, .list => |child| schemaSupportedFrom(child, depth + 1),
         .map => |m| schemaSupportedFrom(m.key, depth + 1) and schemaSupportedFrom(m.value, depth + 1),
-        .struct_ => |s| for (s.fields) |f| {
+        .struct_ => |s| s.fields.len > 0 and for (s.fields) |f| {
             if (!schemaSupportedFrom(f.node, depth + 1)) break false;
         } else true,
         .fixed_len_byte_array => |f| f.len >= 1 and f.len <= std.math.maxInt(i32),

@@ -475,6 +475,7 @@ pub const DynamicWriter = struct {
             .dictionary_size_limit = cp.dictionary_size_limit orelse self.dictionary_size_limit,
             .dictionary_cardinality_threshold = self.dictionary_cardinality_threshold,
             .write_page_checksum = self.write_page_checksum,
+            .codec = column.codec,
         };
 
         if (self.path_properties.get(path)) |pp| {
@@ -482,6 +483,7 @@ pub const DynamicWriter = struct {
             if (pp.use_dictionary) |d| opts.use_dictionary = d;
             if (pp.dictionary_size_limit) |l| opts.dictionary_size_limit = l;
             if (pp.max_page_size) |s| opts.max_page_size = s;
+            if (pp.compression) |c| opts.codec = c;
         }
 
         return opts;
@@ -877,7 +879,7 @@ pub const DynamicWriter = struct {
                 const path = leaf.path;
                 const items = values.items;
                 const n = items.len;
-                const codec = column.codec;
+                const codec = opts.codec;
                 const is_optional = !column.required;
                 break :blk switch (column.type_) {
                     .bool_ => flushColumnBool(allocator, writer, path, items, n, offset, codec, is_optional, opts, builder, bounds),
@@ -895,7 +897,6 @@ pub const DynamicWriter = struct {
             },
             .nested => |*split| blk: {
                 const entries = &split.leaves[index];
-                const codec = if (self.path_properties.get(column.paths[index])) |pp| pp.compression orelse column.codec else column.codec;
                 break :blk switch (entries.entries) {
                     inline else => |_, kind| nested: {
                         const committed = entries.committed(kind);
@@ -907,7 +908,7 @@ pub const DynamicWriter = struct {
                             committed.values,
                             .{ .def = committed.def, .rep = committed.rep, .max_def = entries.max_def, .max_rep = leaf.info.max_rep_level },
                             offset,
-                            codec,
+                            opts.codec,
                             bounds,
                             .{
                                 .use_dictionary = opts.use_dictionary,
@@ -937,6 +938,7 @@ pub const DynamicWriter = struct {
         dictionary_size_limit: ?usize = 1_048_576,
         dictionary_cardinality_threshold: ?f32 = null,
         write_page_checksum: bool = true,
+        codec: format.CompressionCodec,
     };
 
     fn mapFlushError(e: anyerror) DynamicWriterError {

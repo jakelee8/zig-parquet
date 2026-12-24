@@ -69,7 +69,7 @@ fn countWrite(ptr: *anyopaque, data: []const u8) parquet.WriteError!void {
 
 fn closeTarget(_: *anyopaque) parquet.WriteError!void {}
 
-const Wrapper = enum { list, struct_, optional };
+const Wrapper = enum { list, struct_, optional, map };
 
 /// `levels` nodes of one kind around an INT32 leaf.
 fn wrap(arena: std.mem.Allocator, kind: Wrapper, levels: usize) !*const SchemaNode {
@@ -80,6 +80,7 @@ fn wrap(arena: std.mem.Allocator, kind: Wrapper, levels: usize) !*const SchemaNo
         const outer = try arena.create(SchemaNode);
         outer.* = switch (kind) {
             .list => .{ .list = node },
+            .map => .{ .map = .{ .key = leaf, .value = node } },
             .optional => .{ .optional = node },
             .struct_ => .{ .struct_ = .{ .fields = try arena.dupe(SchemaNode.Field, &.{.{ .name = "f", .node = node }}) } },
         };
@@ -124,6 +125,46 @@ test "the typed writer refuses a column without a shape" {
     try expectRefused(.{ .name = "s", .type_ = .int32, .is_struct = true });
     try expectRefused(.{ .name = "s", .type_ = .int32, .is_struct = true, .struct_fields = &.{} });
     try expectRefused(.{ .name = "m", .type_ = .int32, .is_map = true });
+
+    // A struct node without fields, as a column and as a field.
+    const empty: SchemaNode = .{ .struct_ = .{ .fields = &.{} } };
+    const holder: SchemaNode = .{ .struct_ = .{ .fields = &.{.{ .name = "e", .node = &empty }} } };
+    for ([_]*const SchemaNode{ &empty, &holder }) |node| {
+        try expectRefused(ColumnDef.fromNode("s", node));
+        var dynamic = try parquet.createBufferDynamic(testing.allocator);
+        defer dynamic.deinit();
+        try testing.expectError(error.InvalidArgument, dynamic.addColumnNested("s", node, .{}));
+    }
+}
+
+test "64 maps in each other's values are written and read back" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var value: Value = .{ .int32_val = 7 };
+    for (0..64) |_| {
+        const entry = try a.alloc(Value.MapEntryValue, 1);
+        entry[0] = .{ .key = .{ .int32_val = 1 }, .value = value };
+        value = .{ .map_val = entry };
+    }
+
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    try writer.addColumnNested("m", try wrap(a, .map, 64), .{});
+    try writer.begin();
+    try writer.setValue(0, value);
+    try writer.addRow();
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(rows);
+    var read = rows[0].getColumn(0).?;
+    for (0..64) |_| read = read.map_val[0].value;
+    try testing.expectEqual(7, read.asInt32().?);
 }
 
 test "an optional node inside an optional node adds no level" {
