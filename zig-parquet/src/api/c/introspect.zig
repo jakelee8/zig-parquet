@@ -3,7 +3,6 @@
 //! exports with callconv(.c); WASM surfaces re-export with their
 //! own signatures.
 
-const std = @import("std");
 const compress = @import("../../core/compress/mod.zig");
 const CompressionCodec = @import("../../core/format.zig").CompressionCodec;
 
