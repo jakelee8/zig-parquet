@@ -6,7 +6,6 @@ const testing = std.testing;
 const io = std.testing.io;
 
 const test_file_basic = "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet";
-const test_file_multi_rg = "../test-files-arrow/structure/multiple_row_groups.parquet";
 
 const parquet = @import("parquet");
 const helpers = @import("helpers.zig");
@@ -139,6 +138,9 @@ test "pq head and cat print rows across row groups, and cat has a value limit" {
         \\(4 of 6 rows shown)
         \\
     , head);
+    try expectPrints(&.{ "head", path }, 0, &.{"(5 of 6 rows shown)"});
+    try expectPrints(&.{ "head", path, "-n", "1000" }, 0, &.{"| 50 | 51 |"});
+    try expectPrints(&.{ "stats", path }, 0, &.{ "Row Groups: 2\n", "[ 0] 3 rows, ", "[ 1] 3 rows, " });
 
     // A table holds the 42 values of the file, JSON the 21 of a row group.
     const cases = [_]struct { args: []const []const u8, code: u8 }{
@@ -333,18 +335,12 @@ test "pq names the leaf columns of a nested file by their dotted paths" {
     const path = try writeTemp("nested_names.parquet", bytes);
     defer allocator.free(path);
 
-    const names = [_][]const u8{ "s.x", "s.y", "l.list.element", "m.key_value.key", "m.key_value.value", "x", "u" };
     try expectPrints(&.{ "schema", path }, 0, &.{ "├── s.x: INT64", "├── l.list.element: INT32", "├── m.key_value.value: INT32", "└── u: INT64" });
     try expectPrints(&.{ "stats", path }, 0, &.{ "] s.x (INT64)", "] s.y (BYTE_ARRAY)", "] l.list.element (INT32)", "] m.key_value.key (INT32)", "] x (INT64): min=500", "] u (INT64)" });
     try expectPrints(&.{ "rowgroups", path }, 0, &.{ "] s.x (INT64", "] l.list.element (INT32", "] m.key_value.value (INT32", "] u (INT64" });
     try expectPrints(&.{ "page-index", path }, 0, &.{ "(s.x)", "(l.list.element)", "(m.key_value.key)", "(u)" });
-    for (names) |name| {
-        var buf: [64]u8 = undefined;
-        const size_line = try std.fmt.bufPrint(&buf, "\n    {s}: ", .{name});
-        try expectPrints(&.{ "size", path }, 0, &.{size_line});
-        const summary_line = try std.fmt.bufPrint(&buf, "{s}: INT", .{name});
-        if (!std.mem.eql(u8, name, "s.y")) try expectPrints(&.{ "column", path }, 0, &.{summary_line});
-    }
+    try expectPrints(&.{ "size", path }, 0, &.{ "\n    s.x: ", "\n    s.y: ", "\n    l.list.element: ", "\n    m.key_value.key: ", "\n    m.key_value.value: ", "\n    x: ", "\n    u: " });
+    try expectPrints(&.{ "column", path }, 0, &.{ "s.x: INT", "l.list.element: INT", "m.key_value.key: INT", "m.key_value.value: INT", "x: INT", "u: INT" });
 }
 
 test "pqi column selects a leaf by its dotted path or by a name that only one has" {
@@ -584,305 +580,44 @@ fn runPq(allocator: std.mem.Allocator, args: []const []const u8) !std.process.Ru
     return std.process.run(allocator, io, .{ .argv = argv.items });
 }
 
-// ============================================================================
-// Help tests
-// ============================================================================
-
-test "pq --help shows usage" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{"--help"});
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "pqi - Parquet file inspection tool"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "schema <file>"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "head <file>"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "cat <file>"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "stats <file>"));
-}
-
-test "pq -h shows usage" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{"-h"});
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Usage:"));
-}
-
-// ============================================================================
-// Schema command tests
-// ============================================================================
-
-test "pq schema shows column tree" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{ "schema", test_file_basic });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-
-    // Check for expected schema elements
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "8 columns"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "bool_col: BOOLEAN"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "int32_col: INT32"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "int64_col: INT64"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "float_col: FLOAT"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "double_col: DOUBLE"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "string_col: BYTE_ARRAY"));
-
-    // Check tree formatting
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "├──") or std.mem.containsAtLeast(u8, result.stdout, 1, "└──"));
-}
-
-test "pq schema shows fixed length info" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{ "schema", test_file_basic });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-
-    // Should show fixed_len_byte_array with length
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "FIXED_LEN_BYTE_ARRAY"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "[len=16]"));
-}
-
-test "pq schema errors on missing file" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{ "schema", "nonexistent.parquet" });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expect(result.term.exited != 0);
-    try testing.expect(std.mem.containsAtLeast(u8, result.stderr, 1, "Error"));
-}
-
-// ============================================================================
-// Stats command tests
-// ============================================================================
-
-test "pq stats shows file metadata" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{ "stats", test_file_basic });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-
-    // Check for expected stats
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "File:"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Size:"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Rows: 5"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Row Groups: 1"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Columns: 8"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Compression:"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Created by:"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Format version:"));
-}
-
-test "pq stats shows multiple row groups" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{ "stats", test_file_multi_rg });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-
-    // Check for row group details
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Row Groups: 10"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "Row Groups:"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "[ 0]"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "rows"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "bytes"));
-}
-
-// ============================================================================
-// Head command tests
-// ============================================================================
-
-test "pq head shows default 5 rows" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{ "head", test_file_basic });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-
-    // Check for table structure
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "|"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "bool_col"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "int32_col"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "---")); // separator
-
-    // Should show actual data
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "true") or std.mem.containsAtLeast(u8, result.stdout, 1, "false"));
-}
-
-test "pq head -n limits rows" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{ "head", test_file_basic, "-n", "2" });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-
-    // Count data rows (lines after header separator)
-    var line_count: usize = 0;
-    var found_separator = false;
-    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.containsAtLeast(u8, line, 1, "---")) {
-            found_separator = true;
-            continue;
-        }
-        if (found_separator and line.len > 0 and line[0] == '|') {
-            line_count += 1;
-        }
+test "pqi shows its usage, and rejects a command line that it cannot run" {
+    for ([_][]const u8{ "--help", "-h" }) |flag| {
+        try expectPrints(&.{flag}, 0, &.{ "pqi - Parquet file inspection tool", "Usage:", "schema <file>" });
     }
-
-    try testing.expectEqual(@as(usize, 2), line_count);
+    try expectPrints(&.{}, 1, &.{"Usage:"});
+    try expectFails(&.{"unknown"}, "Unknown command: unknown");
+    try expectFails(&.{"schema"}, "Error: schema command requires a file path");
+    try expectFails(&.{ "schema", "nonexistent.parquet" }, "Error: Cannot open file 'nonexistent.parquet'");
 }
 
-test "pq head handles large -n gracefully" {
-    const allocator = testing.allocator;
-
-    // Request more rows than exist
-    const result = try runPq(allocator, &.{ "head", test_file_basic, "-n", "1000" });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-
-    // Should show all 5 rows without error
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "bool_col"));
+test "pq schema, stats and head describe a file of the primitive types" {
+    try expectPrints(&.{ "schema", test_file_basic }, 0, &.{
+        "(8 columns)",           "bool_col: BOOLEAN", "int32_col: INT32",  "int64_col: INT64",
+        "float_col: FLOAT",      "double_col: DOUBLE", "string_col: BYTE_ARRAY",
+        "FIXED_LEN_BYTE_ARRAY", "[len=16]",
+    });
+    try expectPrints(&.{ "stats", test_file_basic }, 0, &.{
+        "File: ",       "Size: ",       "Rows: 5\n",   "Row Groups: 1\n",
+        "Columns: 8\n", "Compression: ", "Created by: ", "Format version: ",
+    });
+    try expectPrints(&.{ "head", test_file_basic }, 0, &.{ "| bool_col ", "|---", "| true ", "| false ", "| null " });
 }
 
-// ============================================================================
-// Cat command tests
-// ============================================================================
-
-test "pq cat outputs table format by default" {
+test "pq cat --json prints one object per row" {
     const allocator = testing.allocator;
+    const out = try expectExit(&.{ "cat", test_file_basic, "--json" }, 0);
+    defer allocator.free(out);
 
-    const result = try runPq(allocator, &.{ "cat", test_file_basic });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-
-    // Check for table structure
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "|"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "---"));
-}
-
-test "pq cat --json outputs NDJSON" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{ "cat", test_file_basic, "--json" });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expectEqual(@as(u8, 0), result.term.exited);
-
-    // Check for JSON structure
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "{"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "}"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "\"bool_col\":"));
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "\"int32_col\":"));
-
-    // Should NOT have table elements
-    try testing.expect(!std.mem.containsAtLeast(u8, result.stdout, 1, "---"));
-
-    // Each line should be valid JSON (ends with })
-    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
-    var json_count: usize = 0;
-    while (lines.next()) |line| {
-        if (line.len > 0 and line[0] == '{') {
-            try testing.expect(line[line.len - 1] == '}');
-            json_count += 1;
-        }
+    var lines = std.mem.tokenizeScalar(u8, out, '\n');
+    var rows: usize = 0;
+    while (lines.next()) |line| : (rows += 1) {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value == .object);
     }
-    try testing.expectEqual(@as(usize, 5), json_count); // 5 rows
-}
-
-test "pq cat --json has correct boolean values" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{ "cat", test_file_basic, "--json" });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-
-    // JSON booleans should be lowercase without quotes
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, "\"bool_col\":true") or
-        std.mem.containsAtLeast(u8, result.stdout, 1, "\"bool_col\":false"));
-
-    // Should have null values for nullable fields
-    try testing.expect(std.mem.containsAtLeast(u8, result.stdout, 1, ":null"));
-}
-
-// ============================================================================
-// Error handling tests
-// ============================================================================
-
-test "pq with no args shows usage" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{});
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expect(result.term.exited != 0);
-}
-
-test "pq with unknown command shows error" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{"unknown"});
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expect(result.term.exited != 0);
-    try testing.expect(std.mem.containsAtLeast(u8, result.stderr, 1, "Unknown command"));
-}
-
-test "pq schema without file shows error" {
-    const allocator = testing.allocator;
-
-    const result = try runPq(allocator, &.{"schema"});
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-
-    try testing.expect(result.term == .exited);
-    try testing.expect(result.term.exited != 0);
-    try testing.expect(std.mem.containsAtLeast(u8, result.stderr, 1, "Error"));
+    try testing.expectEqual(5, rows);
+    try testing.expect(std.mem.find(u8, out, "\"bool_col\":true") != null);
+    try testing.expect(std.mem.find(u8, out, ":null") != null);
 }
 
 test "pqi cat does not pad every row to a long column name" {

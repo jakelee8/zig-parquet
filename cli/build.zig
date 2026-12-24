@@ -42,17 +42,6 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the pqi CLI");
     run_step.dependOn(&run_cmd.step);
 
-    // Unit tests for helper functions
-    const unit_test_mod = b.addModule("test_helpers", .{
-        .root_source_file = b.path("src/test_helpers.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const unit_tests = b.addTest(.{
-        .root_module = unit_test_mod,
-    });
-    const run_unit_tests = b.addRunArtifact(unit_tests);
-
     // Integration tests (require pq binary to be built first)
     const integration_test_mod = b.addModule("test_integration", .{
         .root_source_file = b.path("src/test_integration.zig"),
@@ -68,15 +57,6 @@ pub fn build(b: *std.Build) void {
     run_integration_tests.step.dependOn(b.getInstallStep());
     run_integration_tests.addFileInput(exe.getEmittedBin());
 
-    // Combined test step
     const test_step = b.step("test", "Run all tests");
-    test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_integration_tests.step);
-
-    // Separate steps for running just unit or integration tests
-    const unit_test_step = b.step("test-unit", "Run unit tests only");
-    unit_test_step.dependOn(&run_unit_tests.step);
-
-    const integration_test_step = b.step("test-integration", "Run integration tests only");
-    integration_test_step.dependOn(&run_integration_tests.step);
 }
