@@ -6,13 +6,7 @@
 const std = @import("std");
 const safe = @import("safe.zig");
 const parquet_format = @import("format.zig");
-
-/// Multiply two i64 values, saturating to maxInt/minInt on overflow instead of panicking.
-fn saturatingMul(a: i64, b: i64) i64 {
-    return std.math.mul(i64, a, b) catch {
-        return if ((a > 0) == (b > 0)) std.math.maxInt(i64) else std.math.minInt(i64);
-    };
-}
+const writeFloat = @import("value.zig").writeFloat;
 
 // ============================================================================
 // Logical Type Wrappers
@@ -22,6 +16,20 @@ fn saturatingMul(a: i64, b: i64) i64 {
 
 /// Re-export TimeUnit for convenience
 pub const TimeUnit = parquet_format.TimeUnit;
+
+fn unitsPerSecond(comptime unit: TimeUnit) i64 {
+    return switch (unit) {
+        .millis => 1_000,
+        .micros => 1_000_000,
+        .nanos => 1_000_000_000,
+    };
+}
+
+/// `value`, counted in `from` units per second, in `to` units per second: saturating towards a
+/// finer unit, truncating towards a coarser one.
+fn rescale(value: i64, comptime from: i64, comptime to: i64) i64 {
+    return if (to >= from) value *| @divExact(to, from) else @divTrunc(value, @divExact(from, to));
+}
 
 /// Parameterized Timestamp type
 /// Matches parquet-go: Timestamp(unit) and Arrow: TimestampType(unit)
@@ -50,38 +58,22 @@ pub fn Timestamp(comptime unit: TimeUnit) type {
 
         /// Create a timestamp from nanoseconds since Unix epoch
         pub fn fromNanos(nanos: i64) Self {
-            return .{ .value = switch (unit) {
-                .nanos => nanos,
-                .micros => @divTrunc(nanos, 1000),
-                .millis => @divTrunc(nanos, 1_000_000),
-            } };
+            return .{ .value = rescale(nanos, unitsPerSecond(.nanos), unitsPerSecond(unit)) };
         }
 
         /// Create a timestamp from microseconds since Unix epoch
         pub fn fromMicros(micros: i64) Self {
-            return .{ .value = switch (unit) {
-                .nanos => saturatingMul(micros, 1000),
-                .micros => micros,
-                .millis => @divTrunc(micros, 1000),
-            } };
+            return .{ .value = rescale(micros, unitsPerSecond(.micros), unitsPerSecond(unit)) };
         }
 
         /// Create a timestamp from milliseconds since Unix epoch
         pub fn fromMillis(millis: i64) Self {
-            return .{ .value = switch (unit) {
-                .nanos => saturatingMul(millis, 1_000_000),
-                .micros => saturatingMul(millis, 1000),
-                .millis => millis,
-            } };
+            return .{ .value = rescale(millis, unitsPerSecond(.millis), unitsPerSecond(unit)) };
         }
 
         /// Create a timestamp from seconds since Unix epoch
         pub fn fromSeconds(secs: i64) Self {
-            return .{ .value = switch (unit) {
-                .nanos => saturatingMul(secs, 1_000_000_000),
-                .micros => saturatingMul(secs, 1_000_000),
-                .millis => saturatingMul(secs, 1000),
-            } };
+            return .{ .value = rescale(secs, 1, unitsPerSecond(unit)) };
         }
     };
 }
@@ -179,29 +171,17 @@ pub fn Time(comptime unit: TimeUnit) type {
 
         /// Create a time from nanoseconds since midnight
         pub fn fromNanos(nanos: i64) Self {
-            return .{ .value = switch (unit) {
-                .nanos => nanos,
-                .micros => @divTrunc(nanos, 1000),
-                .millis => @divTrunc(nanos, 1_000_000),
-            } };
+            return .{ .value = rescale(nanos, unitsPerSecond(.nanos), unitsPerSecond(unit)) };
         }
 
         /// Create a time from microseconds since midnight
         pub fn fromMicros(micros: i64) Self {
-            return .{ .value = switch (unit) {
-                .nanos => saturatingMul(micros, 1000),
-                .micros => micros,
-                .millis => @divTrunc(micros, 1000),
-            } };
+            return .{ .value = rescale(micros, unitsPerSecond(.micros), unitsPerSecond(unit)) };
         }
 
         /// Create a time from milliseconds since midnight
         pub fn fromMillis(millis: i64) Self {
-            return .{ .value = switch (unit) {
-                .nanos => saturatingMul(millis, 1_000_000),
-                .micros => saturatingMul(millis, 1000),
-                .millis => millis,
-            } };
+            return .{ .value = rescale(millis, unitsPerSecond(.millis), unitsPerSecond(unit)) };
         }
 
         /// Create a time from hours, minutes, seconds, and sub-second component
@@ -209,11 +189,7 @@ pub fn Time(comptime unit: TimeUnit) type {
             const base: i64 = @as(i64, hours) * 3_600 +
                 @as(i64, minutes) * 60 +
                 @as(i64, seconds);
-            return .{ .value = switch (unit) {
-                .nanos => saturatingMul(base, 1_000_000_000) +| @as(i64, subsec),
-                .micros => saturatingMul(base, 1_000_000) +| @as(i64, subsec),
-                .millis => saturatingMul(base, 1_000) +| @as(i64, subsec),
-            } };
+            return .{ .value = base *| unitsPerSecond(unit) +| @as(i64, subsec) };
         }
     };
 }
@@ -252,10 +228,7 @@ pub const Int96 = struct {
         };
 
         // Convert day_nanos to i64, saturating if too large
-        const day_nanos_i64: i64 = if (day_nanos > @as(u64, max_i64))
-            max_i64
-        else
-            safe.castTo(i64, day_nanos) catch unreachable; // day_nanos <= max_i64 from check above
+        const day_nanos_i64 = std.math.cast(i64, day_nanos) orelse max_i64;
 
         // Combine with saturating add (day_nanos_i64 >= 0, so only positive overflow is possible,
         // but use direction-aware saturation for robustness)
@@ -268,19 +241,9 @@ pub const Int96 = struct {
     pub fn fromNanos(nanos: i64) Int96 {
         var result: Int96 = undefined;
 
-        // Handle negative timestamps (before Unix epoch)
-        var days: i64 = undefined;
-        var day_nanos: u64 = undefined;
-
-        if (nanos >= 0) {
-            days = @divFloor(nanos, nanos_per_day);
-            day_nanos = safe.castTo(u64, @mod(nanos, nanos_per_day)) catch unreachable; // @mod result is non-negative and < nanos_per_day
-        } else {
-            // For negative values, we need floor division
-            days = @divFloor(nanos, nanos_per_day);
-            const remainder = @mod(nanos, nanos_per_day);
-            day_nanos = safe.castTo(u64, remainder) catch unreachable; // @mod result is non-negative and < nanos_per_day
-        }
+        // Floor division, so that the time within the day is not negative before the epoch.
+        const days = @divFloor(nanos, nanos_per_day);
+        const day_nanos = safe.castTo(u64, @mod(nanos, nanos_per_day)) catch unreachable; // @mod result is non-negative and < nanos_per_day
 
         // Convert days since epoch to Julian day, saturating for out-of-range timestamps
         const julian_day: i32 = std.math.cast(i32, days + julian_epoch) orelse
@@ -317,17 +280,17 @@ pub const TimestampInt96 = struct {
 
     /// Create from microseconds since Unix epoch
     pub fn fromMicros(micros: i64) TimestampInt96 {
-        return .{ .value = saturatingMul(micros, 1000) };
+        return .{ .value = micros *| 1000 };
     }
 
     /// Create from milliseconds since Unix epoch
     pub fn fromMillis(millis: i64) TimestampInt96 {
-        return .{ .value = saturatingMul(millis, 1_000_000) };
+        return .{ .value = millis *| 1_000_000 };
     }
 
     /// Create from seconds since Unix epoch
     pub fn fromSeconds(secs: i64) TimestampInt96 {
-        return .{ .value = saturatingMul(secs, 1_000_000_000) };
+        return .{ .value = secs *| 1_000_000_000 };
     }
 
     /// Convert to Int96 format for encoding
@@ -364,19 +327,13 @@ pub const DecimalValue = struct {
         if (raw_bytes.len > 16) return error.InvalidDecimalLength;
 
         var result = DecimalValue{
-            .bytes = @splat(0),
+            .bytes = undefined,
             .byte_len = safe.castTo(u8, raw_bytes.len) catch unreachable, // checked <= 16 above
             .precision = precision,
             .scale = scale,
         };
 
-        // Copy bytes to the end of the array (right-aligned)
-        const start = 16 - raw_bytes.len;
-        // Sign-extend if negative (first bit is 1)
-        if (raw_bytes.len > 0 and (raw_bytes[0] & 0x80) != 0) {
-            @memset(&result.bytes, 0xFF);
-        }
-        @memcpy(result.bytes[start..][0..raw_bytes.len], raw_bytes);
+        signExtend(&result.bytes, raw_bytes);
 
         return result;
     }
@@ -403,32 +360,36 @@ pub const DecimalValue = struct {
     }
 };
 
-/// Minimum FLBA byte length for a given decimal precision (Parquet spec).
-/// Formula: ceil((precision * log2(10) + 1) / 8)
+/// Minimum FIXED_LEN_BYTE_ARRAY length of precisions 1 to 38 (Parquet spec):
+/// ceil((precision * log2(10) + 1) / 8)
+const decimal_byte_lengths = [38]u8{
+    1, 1, 2, 2, 3, 3, 4, 4, 4, // P1-P9
+    5, 5, 6, 6, 6, 7, 7, 8, 8, // P10-P18
+    9, 9, 9, 10, 10, 11, 11, 11, 12, 12, // P19-P28
+    13, 13, 13, 14, 14, 15, 15, 16, 16, 16, // P29-P38
+};
+
+/// Minimum FLBA byte length for a given decimal precision.
 pub fn decimalByteLength(comptime precision: comptime_int) comptime_int {
-    const table = [38]comptime_int{
-        1, 1, 2, 2, 3, 3, 4, 4, 4, // P1-P9
-        5, 5, 6, 6, 6, 7, 7, 8, 8, // P10-P18
-        9, 9, 9, 10, 10, 11, 11, 11, 12, 12, // P19-P28
-        13, 13, 13, 14, 14, 15, 15, 16, 16, 16, // P29-P38
-    };
     if (precision < 1 or precision > 38) @compileError("Decimal precision must be 1-38");
-    return table[precision - 1];
+    return decimal_byte_lengths[precision - 1];
 }
 
 /// Runtime version of decimalByteLength for dynamic precision values.
 /// Returns 16 (max FLBA size) for out-of-range precision as a safe fallback;
 /// callers should validate precision before calling if stricter behavior is needed.
 pub fn decimalByteLengthRuntime(precision: i32) usize {
-    const table = [38]usize{
-        1, 1, 2, 2, 3, 3, 4, 4, 4, // P1-P9
-        5, 5, 6, 6, 6, 7, 7, 8, 8, // P10-P18
-        9, 9, 9, 10, 10, 11, 11, 11, 12, 12, // P19-P28
-        13, 13, 13, 14, 14, 15, 15, 16, 16, 16, // P29-P38
-    };
     if (precision < 1 or precision > 38) return 16;
     const idx = safe.castTo(usize, precision - 1) catch unreachable; // precision is 1-38 after guard
-    return table[idx];
+    return decimal_byte_lengths[idx];
+}
+
+/// Right-aligns the big-endian two's complement number `raw` in `out`, which is at least as
+/// long, and extends its sign over the bytes before it.
+fn signExtend(out: []u8, raw: []const u8) void {
+    const start = out.len - raw.len;
+    @memset(out[0..start], if (raw.len > 0 and raw[0] & 0x80 != 0) 0xFF else 0);
+    @memcpy(out[start..], raw);
 }
 
 /// Decimal type whose precision and scale are known at comptime.
@@ -505,18 +466,12 @@ pub fn Decimal(comptime precision: comptime_int, comptime scale: comptime_int) t
         /// Convert to the runtime DecimalValue type
         pub fn toDecimalValue(self: Self) DecimalValue {
             var dv = DecimalValue{
-                .bytes = @splat(0),
+                .bytes = undefined,
                 .byte_len = byte_len,
                 .precision = precision,
                 .scale = scale,
             };
-            // Right-align into the 16-byte buffer
-            const start = 16 - byte_len;
-            // Sign-extend if negative
-            if (self.bytes[0] & 0x80 != 0) {
-                @memset(&dv.bytes, 0xFF);
-            }
-            @memcpy(dv.bytes[start..][0..byte_len], &self.bytes);
+            signExtend(&dv.bytes, &self.bytes);
             return dv;
         }
 
@@ -525,14 +480,7 @@ pub fn Decimal(comptime precision: comptime_int, comptime scale: comptime_int) t
         pub fn fromBytes(raw_bytes: []const u8) error{InvalidDecimalLength}!Self {
             if (raw_bytes.len > byte_len) return error.InvalidDecimalLength;
             var result: Self = .{ .bytes = undefined };
-            // Sign-extend if negative
-            if (raw_bytes.len > 0 and (raw_bytes[0] & 0x80) != 0) {
-                @memset(&result.bytes, 0xFF);
-            } else {
-                @memset(&result.bytes, 0x00);
-            }
-            const start = byte_len - raw_bytes.len;
-            @memcpy(result.bytes[start..][0..raw_bytes.len], raw_bytes);
+            signExtend(&result.bytes, raw_bytes);
             return result;
         }
 
@@ -599,19 +547,19 @@ pub const Interval = struct {
     /// Create an interval from hours (converted to milliseconds).
     /// Saturates to maxInt(u32) on overflow.
     pub fn fromHours(hours: u32) Interval {
-        return .{ .months = 0, .days = 0, .millis = std.math.mul(u32, hours, 3_600_000) catch std.math.maxInt(u32) };
+        return .{ .months = 0, .days = 0, .millis = hours *| 3_600_000 };
     }
 
     /// Create an interval from minutes (converted to milliseconds).
     /// Saturates to maxInt(u32) on overflow.
     pub fn fromMinutes(minutes: u32) Interval {
-        return .{ .months = 0, .days = 0, .millis = std.math.mul(u32, minutes, 60_000) catch std.math.maxInt(u32) };
+        return .{ .months = 0, .days = 0, .millis = minutes *| 60_000 };
     }
 
     /// Create an interval from seconds (converted to milliseconds).
     /// Saturates to maxInt(u32) on overflow.
     pub fn fromSeconds(seconds: u32) Interval {
-        return .{ .months = 0, .days = 0, .millis = std.math.mul(u32, seconds, 1000) catch std.math.maxInt(u32) };
+        return .{ .months = 0, .days = 0, .millis = seconds *| 1000 };
     }
 
     /// Get total milliseconds (excluding months and days, as they have variable length)
@@ -723,17 +671,7 @@ pub fn Optional(comptime T: type) type {
                     if (T == []const u8) {
                         try writer.print("\"{s}\"", .{v});
                     } else if (T == f32 or T == f64) {
-                        if (std.math.isInf(v)) {
-                            if (v < 0) {
-                                try writer.writeAll("-inf");
-                            } else {
-                                try writer.writeAll("inf");
-                            }
-                        } else if (std.math.isNan(v)) {
-                            try writer.writeAll("nan");
-                        } else {
-                            try writer.print("{d}", .{v});
-                        }
+                        try writeFloat(v, writer);
                     } else {
                         try writer.print("{any}", .{v});
                     }

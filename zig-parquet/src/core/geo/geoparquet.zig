@@ -49,67 +49,33 @@ pub fn generateMetadata(
     columns: []const GeoColumnInfo,
     primary_column: ?[]const u8,
 ) ![]u8 {
-    // Build column metadata map
+    // Holds what the JSON is made from.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
     var col_map: std.StringArrayHashMapUnmanaged(ColumnMetadata) = .empty;
-    defer col_map.deinit(allocator);
-
-    // Temporary storage for geometry type strings and bbox arrays
-    var type_strings: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer type_strings.deinit(allocator);
-
-    var bbox_arrays: std.ArrayListUnmanaged([]f64) = .empty;
-    defer {
-        for (bbox_arrays.items) |arr| allocator.free(arr);
-        bbox_arrays.deinit(allocator);
-    }
-
-    var type_slices: std.ArrayListUnmanaged([]const []const u8) = .empty;
-    defer {
-        for (type_slices.items) |slice| allocator.free(slice);
-        type_slices.deinit(allocator);
-    }
-
     for (columns) |col| {
         var col_meta = ColumnMetadata{
             .crs = col.crs orelse "OGC:CRS84",
         };
 
         // Edges (only for geography)
-        if (col.is_geography) {
-            col_meta.edges = if (col.algorithm) |a| switch (a) {
-                .spherical => "spherical",
-                .vincenty => "vincenty",
-                .thomas => "thomas",
-                .andoyer => "andoyer",
-                .karney => "karney",
-            } else "spherical";
-        }
+        if (col.is_geography) col_meta.edges = @tagName(col.algorithm orelse .spherical);
 
         // Geometry types - convert WKB codes to strings
         if (col.geometry_types) |types| {
-            const start = type_strings.items.len;
-            for (types) |t| {
-                try type_strings.append(allocator, wkbTypeToString(t));
-            }
-            try type_slices.ensureUnusedCapacity(allocator, 1);
-            const type_slice = try allocator.dupe([]const u8, type_strings.items[start..]);
-            type_slices.appendAssumeCapacity(type_slice);
-            col_meta.geometry_types = type_slice;
+            const names = try a.alloc([]const u8, types.len);
+            for (names, types) |*name, t| name.* = wkbTypeToString(t);
+            col_meta.geometry_types = names;
         }
 
         // Bbox
         if (col.bbox) |bbox| {
-            try bbox_arrays.ensureUnusedCapacity(allocator, 1);
-            const bbox_arr = try allocator.alloc(f64, 4);
-            bbox_arr[0] = bbox.xmin;
-            bbox_arr[1] = bbox.ymin;
-            bbox_arr[2] = bbox.xmax;
-            bbox_arr[3] = bbox.ymax;
-            bbox_arrays.appendAssumeCapacity(bbox_arr);
-            col_meta.bbox = bbox_arr;
+            col_meta.bbox = try a.dupe(f64, &.{ bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax });
         }
 
-        try col_map.put(allocator, col.name, col_meta);
+        try col_map.put(a, col.name, col_meta);
     }
 
     const metadata = GeoMetadata{
@@ -126,54 +92,22 @@ pub fn generateMetadata(
     return out.toOwnedSlice();
 }
 
+/// The GeoParquet names of each base type, without and with the Z, M and ZM suffixes.
+const type_names = blk: {
+    var names: [8][4][]const u8 = undefined;
+    for (&names, [_][]const u8{ "Unknown", "Point", "LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection" }) |*row, base| {
+        row.* = .{ base, base ++ " Z", base ++ " M", base ++ " ZM" };
+    }
+    break :blk names;
+};
+
 /// Convert WKB geometry type code to GeoParquet type name string
 fn wkbTypeToString(wkb_type: i32) []const u8 {
     const base_type = @mod(wkb_type, 1000);
     const dim_code = @divTrunc(wkb_type, 1000);
-
-    return switch (dim_code) {
-        0 => switch (base_type) { // XY
-            1 => "Point",
-            2 => "LineString",
-            3 => "Polygon",
-            4 => "MultiPoint",
-            5 => "MultiLineString",
-            6 => "MultiPolygon",
-            7 => "GeometryCollection",
-            else => "Unknown",
-        },
-        1 => switch (base_type) { // Z
-            1 => "Point Z",
-            2 => "LineString Z",
-            3 => "Polygon Z",
-            4 => "MultiPoint Z",
-            5 => "MultiLineString Z",
-            6 => "MultiPolygon Z",
-            7 => "GeometryCollection Z",
-            else => "Unknown Z",
-        },
-        2 => switch (base_type) { // M
-            1 => "Point M",
-            2 => "LineString M",
-            3 => "Polygon M",
-            4 => "MultiPoint M",
-            5 => "MultiLineString M",
-            6 => "MultiPolygon M",
-            7 => "GeometryCollection M",
-            else => "Unknown M",
-        },
-        3 => switch (base_type) { // ZM
-            1 => "Point ZM",
-            2 => "LineString ZM",
-            3 => "Polygon ZM",
-            4 => "MultiPoint ZM",
-            5 => "MultiLineString ZM",
-            6 => "MultiPolygon ZM",
-            7 => "GeometryCollection ZM",
-            else => "Unknown ZM",
-        },
-        else => "Unknown",
-    };
+    if (dim_code < 0 or dim_code > 3) return "Unknown";
+    const base: usize = if (base_type >= 1 and base_type <= 7) @intCast(base_type) else 0;
+    return type_names[base][@intCast(dim_code)];
 }
 
 // =============================================================================

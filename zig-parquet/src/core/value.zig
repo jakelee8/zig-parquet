@@ -100,8 +100,7 @@ pub const Value = union(enum) {
     /// Get the value as bytes (string), or return null if type doesn't match
     pub fn asBytes(self: Value) ?[]const u8 {
         return switch (self) {
-            .bytes_val => |v| v,
-            .fixed_bytes_val => |v| v,
+            .bytes_val, .fixed_bytes_val => |v| v,
             else => null,
         };
     }
@@ -151,10 +150,8 @@ pub const Value = union(enum) {
             .bool_val => |v| try writer.print("{}", .{v}),
             .int32_val => |v| try writer.print("{}", .{v}),
             .int64_val => |v| try writer.print("{}", .{v}),
-            .float_val => |v| try formatFloat(f32, v, writer),
-            .double_val => |v| try formatFloat(f64, v, writer),
-            .bytes_val => |v| try writer.print("\"{s}\"", .{v}),
-            .fixed_bytes_val => |v| try writer.print("\"{s}\"", .{v}),
+            inline .float_val, .double_val => |v| try writeFloat(v, writer),
+            .bytes_val, .fixed_bytes_val => |v| try writer.print("\"{s}\"", .{v}),
             .list_val => |items| {
                 try writer.writeAll("[");
                 for (items, 0..) |item, i| {
@@ -185,20 +182,6 @@ pub const Value = union(enum) {
         }
     }
 
-    fn formatFloat(comptime T: type, v: T, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (std.math.isInf(v)) {
-            if (v < 0) {
-                try writer.writeAll("-inf");
-            } else {
-                try writer.writeAll("inf");
-            }
-        } else if (std.math.isNan(v)) {
-            try writer.writeAll("nan");
-        } else {
-            try writer.print("{d}", .{v});
-        }
-    }
-
     /// Frees this value's memory recursively with `allocator`: byte payloads, list items,
     /// map entries, struct fields and field names. Every one of them must have been
     /// allocated with `allocator`. Values of rows read by `DynamicReader` are freed with
@@ -206,8 +189,7 @@ pub const Value = union(enum) {
     pub fn deinit(self: Value, allocator: std.mem.Allocator) void {
         switch (self) {
             .null_val, .bool_val, .int32_val, .int64_val, .float_val, .double_val => {},
-            .bytes_val => |v| allocator.free(v),
-            .fixed_bytes_val => |v| allocator.free(v),
+            .bytes_val, .fixed_bytes_val => |v| allocator.free(v),
             .list_val => |items| {
                 for (items) |item| {
                     item.deinit(allocator);
@@ -231,6 +213,15 @@ pub const Value = union(enum) {
         }
     }
 };
+
+/// Writes a float, every NaN as "nan", whatever its sign bit.
+pub fn writeFloat(v: anytype, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (std.math.isNan(v)) {
+        try writer.writeAll("nan");
+    } else {
+        try writer.print("{d}", .{v});
+    }
+}
 
 /// Memory shared by the rows of one read: their `values` arrays, nested list,
 /// map and struct arrays and struct field names, allocated in `arena`, plus

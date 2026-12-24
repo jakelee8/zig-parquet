@@ -35,10 +35,7 @@ pub fn writeToFile(
     errdefer allocator.destroy(ft);
     ft.* = FileTarget.init(file, io);
     var writer = try Writer.initWithTarget(allocator, ft.target(), columns);
-    writer._backend_cleanup = .{
-        .ptr = @ptrCast(ft),
-        .deinit_fn = &fileTargetCleanup,
-    };
+    adoptFile(&writer, ft);
     return writer;
 }
 
@@ -52,12 +49,7 @@ pub fn writeToBuffer(
     errdefer allocator.destroy(bt);
     bt.* = BufferTarget.init(allocator);
     var writer = try Writer.initWithTarget(allocator, bt.target(), columns);
-    writer._backend_cleanup = .{
-        .ptr = @ptrCast(bt),
-        .deinit_fn = &bufferTargetCleanup,
-    };
-    writer._to_owned_slice_fn = &bufferToOwnedSlice;
-    writer._to_owned_slice_ctx = @ptrCast(bt);
+    adoptBuffer(&writer, bt);
     return writer;
 }
 
@@ -76,10 +68,7 @@ pub fn createFileDynamic(
     errdefer allocator.destroy(ft);
     ft.* = FileTarget.init(file, io);
     var writer = DynamicWriter.init(allocator, ft.target());
-    writer._backend_cleanup = .{
-        .ptr = @ptrCast(ft),
-        .deinit_fn = &fileTargetCleanup,
-    };
+    adoptFile(&writer, ft);
     return writer;
 }
 
@@ -92,13 +81,26 @@ pub fn createBufferDynamic(
     errdefer allocator.destroy(bt);
     bt.* = BufferTarget.init(allocator);
     var writer = DynamicWriter.init(allocator, bt.target());
+    adoptBuffer(&writer, bt);
+    return writer;
+}
+
+// -- Backend ownership: the writer frees its target in `deinit` --
+
+fn adoptFile(writer: anytype, ft: *FileTarget) void {
+    writer._backend_cleanup = .{
+        .ptr = @ptrCast(ft),
+        .deinit_fn = &fileTargetCleanup,
+    };
+}
+
+fn adoptBuffer(writer: anytype, bt: *BufferTarget) void {
     writer._backend_cleanup = .{
         .ptr = @ptrCast(bt),
         .deinit_fn = &bufferTargetCleanup,
     };
     writer._to_owned_slice_fn = &bufferToOwnedSlice;
     writer._to_owned_slice_ctx = @ptrCast(bt);
-    return writer;
 }
 
 // -- Cleanup and slice callbacks --

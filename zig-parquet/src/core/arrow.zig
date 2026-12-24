@@ -3,7 +3,7 @@
 //! This module provides:
 //! - Arrow C Data Interface structs (ArrowSchema, ArrowArray) for zero-copy interop
 //! - Zig-friendly ArrowColumn(T) wrapper for internal use
-//! - Type mapping between Parquet and Arrow format strings
+//! - The Arrow format strings of Zig types
 //!
 //! See: https://arrow.apache.org/docs/format/CDataInterface.html
 
@@ -224,10 +224,8 @@ pub fn ArrowColumn(comptime T: type) type {
         pub fn isNull(self: Self, i: usize) bool {
             if (i >= self.values.len) return false;
             const v = self.validity orelse return false;
-            const byte_idx = i / 8;
-            if (byte_idx >= v.len) return false;
-            const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-            return (v[byte_idx] & (@as(u8, 1) << bit_idx)) == 0;
+            // A bit beyond the bitmap is no null.
+            return i / 8 < v.len and !getBit(v, i);
         }
 
         /// Check if the value at index i is valid (not null).
@@ -239,27 +237,18 @@ pub fn ArrowColumn(comptime T: type) type {
         /// Set the value at index i to null. No-op for out-of-bounds.
         pub fn setNull(self: *Self, i: usize) void {
             if (i >= self.values.len) return;
-            if (self.validity) |v| {
-                const byte_idx = i / 8;
-                if (byte_idx >= v.len) return;
-                const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-                const was_valid = (v[byte_idx] & (@as(u8, 1) << bit_idx)) != 0;
-                v[byte_idx] &= ~(@as(u8, 1) << bit_idx);
-                if (was_valid) self.null_count += 1;
-            }
+            const v = self.validity orelse return;
+            if (getBit(v, i)) self.null_count += 1;
+            clearBit(v, i);
         }
 
         /// Set the value at index i to valid (clear null bit). No-op for out-of-bounds.
         pub fn setValid(self: *Self, i: usize) void {
             if (i >= self.values.len) return;
-            if (self.validity) |v| {
-                const byte_idx = i / 8;
-                if (byte_idx >= v.len) return;
-                const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-                const was_null = (v[byte_idx] & (@as(u8, 1) << bit_idx)) == 0;
-                v[byte_idx] |= (@as(u8, 1) << bit_idx);
-                if (was_null and self.null_count > 0) self.null_count -= 1;
-            }
+            const v = self.validity orelse return;
+            if (i / 8 >= v.len) return;
+            if (!getBit(v, i) and self.null_count > 0) self.null_count -= 1;
+            setBit(v, i);
         }
 
         /// Get the value at index i, returning null if the value is null or out-of-bounds.
@@ -291,29 +280,28 @@ pub fn ArrowColumn(comptime T: type) type {
 // Validity Bitmap Utilities
 // =============================================================================
 
+/// The bit of entry `i` in its byte of a validity bitmap.
+fn bitMask(i: usize) u8 {
+    return @as(u8, 1) << @truncate(i); // the low 3 bits of `i`
+}
+
 /// Set a bit in a validity bitmap. No-op if i is out of bounds.
 pub fn setBit(bitmap: []u8, i: usize) void {
-    const byte_idx = i / 8;
-    if (byte_idx >= bitmap.len) return;
-    const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-    bitmap[byte_idx] |= (@as(u8, 1) << bit_idx);
+    if (i / 8 >= bitmap.len) return;
+    bitmap[i / 8] |= bitMask(i);
 }
 
 /// Clear a bit in a validity bitmap (mark as null). No-op if i is out of bounds.
 pub fn clearBit(bitmap: []u8, i: usize) void {
-    const byte_idx = i / 8;
-    if (byte_idx >= bitmap.len) return;
-    const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-    bitmap[byte_idx] &= ~(@as(u8, 1) << bit_idx);
+    if (i / 8 >= bitmap.len) return;
+    bitmap[i / 8] &= ~bitMask(i);
 }
 
 /// Get a bit from a validity bitmap (true = valid, false = null).
 /// Returns false if i is out of bounds.
 pub fn getBit(bitmap: []const u8, i: usize) bool {
-    const byte_idx = i / 8;
-    if (byte_idx >= bitmap.len) return false;
-    const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-    return (bitmap[byte_idx] & (@as(u8, 1) << bit_idx)) != 0;
+    if (i / 8 >= bitmap.len) return false;
+    return bitmap[i / 8] & bitMask(i) != 0;
 }
 
 /// Count the number of set bits (valid values) in a bitmap.
@@ -356,38 +344,6 @@ pub fn arrowFormatString(comptime T: type) [*:0]const u8 {
         else => @compileError("Unsupported type for Arrow format: " ++ @typeName(T)),
     };
 }
-
-// Commonly used format strings
-pub const FORMAT_BOOL = "b";
-pub const FORMAT_INT8 = "c";
-pub const FORMAT_UINT8 = "C";
-pub const FORMAT_INT16 = "s";
-pub const FORMAT_UINT16 = "S";
-pub const FORMAT_INT32 = "i";
-pub const FORMAT_UINT32 = "I";
-pub const FORMAT_INT64 = "l";
-pub const FORMAT_UINT64 = "L";
-pub const FORMAT_FLOAT16 = "e";
-pub const FORMAT_FLOAT32 = "f";
-pub const FORMAT_FLOAT64 = "g";
-pub const FORMAT_BINARY = "z"; // Variable-length binary
-pub const FORMAT_STRING = "u"; // UTF-8 string
-pub const FORMAT_LARGE_BINARY = "Z"; // Large variable-length binary (64-bit offsets)
-pub const FORMAT_LARGE_STRING = "U"; // Large UTF-8 string (64-bit offsets)
-pub const FORMAT_DATE32 = "tdD"; // Days since epoch
-pub const FORMAT_DATE64 = "tdm"; // Milliseconds since epoch
-pub const FORMAT_TIME32_S = "tts"; // Seconds since midnight
-pub const FORMAT_TIME32_MS = "ttm"; // Milliseconds since midnight
-pub const FORMAT_TIME64_US = "ttu"; // Microseconds since midnight
-pub const FORMAT_TIME64_NS = "ttn"; // Nanoseconds since midnight
-pub const FORMAT_TIMESTAMP_S = "tss:"; // Seconds since epoch (no timezone)
-pub const FORMAT_TIMESTAMP_MS = "tsm:"; // Milliseconds since epoch
-pub const FORMAT_TIMESTAMP_US = "tsu:"; // Microseconds since epoch
-pub const FORMAT_TIMESTAMP_NS = "tsn:"; // Nanoseconds since epoch
-pub const FORMAT_LIST = "+l"; // List
-pub const FORMAT_LARGE_LIST = "+L"; // Large list (64-bit offsets)
-pub const FORMAT_STRUCT = "+s"; // Struct
-pub const FORMAT_MAP = "+m"; // Map
 
 // =============================================================================
 // Tests
