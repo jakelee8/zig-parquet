@@ -18,40 +18,9 @@ pub const Error = error{
 };
 
 
-// Gzip constants (RFC 1952)
-const GZIP_MAGIC: u16 = 0x1f8b;
-const GZIP_METHOD: u8 = 8; // deflate
-const GZIP_MTIME: u32 = 0;
-const GZIP_XFL: u8 = 0;
-const GZIP_OS: u8 = 255; // unknown
-
-// CRC-32 polynomial (Ethernet standard)
-const CRC32Table = crc32_table_init();
-
-fn crc32_table_init() [256]u32 {
-    @setEvalBranchQuota(3000);
-    var table: [256]u32 = undefined;
-    for (0..256) |i| {
-        var crc: u32 = @intCast(i);
-        for (0..8) |_| {
-            if ((crc & 1) != 0) {
-                crc = (crc >> 1) ^ 0xedb88320;
-            } else {
-                crc = crc >> 1;
-            }
-        }
-        table[i] = crc;
-    }
-    return table;
-}
-
-fn crc32Update(crc: u32, data: []const u8) u32 {
-    var result = crc;
-    for (data) |byte| {
-        result = (result >> 8) ^ CRC32Table[(result ^ byte) & 0xff];
-    }
-    return result;
-}
+/// Magic, the deflate method, no flags, no modification time, no extra flags, unknown OS
+/// (RFC 1952 section 2.3).
+const gzip_header = [10]u8{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255 };
 
 // =========================================================================
 // Deflate Constants and Structures
@@ -225,7 +194,7 @@ const Deflater = struct {
     ins_h: u32 = 0,
     strstart: u32 = 0,
     window_end: u32 = 0,
-    prev_length: u32 = 0,
+    prev_length: u32 = MIN_MATCH - 1,
     prev_match: u32 = 0,
     match_available: bool = false,
 
@@ -238,10 +207,6 @@ const Deflater = struct {
             .prev = @splat(0),
         };
         return d;
-    }
-
-    fn destroy(d: *Deflater, allocator: std.mem.Allocator) void {
-        allocator.destroy(d);
     }
 
     // Copy as much remaining input as fits into the free space above window_end.
@@ -285,16 +250,15 @@ const Deflater = struct {
 
         if (max_len < MIN_MATCH) return .{ .length = 0, .distance = 0 };
 
-        while (chain_len > 0 and match_idx > 0) {
+        while (chain_len > 0 and match_idx > 0) : ({
+            chain_len -= 1;
+            match_idx = d.prev[match_idx & WMASK];
+        }) {
             const dist = d.strstart - match_idx;
             if (dist > MAX_DIST) break;
 
             // Quick length check (last byte of current best)
-            if (best_len < max_len and d.window[match_idx + best_len] != d.window[d.strstart + best_len]) {
-                chain_len -= 1;
-                match_idx = d.prev[match_idx & WMASK];
-                continue;
-            }
+            if (best_len < max_len and d.window[match_idx + best_len] != d.window[d.strstart + best_len]) continue;
 
             // Full match check (bounded to remaining data)
             var len: u32 = 0;
@@ -308,9 +272,6 @@ const Deflater = struct {
 
                 if (len >= 32 or len == max_len) break; // good_length or max reached
             }
-
-            chain_len -= 1;
-            match_idx = d.prev[match_idx & WMASK];
         }
 
         return .{ .length = best_len, .distance = best_dist };
@@ -321,10 +282,6 @@ const Deflater = struct {
         errdefer tokens.deinit(allocator);
 
         const max_chain: u16 = 4096;
-        d.prev_length = MIN_MATCH - 1;
-        d.prev_match = 0;
-        d.match_available = false;
-
         var data_pos: usize = 0;
         d.fill(data, &data_pos);
 
@@ -366,13 +323,8 @@ const Deflater = struct {
                 }
                 d.match_available = false;
                 d.prev_length = MIN_MATCH - 1;
-            } else if (d.match_available) {
-                try tokens.append(allocator, .{ .literal = d.window[d.strstart - 1] });
-                d.prev_length = len;
-                if (len >= MIN_MATCH) {
-                    d.prev_match = match_dist;
-                }
             } else {
+                if (d.match_available) try tokens.append(allocator, .{ .literal = d.window[d.strstart - 1] });
                 d.match_available = true;
                 d.prev_length = len;
                 if (len >= MIN_MATCH) {
@@ -407,57 +359,46 @@ fn sendAllTrees(
     ndist: usize,
 ) !void {
     // 1. Collect all bit-lengths to RLE-encode
-    var lens = std.ArrayList(u8).empty;
-    defer lens.deinit(allocator);
-    for (lit_tree.len[0..nlit]) |l| try lens.append(allocator, l);
-    for (dist_tree.len[0..ndist]) |l| try lens.append(allocator, l);
+    var lens_buf: [LIT_LEN_CODES + DISTANCES]u5 = undefined;
+    @memcpy(lens_buf[0..nlit], lit_tree.len[0..nlit]);
+    @memcpy(lens_buf[nlit..][0..ndist], dist_tree.len[0..ndist]);
+    const lens = lens_buf[0 .. nlit + ndist];
 
-    // 2. RLE encode into (code, extra_bits, extra_val) triples
-    const RleEntry = struct { code: u8, extra_bits: u5, extra_val: u32 };
-    var rle = std.ArrayList(RleEntry).empty;
-    defer rle.deinit(allocator);
+    // 2. RLE encode into (code, extra_bits, extra_val) triples, at most one per length
+    const RleEntry = struct { code: u8, extra_bits: u5 = 0, extra_val: u32 = 0 };
+    var rle_buf: [lens_buf.len]RleEntry = undefined;
+    var rle: std.ArrayList(RleEntry) = .initBuffer(&rle_buf);
 
     var i: usize = 0;
-    while (i < lens.items.len) {
-        const cur = lens.items[i];
+    while (i < lens.len) {
+        const cur = lens[i];
         // Count run length
         var run: usize = 1;
-        while (i + run < lens.items.len and lens.items[i + run] == cur and run < 138) {
+        while (i + run < lens.len and lens[i + run] == cur and run < 138) {
             run += 1;
         }
-        if (cur == 0) {
-            // Zero run: use code 17 (3-10) or 18 (11-138)
-            var j: usize = 0;
-            while (j < run) {
-                if (run - j >= 11) {
-                    const n = @min(run - j, 138);
-                    try rle.append(allocator, .{ .code = 18, .extra_bits = 7, .extra_val = @intCast(n - 11) });
-                    j += n;
-                } else if (run - j >= 3) {
-                    const n = @min(run - j, 10);
-                    try rle.append(allocator, .{ .code = 17, .extra_bits = 3, .extra_val = @intCast(n - 3) });
-                    j += n;
-                } else {
-                    try rle.append(allocator, .{ .code = 0, .extra_bits = 0, .extra_val = 0 });
-                    j += 1;
-                }
-            }
-        } else {
-            // Non-zero: emit first literally, then code 16 for repeats
-            try rle.append(allocator, .{ .code = cur, .extra_bits = 0, .extra_val = 0 });
-            var j: usize = 1;
-            while (j < run) {
-                const n = @min(run - j, 6);
-                if (n >= 3) {
-                    try rle.append(allocator, .{ .code = 16, .extra_bits = 2, .extra_val = @intCast(n - 3) });
-                    j += n;
-                } else {
-                    try rle.append(allocator, .{ .code = cur, .extra_bits = 0, .extra_val = 0 });
-                    j += 1;
-                }
-            }
-        }
         i += run;
+
+        // The lengths of the run that no repeat code covers are written one by one.
+        var left = run;
+        if (cur != 0) {
+            // Non-zero: emit first literally, then code 16 for repeats
+            rle.appendAssumeCapacity(.{ .code = cur });
+            left -= 1;
+            while (left >= 3) {
+                const n = @min(left, 6);
+                rle.appendAssumeCapacity(.{ .code = 16, .extra_bits = 2, .extra_val = @intCast(n - 3) });
+                left -= n;
+            }
+        } else if (left >= 11) {
+            // Zero run: code 18 (11-138) or 17 (3-10)
+            rle.appendAssumeCapacity(.{ .code = 18, .extra_bits = 7, .extra_val = @intCast(left - 11) });
+            left = 0;
+        } else if (left >= 3) {
+            rle.appendAssumeCapacity(.{ .code = 17, .extra_bits = 3, .extra_val = @intCast(left - 3) });
+            left = 0;
+        }
+        rle.appendNTimesAssumeCapacity(.{ .code = cur }, left);
     }
 
     // 3. Count CL symbol frequencies and build bl_tree
@@ -467,14 +408,8 @@ fn sendAllTrees(
     bl_tree.genCodes();
 
     // 4. Determine HCLEN: last non-zero in BL_ORDER (minimum 4)
-    var nblcodes: usize = 4;
-    var k: usize = BL_CODES;
-    while (k > 4) : (k -= 1) {
-        if (bl_tree.len[BL_ORDER[k - 1]] > 0) {
-            nblcodes = k;
-            break;
-        }
-    }
+    var nblcodes: usize = BL_CODES;
+    while (nblcodes > 4 and bl_tree.len[BL_ORDER[nblcodes - 1]] == 0) nblcodes -= 1;
 
     // 5. Write HCLEN and the CL alphabet lengths
     try bw.writeBits(@intCast(nblcodes - 4), 4);
@@ -484,12 +419,8 @@ fn sendAllTrees(
 
     // 6. Write RLE-encoded bit-length sequences
     for (rle.items) |e| {
-        const code_val = bl_tree.code[e.code];
-        const code_bits = bl_tree.len[e.code];
-        try bw.writeBits(code_val, code_bits);
-        if (e.extra_bits > 0) {
-            try bw.writeBits(e.extra_val, e.extra_bits);
-        }
+        try bw.writeBits(bl_tree.code[e.code], bl_tree.len[e.code]);
+        try bw.writeBits(e.extra_val, e.extra_bits);
     }
 }
 
@@ -531,27 +462,10 @@ fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Tok
     dist_tree.genCodes();
 
     // Compute nlit and ndist: highest used code indices (minimum required counts)
-    var nlit: usize = 257;
-    {
-        var j: usize = LIT_LEN_CODES;
-        while (j > 257) : (j -= 1) {
-            if (lit_tree.len[j - 1] > 0) {
-                nlit = j;
-                break;
-            }
-        }
-    }
-
-    var ndist: usize = 1;
-    {
-        var j: usize = DISTANCES;
-        while (j > 1) : (j -= 1) {
-            if (dist_tree.len[j - 1] > 0) {
-                ndist = j;
-                break;
-            }
-        }
-    }
+    var nlit: usize = LIT_LEN_CODES;
+    while (nlit > 257 and lit_tree.len[nlit - 1] == 0) nlit -= 1;
+    var ndist: usize = DISTANCES;
+    while (ndist > 1 and dist_tree.len[ndist - 1] == 0) ndist -= 1;
 
     // Write block header
     try bw.writeBits(if (is_final) 1 else 0, 1); // BFINAL
@@ -565,41 +479,21 @@ fn encodeBlock(allocator: std.mem.Allocator, bw: *BitWriter, tokens: []const Tok
     // Encode tokens
     for (tokens) |token| {
         switch (token) {
-            .literal => |lit| {
-                const code = lit_tree.code[lit];
-                const len = lit_tree.len[lit];
-                try bw.writeBits(code, len);
-            },
+            .literal => |lit| try bw.writeBits(lit_tree.code[lit], lit_tree.len[lit]),
             .match => |m| {
                 const len_code = lengthCode(m.length);
-                const len_code_val = lit_tree.code[len_code];
-                const len_code_bits = lit_tree.len[len_code];
-                try bw.writeBits(len_code_val, len_code_bits);
-
-                const extra_len_bits = lengthExtra(len_code);
-                if (extra_len_bits > 0) {
-                    const extra_len = m.length -| lengthBase(len_code);
-                    try bw.writeBits(@intCast(extra_len), extra_len_bits);
-                }
+                try bw.writeBits(lit_tree.code[len_code], lit_tree.len[len_code]);
+                try bw.writeBits(m.length -| lengthBase(len_code), lengthExtra(len_code));
 
                 const dist_code = distanceCode(m.distance);
-                const dist_code_val = dist_tree.code[dist_code];
-                const dist_code_bits = dist_tree.len[dist_code];
-                try bw.writeBits(dist_code_val, dist_code_bits);
-
-                const extra_dist_bits = distanceExtra(dist_code);
-                if (extra_dist_bits > 0) {
-                    const extra_dist = m.distance - distanceBase(dist_code);
-                    try bw.writeBits(@intCast(extra_dist), extra_dist_bits);
-                }
+                try bw.writeBits(dist_tree.code[dist_code], dist_tree.len[dist_code]);
+                try bw.writeBits(m.distance - distanceBase(dist_code), distanceExtra(dist_code));
             },
         }
     }
 
     // End of block
-    const eob_code = lit_tree.code[END_BLOCK];
-    const eob_bits = lit_tree.len[END_BLOCK];
-    try bw.writeBits(eob_code, eob_bits);
+    try bw.writeBits(lit_tree.code[END_BLOCK], lit_tree.len[END_BLOCK]);
 }
 
 // =========================================================================
@@ -610,17 +504,11 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    // Write gzip header
-    try out.appendSlice(allocator, &[_]u8{ 0x1f, 0x8b }); // magic
-    try out.append(allocator, GZIP_METHOD);
-    try out.append(allocator, 0); // flags
-    try out.appendSlice(allocator, &std.mem.toBytes(GZIP_MTIME));
-    try out.append(allocator, GZIP_XFL);
-    try out.append(allocator, GZIP_OS);
+    try out.appendSlice(allocator, &gzip_header);
 
     // Compress using level-9 deflate (sliding-window LZ77, single final dynamic-Huffman block).
     const deflater = try Deflater.create(allocator);
-    defer deflater.destroy(allocator);
+    defer allocator.destroy(deflater);
     var tokens = try deflater.tokenize(allocator, data);
     defer tokens.deinit(allocator);
 
@@ -629,14 +517,11 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     try encodeBlock(allocator, &bw, tokens.items, true);
     try bw.flush();
 
-    // Compute CRC-32 of uncompressed data
-    var crc: u32 = 0xffffffff;
-    crc = crc32Update(crc, data);
-    crc ^= 0xffffffff;
-
-    // Write gzip footer
-    try out.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, crc)));
-    try out.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, @truncate(data.len)))));
+    // Write gzip footer: CRC-32 and length of the uncompressed data
+    var footer: [8]u8 = undefined;
+    std.mem.writeInt(u32, footer[0..4], std.hash.Crc32.hash(data), .little);
+    std.mem.writeInt(u32, footer[4..], @truncate(data.len), .little);
+    try out.appendSlice(allocator, &footer);
 
     return out.toOwnedSlice(allocator);
 }

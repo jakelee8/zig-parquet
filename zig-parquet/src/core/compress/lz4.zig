@@ -127,15 +127,9 @@ fn readLengthExtension(src: []const u8, sp: *usize, max: usize) error{Decompress
 // =========================================================================
 
 fn lz4CompressBlock(src: []const u8, dst: []u8) usize {
-    if (src.len == 0) {
-        // Empty block: single zero token byte (per LZ4 block format spec)
-        dst[0] = 0;
-        return 1;
-    }
-
-    // Too small to contain a match — emit as literal-only
+    // Too small to contain a match — emit as literal-only. An empty block is its zero token.
     if (src.len < MFLIMIT) {
-        return writeLastLiterals(dst, 0, src[0..]);
+        return writeLastLiterals(dst, 0, src);
     }
 
     var hash_table: [HASH_SIZE]u32 = @splat(0);
@@ -190,79 +184,47 @@ fn lz4CompressBlock(src: []const u8, dst: []u8) usize {
 
 /// Write a full LZ4 sequence: token + lit_length_ext + literals + offset + match_length_ext
 fn writeSequence(dst: []u8, dp_in: usize, literals: []const u8, offset: usize, match_len: usize) usize {
-    var dp = dp_in;
-    const lit_len = literals.len;
     const ml_code = match_len - MINMATCH;
+    var dp = writeLiterals(dst, dp_in, literals, @intCast(@min(ml_code, ML_MASK)));
 
-    // Token byte
-    const lit_nibble: u8 = if (lit_len >= 15) 15 else @intCast(lit_len);
-    const ml_nibble: u8 = if (ml_code >= 15) 15 else @intCast(ml_code);
-    dst[dp] = (lit_nibble << ML_BITS) | ml_nibble;
-    dp += 1;
-
-    // Extended literal length
-    if (lit_len >= 15) {
-        var remaining = lit_len - 15;
-        while (remaining >= 255) {
-            dst[dp] = 255;
-            dp += 1;
-            remaining -= 255;
-        }
-        dst[dp] = @intCast(remaining);
-        dp += 1;
-    }
-
-    // Literal bytes
-    @memcpy(dst[dp..][0..lit_len], literals);
-    dp += lit_len;
-
-    // Offset (2 bytes, little-endian)
-    dst[dp] = @truncate(offset);
-    dst[dp + 1] = @truncate(offset >> 8);
+    std.mem.writeInt(u16, dst[dp..][0..2], @intCast(offset), .little); // offset <= MAX_DISTANCE
     dp += 2;
 
-    // Extended match length
-    if (ml_code >= 15) {
-        var remaining = ml_code - 15;
-        while (remaining >= 255) {
-            dst[dp] = 255;
-            dp += 1;
-            remaining -= 255;
-        }
-        dst[dp] = @intCast(remaining);
-        dp += 1;
-    }
-
+    if (ml_code >= ML_MASK) dp = writeLengthExtension(dst, dp, ml_code - ML_MASK);
     return dp;
 }
 
 /// Write the final literal-only sequence (no match, no offset)
 fn writeLastLiterals(dst: []u8, dp_in: usize, literals: []const u8) usize {
+    return writeLiterals(dst, dp_in, literals, 0);
+}
+
+/// Write a sequence up to its offset: token, literal length extension and literals.
+fn writeLiterals(dst: []u8, dp_in: usize, literals: []const u8, match_nibble: u8) usize {
     var dp = dp_in;
     const lit_len = literals.len;
 
-    // Token: literal length in high nibble, 0 in low nibble
-    if (lit_len >= 15) {
-        dst[dp] = 15 << ML_BITS;
-        dp += 1;
-        var remaining = lit_len - 15;
-        while (remaining >= 255) {
-            dst[dp] = 255;
-            dp += 1;
-            remaining -= 255;
-        }
-        dst[dp] = @intCast(remaining);
-        dp += 1;
-    } else {
-        dst[dp] = @as(u8, @intCast(lit_len)) << ML_BITS;
-        dp += 1;
-    }
+    // Token: literal length in high nibble, match length in low nibble
+    const lit_nibble: u8 = @intCast(@min(lit_len, 15));
+    dst[dp] = (lit_nibble << ML_BITS) | match_nibble;
+    dp += 1;
+    if (lit_len >= 15) dp = writeLengthExtension(dst, dp, lit_len - 15);
 
-    // Copy literal bytes
     @memcpy(dst[dp..][0..lit_len], literals);
-    dp += lit_len;
+    return dp + lit_len;
+}
 
-    return dp;
+/// Write the part of a length past its token nibble: bytes of 255, then the rest.
+fn writeLengthExtension(dst: []u8, dp_in: usize, length: usize) usize {
+    var dp = dp_in;
+    var remaining = length;
+    while (remaining >= 255) {
+        dst[dp] = 255;
+        dp += 1;
+        remaining -= 255;
+    }
+    dst[dp] = @intCast(remaining);
+    return dp + 1;
 }
 
 fn hashU32(val: u32) usize {

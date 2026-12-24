@@ -13,7 +13,7 @@ pub const BitWriter = struct {
     pub fn writeBits(self: *BitWriter, bits: u32, nbits: u5) !void {
         if (nbits == 0) return;
 
-        self.container |= @as(u64, @intCast(bits)) << @intCast(self.bit_pos);
+        self.container |= @as(u64, bits) << self.bit_pos;
         self.bit_pos += nbits;
 
         while (self.bit_pos >= 8) {
@@ -51,14 +51,15 @@ pub fn HuffmanTree(comptime symbols: usize) type {
         code: [symbols]u32 = @splat(0),
         len: [symbols]u5 = @splat(0),
 
-        fn findMinPos(nodes: []const HuffmanNode, heap: []const usize) usize {
+        /// Removes the node of the least frequency from `heap`, the first one of equals.
+        fn popMin(nodes: []const HuffmanNode, heap: *std.ArrayList(usize)) usize {
             var min_pos: usize = 0;
-            for (1..heap.len) |i| {
-                if (nodes[heap[i]].freq < nodes[heap[min_pos]].freq) {
+            for (1..heap.items.len) |i| {
+                if (nodes[heap.items[i]].freq < nodes[heap.items[min_pos]].freq) {
                     min_pos = i;
                 }
             }
-            return min_pos;
+            return heap.swapRemove(min_pos);
         }
 
         /// Sets `len` to an optimal code for `freq` with at most `max_bits` bits.
@@ -78,30 +79,15 @@ pub fn HuffmanTree(comptime symbols: usize) type {
             }
 
             // Ensure at least 2 nodes (pkzip requirement)
-            if (heap.items.len == 0) {
-                try nodes.append(allocator, .{ .freq = 1, .symbol = symbols });
-                try heap.append(allocator, 0);
-            }
-            if (heap.items.len == 1) {
+            while (heap.items.len < 2) {
                 try nodes.append(allocator, .{ .freq = 1, .symbol = symbols });
                 try heap.append(allocator, nodes.items.len - 1);
             }
 
-            // Build tree via min-heap merging (correct heap extraction)
+            // Merge the two least frequent nodes until one is left.
             while (heap.items.len > 1) {
-                // Extract minimum 1
-                const p1 = findMinPos(nodes.items, heap.items);
-                const left = heap.items[p1];
-                heap.items[p1] = heap.items[heap.items.len - 1];
-                _ = heap.pop();
-
-                // Extract minimum 2 (heap is now 1 shorter)
-                const p2 = findMinPos(nodes.items, heap.items);
-                const right = heap.items[p2];
-                heap.items[p2] = heap.items[heap.items.len - 1];
-                _ = heap.pop();
-
-                // Merge and push parent
+                const left = popMin(nodes.items, &heap);
+                const right = popMin(nodes.items, &heap);
                 try nodes.append(allocator, .{
                     .freq = nodes.items[left].freq +| nodes.items[right].freq,
                     .left = left,
@@ -189,23 +175,13 @@ pub fn HuffmanTree(comptime symbols: usize) type {
             // Step 3: assign canonical codes, bit-reversed for LSB-first deflate
             for (self.len, 0..) |len, i| {
                 if (len > 0) {
-                    self.code[i] = bitReverse(next_code[len], len);
+                    // A code has at most 15 bits, so the reversed one is at the top of the u32.
+                    self.code[i] = @bitReverse(next_code[len]) >> @intCast(32 - @as(u6, len));
                     next_code[len] += 1;
                 } else {
                     self.code[i] = 0;
                 }
             }
-        }
-
-        fn bitReverse(val: u32, nbits: u5) u32 {
-            var result: u32 = 0;
-            var v = val;
-            var n = nbits;
-            while (n > 0) : (n -= 1) {
-                result = (result << 1) | (v & 1);
-                v >>= 1;
-            }
-            return result;
         }
     };
 }
