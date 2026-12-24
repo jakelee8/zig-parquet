@@ -3,7 +3,6 @@
 //! Tests for dictionary encoding, compression, and multiple row groups.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const build_options = @import("build_options");
 const read_helpers = @import("read_helpers.zig");

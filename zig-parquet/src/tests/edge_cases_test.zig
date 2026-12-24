@@ -3,7 +3,6 @@
 //! Tests for edge cases: empty tables, single values, large strings, nulls, etc.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const read_helpers = @import("read_helpers.zig");
 const TestFile = read_helpers.TestFile;
@@ -28,7 +27,6 @@ test "read single_value.parquet" {
 }
 
 test "read empty_table.parquet" {
-
     var test_file = try TestFile.open("../test-files-arrow/edge_cases/empty_table.parquet");
     defer test_file.deinit();
     const reader = &test_file.reader;

@@ -6,7 +6,6 @@ const std = @import("std");
 const parquet_reader = @import("../core/parquet_reader.zig");
 const column_writer = @import("../core/column_writer.zig");
 const format = @import("../core/format.zig");
-const types = @import("../core/types.zig");
 const thrift = @import("../core/thrift/mod.zig");
 
 const PageIterator = parquet_reader.PageIterator;

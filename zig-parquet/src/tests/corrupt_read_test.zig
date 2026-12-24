@@ -232,4 +232,3 @@ fn fixedRanges(ctx: *anyopaque, ci: ?*const parquet.format.ColumnIndex, oi: *con
     const ranges: *const []const RowRange = @ptrCast(@alignCast(ctx));
     return page_filter.RowRanges.fromUnsorted(allocator, ranges.*);
 }
-

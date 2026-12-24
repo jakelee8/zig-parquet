@@ -25,6 +25,20 @@ pub fn expectRoundTrip(comptime from: type, comptime to: type, data: []const u8)
     try expectDecompress(to, data, compressed);
 }
 
+/// Round-trips `data` through the Zig codec and, when the C one is built too, in both
+/// directions between them. Does nothing without the Zig codec.
+pub fn crossRoundTrip(comptime c: type, comptime zig: type, comptime enable_c: bool, comptime enable_zig: bool, data: []const u8) !void {
+    if (!enable_zig) return;
+    const compressed = try zig.compress(std.testing.allocator, data);
+    defer std.testing.allocator.free(compressed);
+
+    if (enable_c) {
+        try expectDecompress(c, data, compressed);
+        try expectRoundTrip(c, zig, data);
+    }
+    try expectDecompress(zig, data, compressed);
+}
+
 /// A thread-safe allocator for tests that reports leaks (`deinit` returns `.leak`) but records
 /// no stack traces. Capturing a stack trace on every allocation takes most of the run time of
 /// tests that allocate many times, such as batch reads of a few rows.

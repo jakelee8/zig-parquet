@@ -4,7 +4,6 @@
 //! to verify our reader correctly parses logical types from real-world files.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const format = parquet.format;
 const read_helpers = @import("read_helpers.zig");
@@ -164,7 +163,6 @@ test "read PyArrow TIME logical type" {
 }
 
 test "read PyArrow DECIMAL logical type" {
-
     var test_file = try TestFile.open("../test-files-arrow/logical_types/decimal.parquet");
     defer test_file.deinit();
     const reader = &test_file.reader;

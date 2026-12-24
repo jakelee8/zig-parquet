@@ -11,7 +11,6 @@ const format = @import("../core/format.zig");
 const thrift = @import("../core/thrift/mod.zig");
 
 const TypeInfo = parquet.TypeInfo;
-const ColumnProperties = parquet.DynamicWriter.ColumnProperties;
 
 // =========================================================================
 // Decoder: unsupported encoding / physical type combinations (V1)

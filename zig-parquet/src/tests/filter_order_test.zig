@@ -2,7 +2,6 @@
 //! whose order the footer does not give.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const format = parquet.format;
 const page_filter = @import("../core/page_filter.zig");

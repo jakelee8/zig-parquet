@@ -3,7 +3,6 @@
 //! Tests that read actual Parquet files and verify the data.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const format = parquet.format;
 const read_helpers = @import("read_helpers.zig");
@@ -13,7 +12,6 @@ const freeRows = read_helpers.freeRows;
 const basic_types = "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet";
 
 test "read basic_types_plain_uncompressed.parquet" {
-
     var test_file = try TestFile.open(basic_types);
     defer test_file.deinit();
     const reader = &test_file.reader;

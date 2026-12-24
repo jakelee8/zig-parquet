@@ -8,7 +8,6 @@ const parquet = @import("../lib.zig");
 const CallbackReader = parquet.io.CallbackReader;
 const CallbackWriter = parquet.io.CallbackWriter;
 const SeekableReader = parquet.SeekableReader;
-const WriteTarget = parquet.WriteTarget;
 const read_helpers = @import("read_helpers.zig");
 const freeRows = read_helpers.freeRows;
 
@@ -69,10 +68,6 @@ const MemorySink = struct {
         return .{ .ctx = @ptrCast(self), .write_fn = write, .close_fn = close };
     }
 };
-
-// =============================================================================
-// CallbackReader Unit Tests
-// =============================================================================
 
 // =============================================================================
 // CallbackWriter Unit Tests

@@ -9,24 +9,10 @@ const parquet = @import("../lib.zig");
 const DynamicReader = parquet.DynamicReader;
 const DynamicWriter = parquet.DynamicWriter;
 const TypeInfo = parquet.TypeInfo;
-const Value = parquet.Value;
-const Row = parquet.Row;
 const build_options = @import("build_options");
 const read_helpers = @import("read_helpers.zig");
 const TestFile = read_helpers.TestFile;
 const freeRows = read_helpers.freeRows;
-
-// =============================================================================
-// Test: Basic primitives roundtrip
-// =============================================================================
-
-// =============================================================================
-// Test: String columns roundtrip
-// =============================================================================
-
-// =============================================================================
-// Test: Optional fields roundtrip
-// =============================================================================
 
 // =============================================================================
 // Test: Multiple row groups
@@ -141,7 +127,3 @@ test "DynamicReader: compressed data roundtrip" {
     try std.testing.expectEqualStrings("First", rows[0].getColumn(1).?.asBytes().?);
     try std.testing.expectEqual(@as(?i64, 100), rows[0].getColumn(2).?.asInt64());
 }
-
-// =============================================================================
-// Test: Dictionary encoding roundtrip
-// =============================================================================

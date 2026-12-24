@@ -21,17 +21,8 @@ fn zigRoundTrip(data: []const u8) !void {
     try test_util.expectRoundTrip(zig_gzip, zig_gzip, data);
 }
 
-/// Round-trip through both compressors: Zig→C, Zig→Zig, C→Zig.
 fn crossRoundTrip(data: []const u8) !void {
-    if (!build_options.enable_zig_gzip) return;
-    const compressed = try zig_gzip.compress(std.testing.allocator, data);
-    defer std.testing.allocator.free(compressed);
-
-    if (both_enabled) {
-        try test_util.expectDecompress(c_gzip, data, compressed);
-        try test_util.expectRoundTrip(c_gzip, zig_gzip, data);
-    }
-    try test_util.expectDecompress(zig_gzip, data, compressed);
+    try test_util.crossRoundTrip(c_gzip, zig_gzip, build_options.enable_gzip, build_options.enable_zig_gzip, data);
 }
 
 // =========================================================================

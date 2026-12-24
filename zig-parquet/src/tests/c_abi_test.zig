@@ -9,8 +9,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const parquet = @import("../lib.zig");
-const read_helpers = @import("read_helpers.zig");
-const freeRows = read_helpers.freeRows;
 
 const c_err = parquet.c_api.err;
 const c_reader = parquet.c_api.reader;
@@ -1448,7 +1446,6 @@ test "C ABI row writer options: compression, kv metadata" {
 // ============================================================================
 
 test "C ABI writer: nested list (list<list<int32>>) roundtrip" {
-
     var w_handle: ?*anyopaque = null;
     try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
@@ -1460,15 +1457,15 @@ test "C ABI writer: nested list (list<list<int32>>) roundtrip" {
     try expectOk(c_row_writer.zp_row_writer_begin(w_handle));
 
     // Row 1: [[1,2],[3]]
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0)); // outer list
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0)); // inner list [1,2]
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 0)); // outer list
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 0)); // inner list [1,2]
     try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 0, 1));
     try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 0, 2));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0)); // end inner
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_begin_list(w_handle, 0)); // inner list [3]
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 0)); // end inner
+    try expectOk(c_row_writer.zp_row_writer_begin_list(w_handle, 0)); // inner list [3]
     try expectOk(c_row_writer.zp_row_writer_append_int32(w_handle, 0, 3));
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0)); // end inner
-    try std.testing.expectEqual(c_err.ZP_OK, c_row_writer.zp_row_writer_end_list(w_handle, 0)); // end outer
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 0)); // end inner
+    try expectOk(c_row_writer.zp_row_writer_end_list(w_handle, 0)); // end outer
     try expectOk(c_row_writer.zp_row_writer_add_row(w_handle));
 
     // Row 2: [[10,20,30]]
@@ -1518,7 +1515,6 @@ test "C ABI writer: nested list (list<list<int32>>) roundtrip" {
 }
 
 test "C ABI writer: list<struct> roundtrip" {
-
     var w_handle: ?*anyopaque = null;
     try expectOk(c_row_writer.zp_row_writer_open_memory(&w_handle));
 
