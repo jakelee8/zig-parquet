@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const err = @import("error.zig");
 const handles = @import("handles.zig");
 const arrow_batch = @import("../../core/arrow_batch.zig");
+const handle_helpers = @import("../handle_helpers.zig");
 const stream_options = @import("../stream_options.zig");
 const safe = @import("../../core/safe.zig");
 
@@ -231,13 +232,13 @@ pub export fn zp_reader_read_row_group(
 
     // Wrap the per-column arrays into a single struct ArrowArray for the C caller.
     // The caller gets one top-level ArrowArray whose children are the column arrays.
-    const wrapper = wrapColumnsAsStruct(handle.allocator, result.arrays, &result.schema) catch |e| {
+    const wrapper = handle_helpers.wrapColumns(handle.allocator, result.arrays) catch |e| {
         result.deinit();
         handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
         return handle.err_ctx.code;
     };
 
-    a_out.* = wrapper.array;
+    a_out.* = wrapper;
     s_out.* = result.schema;
     // The wrapper took ownership of result.arrays; don't free them through result.
     // Only free the arrays slice itself (the ArrowArrays are now owned by wrapper).
@@ -590,12 +591,12 @@ const end_of_stream: ArrowArray = .{
 /// Wraps a read's column arrays in one struct array for `get_next`. The caller gets the
 /// schema from `get_schema`, so the read's schema is released. On error, frees `result`.
 fn wrapStreamBatch(handle: *ReaderHandle, result: *arrow_batch.ReadResult, array_out: *ArrowArray) c_int {
-    const wrapper = wrapColumnsAsStruct(handle.allocator, result.arrays, &result.schema) catch |e| {
+    const wrapper = handle_helpers.wrapColumns(handle.allocator, result.arrays) catch |e| {
         result.deinit();
         handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
         return handle.err_ctx.code;
     };
-    array_out.* = wrapper.array;
+    array_out.* = wrapper;
     // The wrapper owns the column arrays; only the slice is freed.
     result.schema.doRelease();
     handle.allocator.free(result.arrays);
@@ -617,74 +618,6 @@ fn streamRelease(stream: *ArrowArrayStream) callconv(.c) void {
     handle.allocator.destroy(pd);
     stream.release = null;
     handle.streamReleased();
-}
-
-/// Private data for the wrapper struct ArrowArray.
-const StructWrapperData = struct {
-    allocator: std.mem.Allocator,
-    child_arrays: []ArrowArray,
-    child_ptrs: []*ArrowArray,
-    buffers_storage: [1]?*anyopaque,
-};
-
-const StructWrapperResult = struct {
-    array: ArrowArray,
-};
-
-/// Wrap an array of per-column ArrowArrays into a single struct ArrowArray.
-fn wrapColumnsAsStruct(
-    allocator: std.mem.Allocator,
-    arrays: []ArrowArray,
-    schema: *const ArrowSchema,
-) !StructWrapperResult {
-    const n = arrays.len;
-
-    const pd = try allocator.create(StructWrapperData);
-    errdefer allocator.destroy(pd);
-
-    // Take ownership of the column arrays
-    pd.child_arrays = try allocator.alloc(ArrowArray, n);
-    errdefer allocator.free(pd.child_arrays);
-    @memcpy(pd.child_arrays, arrays);
-
-    pd.child_ptrs = try allocator.alloc(*ArrowArray, n);
-    errdefer allocator.free(pd.child_ptrs);
-    for (pd.child_arrays, 0..) |*a, i| {
-        pd.child_ptrs[i] = a;
-    }
-
-    pd.buffers_storage = .{null};
-    pd.allocator = allocator;
-
-    // Determine num_rows from the first column or the schema
-    const num_rows: i64 = if (n > 0) arrays[0].length else 0;
-
-    _ = schema;
-    return .{
-        .array = .{
-            .length = num_rows,
-            .null_count = 0,
-            .offset = 0,
-            .n_buffers = 1,
-            .n_children = safe.castTo(i64, n) catch return error.OutOfMemory,
-            .buffers = &pd.buffers_storage,
-            .children = @ptrCast(pd.child_ptrs.ptr),
-            .dictionary = null,
-            .release = &structWrapperRelease,
-            .private_data = @ptrCast(pd),
-        },
-    };
-}
-
-fn structWrapperRelease(arr: *ArrowArray) callconv(.c) void {
-    const pd: *StructWrapperData = @ptrCast(@alignCast(arr.private_data));
-    const allocator = pd.allocator;
-
-    for (pd.child_arrays) |*child| child.doRelease();
-    allocator.free(pd.child_arrays);
-    allocator.free(pd.child_ptrs);
-    allocator.destroy(pd);
-    arr.release = null;
 }
 
 const format = @import("../../core/format.zig");

@@ -539,3 +539,94 @@ class TestUnusedBytes:
             {"fixed_col": fixed, "int_col": number}
             for fixed, number in [(b"xxxx", 1), (b"yyyy", 2), (b"zzzz", 3)]
         ]
+
+
+# ── Encodings ────────────────────────────────────────────────────────────────
+
+# The pairs of `encoded_pairs` in interop_pyarrow_test.zig: type and encoding name the column.
+ENCODED_PAIRS = {
+    "int32": ["plain", "rle_dictionary", "delta_binary_packed", "byte_stream_split"],
+    "int64": ["plain", "rle_dictionary", "delta_binary_packed", "byte_stream_split"],
+    "float": ["plain", "rle_dictionary", "byte_stream_split"],
+    "double": ["plain", "rle_dictionary", "byte_stream_split"],
+    "bool": ["plain", "rle"],
+    "bytes": [
+        "plain",
+        "rle_dictionary",
+        "delta_length_byte_array",
+        "delta_byte_array",
+    ],
+    "fixed": ["plain", "byte_stream_split"],
+}
+
+
+def _encoded_value(kind, i):
+    """The value of row `i`, as `encodedValue` in interop_pyarrow_test.zig."""
+    if i % 7 == 3:
+        return None
+    small = (i * 31) % 97 - 40
+    real = (i % 50) * 0.5 - 3
+    if kind in ("int32", "int64"):
+        bits = int(kind[3:])
+        return {1: -(2 ** (bits - 1)), 2: 2 ** (bits - 1) - 1}.get(i, small)
+    return {
+        "float": real,
+        "double": real * 1.5,
+        "bool": i % 3 == 0 or i > 150,
+        "bytes": f"val-{i % 20}".encode(),
+        "fixed": f"{i % 100:04}".encode(),
+    }[kind]
+
+
+class TestEncodings:
+    """The files of the "write every encoding" tests in interop_pyarrow_test.zig."""
+
+    @pytest.mark.parametrize(
+        "file, prefix",
+        [
+            ("encodings_dynamic.parquet", ""),
+            ("encodings_dynamic.parquet", "n."),
+            ("encodings_typed.parquet", ""),
+            ("encodings_all_null.parquet", ""),
+            ("encodings_all_null.parquet", "n."),
+        ],
+    )
+    def test_values(self, file, prefix):
+        table = pq.read_table(interop_path(file))
+        chunks = pq.ParquetFile(interop_path(file)).metadata.row_group(0)
+        by_path = {
+            chunks.column(c).path_in_schema: chunks.column(c)
+            for c in range(chunks.num_columns)
+        }
+        columns = table.column("n").combine_chunks() if prefix else None
+        for kind, encodings in ENCODED_PAIRS.items():
+            for encoding in encodings:
+                name = f"{kind}_{encoding}"
+                column = columns.field(name) if prefix else table.column(name)
+                expected = [
+                    None if "all_null" in file else _encoded_value(kind, i)
+                    for i in range(200)
+                ]
+                assert column.to_pylist() == expected, prefix + name
+                # A dictionary needs a value.
+                if encoding == "rle_dictionary" and "all_null" in file:
+                    continue
+                assert encoding.upper() in by_path[prefix + name].encodings, name
+
+
+class TestSingleValue:
+    """Dictionaries of one value: "write dictionaries of one value"."""
+
+    def test_values(self):
+        table = pq.read_table(interop_path("single_value.parquet"))
+        assert table.num_rows == 101
+        for name in ("flat_int", "nested_int"):
+            assert table.column(name).to_pylist() == [7] * 101
+        for name, value in (("flat_string", "same"), ("nested_string", "same")):
+            values = table.column(name).to_pylist()
+            assert values in ([value] * 101, [value.encode()] * 101)
+        chunk = pq.ParquetFile(interop_path("single_value.parquet")).metadata.row_group(
+            0
+        )
+        for c in range(chunk.num_columns):
+            assert "RLE_DICTIONARY" in chunk.column(c).encodings

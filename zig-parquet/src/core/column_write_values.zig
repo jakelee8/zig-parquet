@@ -6,10 +6,10 @@
 //!
 //! The chunk is split into data pages of about `max_page_size` bytes of encoded values. A
 //! page ends only before an entry with repetition level 0, so every page starts at a row;
-//! page indexes and the readers require this. With `page_index`, one entry per data page
-//! is recorded: its location, first row, row count, min, max and null count. A dictionary,
-//! when used, is built once for the chunk and written as one dictionary page before the
-//! data pages.
+//! page indexes and the readers require this. A row that alone exceeds the size starts a
+//! page of its own. With `page_index`, one entry per data page is recorded: its location,
+//! first row, row count, min, max and null count. A dictionary, when used, is built once
+//! for the chunk and written as one dictionary page before the data pages.
 
 const std = @import("std");
 const safe = @import("safe.zig");
@@ -24,6 +24,7 @@ const column_writer = @import("column_writer.zig");
 
 const Allocator = std.mem.Allocator;
 const ChunkBounds = column_writer.ChunkBounds;
+const ValueEncoding = page_writer.ValueEncoding;
 pub const ColumnWriteError = column_writer.ColumnWriteError;
 pub const ColumnChunkResult = column_writer.ColumnChunkResult;
 
@@ -52,14 +53,10 @@ pub fn LeafEntries(comptime T: type) type {
 
 /// Encoding options for nested column writing.
 pub const NestedEncodingOpts = struct {
-    use_dictionary: bool = false,
-    encoding: ?format.Encoding = null,
-    int_encoding: format.Encoding = .plain,
-    float_encoding: format.Encoding = .plain,
+    /// A leaf of a type without a dictionary takes `.direct` only.
+    values: ValueEncoding = .{ .direct = .plain },
     /// Target size of a data page's encoded values, in bytes. Null writes one data page.
     max_page_size: ?usize = null,
-    dictionary_size_limit: ?usize = 1_048_576,
-    dictionary_cardinality_threshold: ?f32 = null,
     write_page_checksum: bool = true,
     /// Receives one entry per data page.
     page_index: ?*page_index_writer.PageIndexBuilder = null,
@@ -79,18 +76,7 @@ pub const Kind = enum { int32, int64, float, double, boolean, byte_array, fixed_
 
 /// The element type of a column of `kind`.
 pub fn Elem(comptime kind: Kind) type {
-    return switch (kind) {
-        .int32 => i32,
-        .int64 => i64,
-        .float => f32,
-        .double => f64,
-        .boolean => bool,
-        .byte_array, .fixed_len_byte_array => []const u8,
-    };
-}
-
-fn isBytes(comptime kind: Kind) bool {
-    return kind == .byte_array or kind == .fixed_len_byte_array;
+    return page_writer.Elem(physicalType(kind));
 }
 
 /// The kind of a column whose values have Zig type `T`. `[]const u8` is a BYTE_ARRAY column.
@@ -151,26 +137,6 @@ pub fn writeLeafChunk(
     return chunk.write();
 }
 
-/// Value encoding of the data pages, or null for dictionary encoding.
-fn chosenEncoding(comptime kind: Kind, opts: NestedEncodingOpts) ?format.Encoding {
-    return switch (kind) {
-        .int32, .int64 => opts.encoding orelse if (opts.use_dictionary) null else opts.int_encoding,
-        .float, .double => opts.encoding orelse if (opts.use_dictionary) null else opts.float_encoding,
-        .byte_array => opts.encoding orelse if (opts.use_dictionary) null else .plain,
-        .fixed_len_byte_array => opts.encoding orelse .plain,
-        .boolean => .plain,
-    };
-}
-
-/// Encoding used when the dictionary exceeds its size or cardinality limit.
-fn fallbackEncoding(comptime kind: Kind, opts: NestedEncodingOpts) format.Encoding {
-    return switch (kind) {
-        .int32, .int64 => opts.int_encoding,
-        .float, .double => opts.float_encoding,
-        else => .plain,
-    };
-}
-
 fn physicalType(comptime kind: Kind) format.PhysicalType {
     return switch (kind) {
         .int32 => .int32,
@@ -181,28 +147,6 @@ fn physicalType(comptime kind: Kind) format.PhysicalType {
         .byte_array => .byte_array,
         .fixed_len_byte_array => .fixed_len_byte_array,
     };
-}
-
-fn mapEncodeError(e: anyerror) ColumnWriteError {
-    return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.UnsupportedEncoding => error.UnsupportedEncoding,
-        error.InvalidFixedLength => error.InvalidFixedLength,
-        error.ValueTooLarge => error.ValueTooLarge,
-        error.IntegerOverflow => error.IntegerOverflow,
-        else => error.WriteError,
-    };
-}
-
-fn encodeValues(comptime kind: Kind, allocator: Allocator, vals: []const Elem(kind), encoding: format.Encoding, fixed_len: usize) ColumnWriteError![]u8 {
-    return switch (kind) {
-        .byte_array => page_writer.encodeByteArraysWithEncoding(allocator, vals, encoding),
-        .fixed_len_byte_array => if (vals.len == 0)
-            allocator.alloc(u8, 0)
-        else
-            page_writer.encodeFixedByteArraysWithEncoding(allocator, vals, fixed_len, encoding),
-        else => page_writer.encodeValuesWithEncoding(allocator, Elem(kind), vals, encoding),
-    } catch |e| mapEncodeError(e);
 }
 
 /// Size of a PLAIN-encoded value in bits; used to size pages.
@@ -230,19 +174,18 @@ fn Dictionary(comptime kind: Kind) type {
             allocator.free(self.page);
         }
 
-        /// Builds the dictionary, or returns null when it exceeds the size or cardinality
-        /// limit in `opts`.
-        fn build(allocator: Allocator, vals: []const Elem(kind), opts: NestedEncodingOpts) ColumnWriteError!?@This() {
+        /// Builds the dictionary, or returns null when it exceeds a limit of `limits`.
+        fn build(allocator: Allocator, vals: []const Elem(kind), limits: ValueEncoding.Dictionary) ColumnWriteError!?@This() {
             var dict = try column_writer.DictBuilder(Elem(kind)).init(allocator, vals.len);
             defer dict.deinit(allocator);
             for (vals, 0..) |v, i| {
-                if (!try dict.add(allocator, v, opts.dictionary_size_limit)) return null;
-                if (dict.exceedsCardinality(opts.dictionary_cardinality_threshold, i)) return null;
+                if (!try dict.add(allocator, v, limits.size_limit)) return null;
+                if (dict.exceedsCardinality(limits.cardinality_threshold, i)) return null;
             }
 
             const n = dict.entries.items.len;
             const bit_width: u5 = if (n <= 1) 0 else try safe.castTo(u5, std.math.log2_int(usize, n - 1) + 1);
-            const page = try encodeValues(kind, allocator, dict.entries.items, .plain, 0);
+            const page = try page_writer.encodeValues(comptime physicalType(kind), allocator, dict.entries.items, 0, .plain);
             errdefer allocator.free(page);
             return .{
                 .indices = try dict.indices.toOwnedSlice(allocator),
@@ -327,12 +270,12 @@ const PageOutput = struct {
 /// page v1 body.
 fn pageBody(allocator: Allocator, levels: Levels, e0: usize, e1: usize, value_bytes: []const []const u8) ColumnWriteError![]u8 {
     const rep: []const u8 = if (levels.max_rep > 0)
-        rle_encoder.encodeLevelsWithLength(allocator, levels.rep[e0..e1], levels.max_rep) catch |e| return mapEncodeError(e)
+        try rle_encoder.encodeLevelsWithLength(allocator, levels.rep[e0..e1], levels.max_rep)
     else
         &.{};
     defer if (levels.max_rep > 0) allocator.free(rep);
     const def: []const u8 = if (levels.max_def > 0)
-        rle_encoder.encodeLevelsWithLength(allocator, levels.def[e0..e1], levels.max_def) catch |e| return mapEncodeError(e)
+        try rle_encoder.encodeLevelsWithLength(allocator, levels.def[e0..e1], levels.max_def)
     else
         &.{};
     defer if (levels.max_def > 0) allocator.free(def);
@@ -377,16 +320,16 @@ fn Chunk(comptime kind: Kind) type {
                 if (fixed_len == 0) return error.InvalidFixedLength;
             };
 
-            const chosen = chosenEncoding(kind, self.opts);
-            var dict: ?Dictionary(kind) = if (chosen == null and vals.len > 0)
-                try Dictionary(kind).build(allocator, vals, self.opts)
-            else
-                null;
+            var dict: ?Dictionary(kind) = null;
             defer if (dict) |*d| d.deinit(allocator);
-            const value_encoding: format.Encoding = if (dict != null)
-                .rle_dictionary
-            else
-                chosen orelse fallbackEncoding(kind, self.opts);
+            const value_encoding: format.Encoding = switch (self.opts.values) {
+                .direct => |encoding| encoding,
+                .dictionary => |limits| chosen: {
+                    if (comptime !page_writer.hasDictionary(physicalType(kind))) return error.UnsupportedEncoding;
+                    if (vals.len > 0) dict = try Dictionary(kind).build(allocator, vals, limits);
+                    break :chosen if (dict != null) .rle_dictionary else limits.fallback;
+                },
+            };
 
             var out: PageOutput = .{
                 .allocator = allocator,
@@ -399,27 +342,37 @@ fn Chunk(comptime kind: Kind) type {
 
             var chunk_stats: statistics.StatisticsBuilder(Elem(kind)) = .init(self.bounds.order);
 
-            // Pages are cut before a row start once the page's values reach this many bits.
+            // Pages are cut before a row once the page's values reach this many bits, before a
+            // row that alone exceeds it, and, for the levels of entries without a value, at
+            // this many entries.
             const limit_bits: ?u64 = if (self.opts.max_page_size) |m| std.math.mul(u64, m, 8) catch std.math.maxInt(u64) else null;
 
             var e0: usize = 0;
             var v0: usize = 0;
             var first_row: i64 = 0;
             while (true) {
-                // Extend the page to the first row start past the size limit.
+                // Extend the page row by row.
                 var e = e0;
                 var v = v0;
                 var rows: i64 = 0;
                 var bits: u64 = 0;
-                while (e < num_entries) : (e += 1) {
-                    if (self.levels.max_rep == 0 or self.levels.rep[e] == 0) {
-                        if (limit_bits) |lim| if (e > e0 and bits >= lim) break;
-                        rows += 1;
+                while (e < num_entries) {
+                    var row_end = e;
+                    var row_values_end = v;
+                    var row_bits: u64 = 0;
+                    while (true) {
+                        if (self.levels.def[row_end] == self.levels.max_def) {
+                            row_bits +|= if (dict) |d| @max(d.bit_width, 1) else plainBits(kind, vals[row_values_end]);
+                            row_values_end += 1;
+                        }
+                        row_end += 1;
+                        if (row_end == num_entries or self.levels.max_rep == 0 or self.levels.rep[row_end] == 0) break;
                     }
-                    if (self.levels.def[e] == self.levels.max_def) {
-                        bits +|= if (dict) |d| @max(d.bit_width, 1) else plainBits(kind, vals[v]);
-                        v += 1;
-                    }
+                    if (limit_bits) |lim| if (e > e0 and (bits >= lim or row_bits > lim or e - e0 >= lim)) break;
+                    bits +|= row_bits;
+                    e = row_end;
+                    v = row_values_end;
+                    rows += 1;
                 }
 
                 const page_vals = vals[v0..v];
@@ -429,7 +382,7 @@ fn Chunk(comptime kind: Kind) type {
                     bit_width_byte[0] = d.bit_width;
                     value_bytes = rle_encoder.encode(allocator, d.indices[v0..v], d.bit_width) catch return error.OutOfMemory;
                 } else {
-                    value_bytes = try encodeValues(kind, allocator, page_vals, value_encoding, fixed_len);
+                    value_bytes = try page_writer.encodeValues(comptime physicalType(kind), allocator, page_vals, fixed_len, value_encoding);
                 }
                 defer allocator.free(value_bytes);
                 const parts: []const []const u8 = if (dict != null) &.{ &bit_width_byte, value_bytes } else &.{value_bytes};

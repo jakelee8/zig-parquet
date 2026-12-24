@@ -62,7 +62,8 @@ pub const BufferTarget = struct {
 
     fn bufferWrite(ptr: *anyopaque, data: []const u8) WriteError!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        self.buffer.writer.writeAll(data) catch return error.WriteError;
+        // The writer of an `Allocating` fails only when the buffer cannot grow.
+        self.buffer.writer.writeAll(data) catch return error.OutOfMemory;
     }
 
     fn bufferClose(ptr: *anyopaque) WriteError!void {

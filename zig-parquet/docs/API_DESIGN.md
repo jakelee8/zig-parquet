@@ -118,8 +118,6 @@ The codebase uses Zig's native error unions throughout. Error sets are defined p
 
 **Gap:** No error context mechanism exists. Errors are bare tags with no associated column name, row group index, or byte offset. This is adequate for the Zig API but insufficient for the C ABI's `zp_error_message(handle)` requirement. See the Error Handling section for the resolution.
 
-**Gap:** `DynamicReader` coalesces many distinct errors into `SchemaParseError` via an `else` catch, losing diagnostic information. This should be improved during error set consolidation.
-
 **Not a gap:** The three-way error category split (transport, format, caller) is correct and should be preserved through the redesign.
 
 ### Arrow C Data Interface
@@ -432,16 +430,6 @@ Zig's error model carries no payload. When the core returns `error.InvalidPageDa
 
 For the Zig API, the existing error tag model is sufficient. Zig callers can use error return traces (`@errorReturnTrace()`) for debugging. Adding structured error context to the core would add overhead to every error path for a benefit that primarily serves the C ABI.
 
-### Error Coalescing
-
-Some reader types lose information by mapping many errors into catch-all tags. Notably, `DynamicReader` maps any `ReaderError` not in a small explicit list to `SchemaParseError`:
-
-```zig
-else => error.SchemaParseError,
-```
-
-This loses the original cause (e.g., `EndOfData`, `InvalidFieldType`, `VarIntTooLong` all become `SchemaParseError`). This should be improved as error sets are consolidated — either by expanding the explicit list or by making `DynamicReaderError` a superset of the errors it can actually encounter.
-
 ### Error Set Consolidation
 
 The current error sets overlap significantly. `ReaderError` includes IO errors that also appear in `SeekableReader.Error`. `WriterError` includes errors that also appear in `WriteTarget.WriteError`. The redesign should consolidate toward:
@@ -738,7 +726,7 @@ Actions, in order:
 6. Move remaining core files: `parquet_reader.zig`, `column_decoder.zig`, `row_reader.zig`, `dynamic_reader.zig`, `column_writer.zig`, `page_writer.zig`, `row_writer.zig`, etc. → `core/`. Update imports. Build and test.
 7. Split top-level `reader.zig`: core Reader struct → `core/reader.zig`, convenience constructors → `api/zig/reader.zig`. Split top-level `writer.zig` similarly. Update imports. Build and test.
 8. Move `arrow.zig`, `schema.zig`, `value.zig`, `nested.zig`, `struct_utils.zig`, `format.zig`, `geo/` → `core/`. Update imports. Build and test.
-9. Consolidate error sets: define `core/errors.zig` with a core error set (format, encoding, schema, validation) and a transport error set (IO). Migrate existing error sets in `types.zig`, reader modules, and writer modules to compose from these. Remove duplicated error tags. Fix `DynamicReader`'s `else => SchemaParseError` coalescing.
+9. Consolidate error sets: define `core/errors.zig` with a core error set (format, encoding, schema, validation) and a transport error set (IO). Migrate existing error sets in `types.zig`, reader modules, and writer modules to compose from these. Remove duplicated error tags.
 10. Update `lib.zig` to re-export from `api/zig/` and `core/` as needed.
 11. Update `tests/` import paths if any still reference old locations.
 

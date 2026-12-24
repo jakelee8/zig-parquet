@@ -113,7 +113,7 @@ pub export fn zp_row_reader_get_column_count(
 ) callconv(.c) c_int {
     const handle = castHandle(handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    out.* = safe.castTo(c_int, handle.num_top_columns) catch {
+    out.* = safe.castTo(c_int, handle.col_names.len) catch {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "column count too large");
         return handle.err_ctx.code;
     };

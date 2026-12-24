@@ -150,7 +150,7 @@ async function main() {
   const store = new BufferStore();
   let wasmMemory: WebAssembly.Memory | null = null;
 
-  const wasmPath = new URL("../zig-out/bin/parquet_freestanding_demo.wasm", import.meta.url);
+  const wasmPath = new URL("../zig-out/bin/parquet_freestanding.wasm", import.meta.url);
   const wasmBytes = await Deno.readFile(wasmPath);
 
   const { instance } = await WebAssembly.instantiate(wasmBytes, {

@@ -31,7 +31,7 @@ If you need Parquet support inside a native application, zig-parquet is a straig
 - **Schema-Agnostic Reading** - Read any Parquet file without knowing the schema at compile time
 - **Column Statistics** - Min/max/null_count in column metadata
 - **Page Index** - Read and write OffsetIndex + ColumnIndex; `readRowsFiltered` skips pages whose min/max can't match a predicate, reading only needed byte ranges
-- **Page-Level CRC Checksums** - Written by default, validated on read
+- **Page-Level CRC Checksums** - Written by default; reads validate them when asked (`.checksum = .{ .validate_page_checksum = true }`), as `pqi validate` does
 - **Key-Value Metadata** - Read and write arbitrary file-level metadata
 - **DataPage V1 and V2** - Read both page formats; write uses V1
 - **Buffer and Callback Transports** - Read/write from memory, files, or custom I/O backends
@@ -124,7 +124,7 @@ Buffer layout:
 
 The reader loads a column chunk's compressed bytes whole, then decompresses and decodes one page at a time directly into the Arrow buffers.
 
-A page's decompressed size and a dictionary's size come from the file and are allocated before the data is decoded, so reads refuse pages over 128 MiB and dictionaries over 64 MiB with `error.AllocationLimitExceeded`. Files with larger pages can be read by raising the limits: `.limits = .{ .max_page_size = 1 << 30 }` in the options of `readColumns`, `columnBatches` or `openFileDynamic`, or `max_page_size` in `zp_stream_options`. A small page can stand for many entries, so reads also refuse a column that decodes to more than 4 GiB held at once (`max_decoded_size`, in the read options and in `zp_stream_options`), and row reads more than 256 Mi values, rows times columns, per row group (`max_row_values` in the options of `openFileDynamic`).
+A page's uncompressed size and a dictionary's size come from the file, so reads refuse pages over 128 MiB, compressed or not, and dictionaries over 64 MiB with `error.AllocationLimitExceeded`. Files with larger pages can be read by raising the limits: `.limits = .{ .max_page_size = 1 << 30 }` in the options of `readColumns`, `columnBatches` or `openFileDynamic`, or `max_page_size` in `zp_stream_options`. A small page can stand for many entries, so reads also refuse a column that decodes to more than 4 GiB held at once (`max_decoded_size`, in the read options and in `zp_stream_options`), and row reads more than 256 Mi values, rows times columns, per row group (`max_row_values` in the options of `openFileDynamic`).
 
 #### Reading in Batches
 
@@ -367,7 +367,7 @@ col_writer.max_page_size = 64 * 1024;
 // ... write*Column calls / close as usual
 ```
 
-`max_page_size` defaults to null, which writes each column chunk as one data page; `write_page_index` defaults to false. Set `write_page_index` before writing: changing it after the first column is written (`Writer`) or after `begin()` (`DynamicWriter`) returns `error.InvalidState` at the next write or at `close`. The page indexes are written after the last row group, before the footer. Each data page of a flat or nested column gets an index entry with its own min, max and null count. Pages of list, struct and map columns end only before a row, so a page can hold more than `max_page_size` bytes when one row does. Inspect what you wrote with `pqi page-index <file>`.
+`max_page_size` defaults to 1 MiB; a value or row larger than it gets a page of its own. Null writes each column chunk as one data page, and reading a page above 128 MiB needs a raised `max_page_size` read limit; no limit lets this library read a page of more than 64 Mi (67,108,864) entries. A page holds up to eight entries per byte of the size. `write_page_index` defaults to false. Set `write_page_index` before writing: changing it after the first column is written (`Writer`) or after `begin()` (`DynamicWriter`) returns `error.InvalidState` at the next write or at `close`. The page indexes are written after the last row group, before the footer. Each data page of a flat or nested column gets an index entry with its own min, max and null count. Pages of list, struct and map columns end only before a row, so a page can hold more than `max_page_size` bytes when one row does. Inspect what you wrote with `pqi page-index <file>`.
 
 ## Supported Types
 
@@ -419,7 +419,7 @@ try writer.addColumnNested("items", items, .{});
 ```
 
 Supports lists, structs, maps, and arbitrary nesting depth (e.g., `list<map<string, list<struct<...>>>>`).
-See `examples/basic/03_nested_types.zig` for a complete example.
+See `examples/basic/src/03_nested_types.zig` for a complete example.
 
 ## Compression
 
@@ -471,8 +471,8 @@ Global defaults apply to any column/leaf without an explicit override:
 
 ```zig
 writer.setUseDictionary(false);        // disable dictionary encoding globally
-writer.setIntEncoding(.delta_binary_packed);  // default for int columns
-writer.setMaxPageSize(1_048_576);      // 1MB page size limit
+try writer.setIntEncoding(.delta_binary_packed);  // default for int columns
+writer.setMaxPageSize(64 * 1024);      // target page size
 ```
 
 ### Build Sizes
@@ -481,10 +481,10 @@ Pure Zig, all five compression codecs, no C compiler required. Measured with `Re
 
 | Target | Size |
 |--------|------|
-| Static library (macOS arm64) | 1,296 KB |
-| WASM (brotli-compressed) | 203 KB |
+| Static library (macOS arm64) | 1,248 KB |
+| WASM (brotli-compressed) | 204 KB |
 
-The 1,296 KB figure includes all five Zig codecs. Per-codec cost on top of a 1,010 KB codec-less baseline ranges from 3 KB for lz4 to 170 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown.
+The 1,248 KB figure includes all five Zig codecs. Per-codec cost on top of a 946 KB codec-less baseline ranges from 4 KB for lz4 to 166 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown and the commands that give these sizes.
 
 ## Spec Coverage
 
@@ -606,8 +606,9 @@ pqi rowgroups data.parquet
 # File size breakdown
 pqi size data.parquet
 
-# Column detail across row groups
-pqi column data.parquet price quantity
+# Column detail across row groups; a nested column is named by its dotted path
+pqi column data.parquet price quantity address.city
+pqi column data.parquet '[2]'    # by the number that `pqi rowgroups` prints
 
 # Validate file integrity
 pqi validate data.parquet

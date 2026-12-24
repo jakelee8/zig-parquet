@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Breaking changes
+- Both writers, and with them the C and WASM writers, split data pages at about 1 MiB by default; they wrote one page per column chunk. A null `max_page_size` still writes one page. `DynamicWriter.setMaxPageSize` takes `?usize`.
+- `max_page_size` (default 128 MiB) also limits uncompressed and dictionary pages on read. Files that the writers of 0.3.0 wrote uncompressed, with a column above that size in one row group, need a raised `max_page_size`; the C and WASM row readers have no option for it.
+- The row API returns an error for a row group that claims no rows while its columns hold some, or that lacks column chunks. It returned no rows.
+- An encoding that does not fit a column returns `error.UnsupportedEncoding` where it is set: `addColumn`, `addColumnNested`, `setPathProperties`, `setIntEncoding`, `setFloatEncoding`, and `Writer` init for `ColumnDef.value_encoding`. `.rle_dictionary` asks for a dictionary; BOOLEAN and FIXED_LEN_BYTE_ARRAY columns have none. `DynamicWriter` now accepts `.delta_length_byte_array` and `.delta_byte_array` for byte array columns and `.byte_stream_split` for fixed-length ones.
+- The typed `Writer` applies `ColumnDef.value_encoding` to every leaf of every column, not only to flat FIXED_LEN_BYTE_ARRAY columns.
+- Both writers refuse a map key that is an optional node.
+- `DynamicWriter.beginList`, `beginStruct` and `beginMap` return `error.InvalidState` where the schema has no such container or the open map entry has its key and value. `setValue`, `setStructField` and `appendNestedValue` return `error.InvalidData` for a value nested deeper than 64 levels.
+- The Arrow write refuses a column or nested field whose type only shares the storage of the schema's type, with `error.TypeMismatch`; its values were reinterpreted. It still converts small integers into wider ones, unsigned into signed by value, seconds into milliseconds, date64 into days, 32-bit and 64-bit offsets, any time zone name into a UTC timestamp, and a decimal of the same scale and no higher precision.
+- Dictionary-encoded Arrow arrays are refused with `error.UnsupportedType`; their indices were written as the data. `writeRowGroupFromArrow` returns `ArrowWriteError`.
+- `zp_writer_write_row_group` refuses a batch with a null row, and `zp_writer_close` without a schema returns `ZP_ERROR_INVALID_STATE` (C and WASM).
+- `pqi validate` ends with `Invalid` when the footer's row count differs from the sum of its row groups'. `pqi cat`, `head`, `count` and `stats` count the rows of the row groups.
+- `pqi` names a nested column by its dotted path, such as `address.city`. `pqi column` rejects a name that several columns have, and lists their numbers and paths; `[2]` selects a column by its number. `pqi cat` and `head` show nested values in a table as JSON.
 - A column whose number of rows differs from its row group's returns `error.InvalidRowCount` in the row API, `readColumns` and batches with `read_ahead`. Before, the row API filled missing rows with nulls and dropped extra ones.
 - Reads refuse a column that decodes to more than 4 GiB (1 GiB on 32-bit targets) held at once, and row reads refuse more than 256 Mi values (rows times columns) per row group, with `error.AllocationLimitExceeded`. Raise the limits with `.limits`: `max_decoded_size` and `max_row_values`. C and WASM streams take `max_decoded_size` in `zp_stream_options`; the C and WASM row readers have the default limits.
 - `pqi cat` refuses to hold more than 256 Mi values (rows times columns) at once: those of a row group with `--json`, those of the file for a table. Raise the limit with `--max-values`.
@@ -21,30 +33,49 @@ All notable changes to this project will be documented in this file.
 - A fixed-length column or leaf needs a length from 1 to 2147483647, and a nested schema is at most 64 levels deep and has fields in every struct, of different names: `Writer.initWithTarget` returns `error.InvalidSchema`, `DynamicWriter.addColumn` and `addColumnNested` return `error.InvalidArgument`. So do a struct column without fields and a map column without a value type in the typed `Writer`. `DynamicWriter.setBytes` returns `error.InvalidArgument` for more than 2147483647 bytes.
 - Pages are filtered only by bounds in files that declare `column_orders`. Files written by 0.3.0 do not, so `readRowsFiltered` reads all their pages.
 - Statistics of string columns and unsigned columns no longer set the deprecated `min` and `max` fields, only `min_value` and `max_value`.
-- Zig API: `ColumnFilter.evaluate` takes the column's `format.ColumnOrder`. Removed: `SchemaNode.computeLeafLevels`, `leafPhysicalTypes`, `nested.flattenValue`, `nested.assembleValue`, `nested.assembleValues` and their types; `nested.depthSupported` is `nested.schemaSupported`. In `internals.writer`, `ByteArrayStatisticsBuilder`, `writeColumnChunkFromValues`, `writeColumnChunkWithEncoding` and `StatisticsBuilder.updateNullable` are removed, `StatisticsBuilder` and `PageIndexBuilder` take a `ColumnOrder`, and the column chunk writers take the order and the limit of the bounds. The fields `current_offset`, `began`, `current_row`, `row_set` and `value_builders` of the writers and the type `ValueBuilder` are removed; use `hasBegun()` for `began`. `GeospatialStatisticsBuilder` is removed, and `BoundingBoxBuilder` and `WkbGeometryBounder` take no allocator.
+- Zig API: `ColumnFilter.evaluate` takes the column's `format.ColumnOrder`. Removed: `SchemaNode.computeLeafLevels`, `leafPhysicalTypes`, `nested.flattenValue`, `nested.assembleValues`, `nested.FlatColumn`, `nested.FlatColumns`, `nested.FlatColumnSlice` and `nested.NestedError`. The fields `current_offset`, `began`, `current_row`, `row_set` and `value_builders` of the writers and the type `ValueBuilder` are removed; use `hasBegun()` for `began`. Also removed from `DynamicWriter`: `num_columns`, `rows_in_current_group`, `target`, `column_buffers`, `column_types`, `column_type_lengths`, `column_logical_types`, `column_names_owned`, `column_codecs`, `column_props`, `column_required`, `column_schema_nodes`, `page_index_builders` and `page_index_on`; from `Writer`: `column_chunks`, `columns_written`, `num_physical_columns`, `geo_stats_builders` and `page_index_builders`. `GeospatialStatisticsBuilder` is removed, and `BoundingBoxBuilder` and `WkbGeometryBounder` take no allocator and have no `deinit`. `format.getColumnInfo` and `format.leafColumns` give only leaves that have a physical type. The `format` functions of `DecimalValue`, `Decimal`, `Interval` and `Optional` take a `*std.Io.Writer`.
+- Zig API, `internals.writer`: `ByteArrayStatisticsBuilder`, `writeColumnChunkFromValues`, `writeColumnChunkWithEncoding`, `StatisticsBuilder.updateNullable`, `column_writer.DictHashContext` and `column_writer.values_writer` are removed. `StatisticsBuilder` and `PageIndexBuilder` take a `ColumnOrder`. `writeColumnChunkByteArrayOptionalWithEncoding`, the `Dict...` and `...WithPathArray` column chunk writers except the INT96 one, `writeDataPageWithEncoding`, the `writeDataPage*OptionalWithEncoding` and `writeDataPageByteArrayWithEncoding` functions and `encodeValuesWithEncoding`, `encodeByteArraysWithEncoding` and `encodeFixedByteArraysWithEncoding` are replaced by `writeColumnChunkOptionalWithEncoding`, `writeDataPage` and `encodeValues`. The column chunk writers take a `ValueEncoding`, the order and the limit of the bounds. `column_writer.NestedEncodingOpts` is removed. In `column_write_values.NestedEncodingOpts`, the field `values`, a `ValueEncoding`, replaces `use_dictionary`, `encoding`, `int_encoding`, `float_encoding`, `dictionary_size_limit`, `dictionary_cardinality_threshold` and `physical_type`. `rle_encoder.encodeBooleans` returns its runs after their 4-byte length.
 - A footer whose parsed metadata takes more than 16 MiB plus 64 times its size returns `error.FooterTooLarge`.
 - The Zig gzip and zstd decoders check the checksums in the data and return `error.DecompressionError` when they differ, as the C libraries do.
 - The schema of an Arrow export gives timestamps with a TIMESTAMP_MILLIS or TIMESTAMP_MICROS converted type the time zone `UTC` (`tsm:UTC`, `tsu:UTC`), as PyArrow does. On import, a timestamp with any time zone is adjusted to UTC; before, only `UTC` was.
 - `pqi validate` reports a row group above its read limit as not checked and ends with `Incomplete` (exit status 1), not `Invalid`.
 - `pqi` prints control characters and invalid UTF-8 in file text as escapes (`\n`, `\u001b`, `\xff`); `pqi cat --json` replaces invalid UTF-8 with U+FFFD.
+- `DynamicWriter.flush` and `close`, and the C and WASM row writers, return the cause of a failed column chunk, such as `error.UnsupportedCompression` (`ZP_ERROR_UNSUPPORTED`). They returned `error.WriteError` (`ZP_ERROR_IO`), which now means a write that the output refused. `DynamicWriterError` includes `ColumnWriteError`.
+- A null in a required column of an Arrow batch is `ZP_ERROR_INVALID_ARGUMENT` in C and WASM; it was `ZP_ERROR_INVALID_DATA`.
+- A memory writer whose buffer cannot grow returns `ZP_ERROR_OUT_OF_MEMORY` in C and WASM; it returned `ZP_ERROR_IO`. The write is final, as for a file.
 
 ### Fixed
+- **Data loss:** the Zig zstd encoder, the default for `.zstd`, could write wrong data for pages above 128 KiB, without an error. All releases since 0.2.0 have the fault. Files written this way cannot be repaired; write them again from their source.
+- PyArrow could not read a dictionary-encoded column chunk with one distinct value, which `DynamicWriter` writes by default for a constant column.
+- A column could be labelled with an encoding that its bytes did not have, and then no reader could read it. RLE-encoded booleans lacked their length prefix.
+- `DynamicWriter.setValue`, `setStructField` and `appendNestedValue` copy the value they are given, at any depth, as `setBytes` does. They kept the caller's byte slices until the row group was written, so a reused buffer put wrong bytes in the file.
+- TIME and TIMESTAMP in nanoseconds carried the converted type of microseconds, and `RowGroup.total_byte_size` held the compressed size instead of the uncompressed size.
+- The most specific of path, column and writer that says whether to use a dictionary decides. A dictionary that exceeds its limits gives way to the encoding that the path or column names, else to the int or float encoding; flat columns wrote PLAIN.
+- A decimal scale below 0 or above the precision is refused with `error.InvalidSchema` on Arrow import; the file could not be read.
+- Flat map columns take Arrow keys and values of logical types in their own formats, and flat list columns take large lists.
+- A C or WASM writer whose output refused the first write of the schema takes no new schema; it wrote a damaged file.
+- The WASM TypeScript declarations of the examples give `ZP_CODEC_BROTLI`, `ZP_CODEC_ZSTD` and `ZP_CODEC_LZ4_RAW` the values 4, 6 and 7. The freestanding WASM example's module exports the library's API again.
+- `libparquet.h` says that limit errors are `ZP_ERROR_OUT_OF_MEMORY`, that buffers and callbacks must outlive open streams, that an Arrow writer takes one row group, and that the row group size has no effect on it.
+- `pqi cat` (table) dropped rows when the footer's row count was lower than the row groups', and `pqi page-index` reported a file with damaged indexes as having none.
+- The lz4 and C gzip decoders refuse data for a page declared as empty, and the C gzip decoder counts every member against the declared size. A V2 page that declares no value bytes no longer reads its stored bytes as values.
+- An allocation failure leaked memory in a gzip write, and failed C opens leaked the footer or a file descriptor.
+- README, COMPRESSION.md and the module documentation had samples that did not compile and said that page checksums are validated by default.
 - The Zig gzip encoder wrote invalid data when a Huffman code needed more bits than deflate allows, which skewed data causes. Files written with it cannot be read back.
-- The Zig brotli decoder returned wrong data or an error for valid data: 22-letter dictionary words, uppercase transforms of letters outside ASCII, dictionary words after more output than the window holds, a first block switch to the previous type, and a last code near the end of the data.
+- The Zig brotli decoder returned wrong data or an error for valid data: 22-letter dictionary words, uppercase transforms of letters outside ASCII, dictionary words after more output than the window holds, a first block switch to the previous type, a last code near the end of the data, and dictionary words followed by " of the ".
 - The Zig zstd decoder refused pages with a window above 8 MiB, among them every page above 8 MiB that the Zig encoder writes.
 - The C gzip decoder (`c-gzip`) refused pages that compress more than 1000 times and pages above 256 MiB.
 - Min and max statistics and the ColumnIndex of unsigned integers, FLOAT16 and decimals stored as bytes were in the order of the stored bytes, and readers skipped rows that match a filter. They are computed in the order of the column's type. Zero bounds of FLOAT, DOUBLE and FLOAT16 are written as -0.0 and +0.0, a column with a page of only NaN has no ColumnIndex, and INTERVAL, GEOMETRY, GEOGRAPHY and INT96 columns have no bounds.
 - `readRowsFiltered` skipped pages that hold a match: it compared the bounds of unsigned and decimal columns as signed integers or plain bytes, dropped pages with a NaN for `!=`, and read an `i32` predicate on an INT64 column from the low 4 bytes of the bounds. A filter on an unsigned column takes the bits of the value.
-- `pqi stats` and `pqi page-index` print unsigned values as unsigned.
+- `pqi` prints unsigned values as unsigned, in bounds and in rows.
 - A nested column with an optional node directly inside another one was written with more levels than its schema has, so that `[7, null]` read back as `[null, null]`.
-- A column write of the typed `Writer` that failed could be followed by one that succeeded and left wrong data: a retried column read back values of the failed write, and a column refused for its row count could not be written again. Every operation of both writers now takes effect whole or not at all, and can be repeated. After a write that the output refused, every later write returns `error.WriteError`.
+- A column write of the typed `Writer` that failed could be followed by one that succeeded and left wrong data: a retried column read back values of the failed write, and a column refused for its row count could not be written again. Every operation of both writers now takes effect whole or not at all, and can be repeated. After a write that the output refused, every later write returns the output's error again, also `error.OutOfMemory` of a buffer that could not grow.
 - `writeRowGroupFromArrow` and `zp_writer_write_row_group` write the batch whole or not at all. Before, a batch with an error in a later column kept the earlier ones, and the corrected batch was refused with `ColumnAlreadyWritten`.
 - Arrow batches with nested columns return `error.OutOfMemory` and `error.IntegerOverflow` for these causes; both were `error.TypeMismatch`.
 - In Arrow batches, a value that no row holds, such as one under a null struct or list, no longer fails the write when it is out of range. A null map key is refused; the bytes under it were written as the key.
 - Lists of FLOAT16, fixed-size binary and decimals of more than 18 digits could not be written with a schema from `importSchemaFromArrow`.
 - A nested struct with two fields of the same name was written with the values of the first in both; such a schema is refused.
 - `DynamicWriter.setStructField` for a field that is already set replaces its value; the second value was ignored. A struct built as a map key got the field names of the struct in the map's value. `beginStruct` returns `error.InvalidState` where the schema has no struct.
-- `Writer.close` after a write that the output refused returns `error.WriteError`, not `error.ColumnNotWritten`.
+- `Writer.close` after a write that the output refused returns the output's error, not `error.ColumnNotWritten`.
 - An allocation failure could leave the `geo` metadata or the properties of a column path out of the file without an error.
 - A nested struct without fields was written to a file that could not be read; it is refused.
 - A nested schema with 128 or more definition levels, as 64 maps in each other give, panicked on write, and so did reading such a file.
@@ -54,19 +85,22 @@ All notable changes to this project will be documented in this file.
 - Closing a WASM reader or writer opened on callbacks leaked their context.
 - `TimestampInt96.fromMicros`, `fromMillis` and `fromSeconds` saturate; large values overflowed.
 - Reading files with thousands of columns, `pqi stats` and `pqi column` looked up each column by walking the whole schema.
-- `pqi column` printed the wrong names for the columns of files with nested columns.
+- `pqi column`, `rowgroups`, `size`, `page-index` and `schema` printed wrong or ambiguous names for the columns of files with nested columns.
 - In a list of structs, a list or map field with several items moved the next field's first value into the previous row on write (`DynamicWriter`).
 - DELTA_BINARY_PACKED encoding of integers whose differences overflow the column's type.
 - Import of large lists (`+L`) nested in another type read their offsets as 32-bit.
 - `DynamicWriter.addRow` adds nothing when a required column is not set; `flush` keeps the bytes of a row not yet added; `addColumn` copies the CRS of geometry and geography columns.
 - `SchemaNode.buildFromElements` reads a repeated group with several fields as the list's element.
-- `Uuid.parse` compiles.
+- `Uuid.parse` compiles, and so does printing a `DecimalValue`, `Decimal`, `Interval` or `Optional` with `{f}`.
 - `pqi stats` crashed on files with nested columns.
 - `pqi head`, `pqi cat` (table) and `pqi validate` read wide row groups a few columns at a time.
 - A dictionary page shorter than its value count returns `error.EndOfData`; it returned `error.OutOfMemory`.
 - `zp_row_reader_open_file` leaked an allocation when the file could not be opened.
 
 ### Security
+- A zstd page that holds more than it declares aborted the process; it returns `error.DecompressionError`.
+- A `read_at` callback that reports more bytes than its buffer holds fails the read; the reader read outside the buffer (C and WASM).
+- An Arrow array whose offset plus length exceeds the largest int64 is refused; it crashed the writer.
 - Arrow batches with an array of the null type in a nested column, or with a list whose unused elements have no buffers, crashed the writer; the first is an error and the second is written.
 - Memory errors: the C and WASM row readers freed uninitialised column names; the C codecs freed the output twice on corrupt data (`c-only` and `c-<codec>` builds); the WASM row readers freed the callback adapter twice when an open failed; the Arrow list and map writers freed unset rows after a value out of range; `PageIterator` freed page statistics twice; Arrow export could describe more data than a buffer holds.
 - Panics and stack overflows: RLE runs of bit widths 25 to 31, damaged brotli data, nested LIST schemas, nested WKB collections, and malformed footers in `pqi`.

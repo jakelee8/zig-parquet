@@ -207,14 +207,14 @@ test "SeekableReader can be passed to functions" {
     const test_data = "Function parameter test";
     var buf_reader = BufferReader.init(test_data);
 
-    // This simulates how Reader.init() would use SeekableReader
+    // This simulates how `parseFooter` uses SeekableReader
     const result = try readFooterSize(buf_reader.reader());
     try std.testing.expectEqual(@as(u64, test_data.len), result);
 }
 
-/// Helper function that accepts SeekableReader - simulates future Reader usage
+/// Helper function that accepts SeekableReader - as `parseFooter` does
 fn readFooterSize(reader: SeekableReader) !u64 {
-    // This is the pattern that will be used in Reader.init()
+    // This is the pattern of `parseFooter`
     const size = reader.size();
     if (size < 12) return error.FileTooSmall;
 

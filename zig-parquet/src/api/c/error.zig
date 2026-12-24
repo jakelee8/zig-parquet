@@ -138,6 +138,7 @@ pub fn mapError(err: anyerror) c_int {
         error.InvalidArgument,
         error.InvalidFixedLength,
         error.ValueTooLarge,
+        error.NullInRequiredColumn,
         error.TooManyRows,
         error.TooManyValues,
         => ZP_ERROR_INVALID_ARGUMENT,

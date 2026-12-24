@@ -88,7 +88,9 @@ fn printUsage(io: std.Io) !void {
         \\  count <file>               Print row count
         \\  rowgroups <file>           Show per-row-group details
         \\  size <file>                Show file size breakdown with percentages
-        \\  column <file> [cols...]    Column detail across row groups
+        \\  column <file> [cols...]    Column detail across row groups; name a nested column
+        \\                             by its dotted path, such as address.city,
+        \\                             or by its number in rowgroups, such as '[2]'
         \\  validate <file>            Validate file integrity (incl. CRC checksums)
         \\  page-index <file>          Show OffsetIndex + ColumnIndex (pages per chunk)
         \\

@@ -921,7 +921,7 @@ test "round-trip statistics all nulls" {
 }
 
 // =============================================================================
-// DynamicWriter/DynamicReader round-trip tests (converted from RowWriter/RowReader)
+// DynamicWriter/DynamicReader round-trip tests
 // =============================================================================
 
 fn deferFreeRows(allocator: std.mem.Allocator, rows: []DynRow) void {

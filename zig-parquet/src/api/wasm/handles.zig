@@ -8,6 +8,7 @@
 const std = @import("std");
 const ErrorContext = @import("../../api/c/error.zig").ErrorContext;
 
+const handle_helpers = @import("../handle_helpers.zig");
 const format = @import("../../core/format.zig");
 const arrow = @import("../../core/arrow.zig");
 const arrow_batch = @import("../../core/arrow_batch.zig");
@@ -33,81 +34,11 @@ pub const ArrowArray = arrow.ArrowArray;
 pub const Writer = core_writer.Writer;
 pub const ColumnDef = column_def_mod.ColumnDef;
 
-const safe = @import("../../core/safe.zig");
-
 pub const SchemaNode = schema_mod.SchemaNode;
 
 const Allocator = std.mem.Allocator;
 
 const backing_allocator = std.heap.page_allocator;
-
-// ============================================================================
-// Arrow struct wrapper (shared by WASI and freestanding)
-// ============================================================================
-
-const StructWrapperData = struct {
-    allocator: std.mem.Allocator,
-    child_arrays: []ArrowArray,
-    child_ptrs: []*ArrowArray,
-    buffers_storage: [1]?*anyopaque,
-};
-
-pub const StructWrapperResult = struct {
-    array: ArrowArray,
-};
-
-pub fn wrapColumnsAsStruct(
-    allocator: std.mem.Allocator,
-    arrays: []ArrowArray,
-    schema: *const ArrowSchema,
-) !StructWrapperResult {
-    const n = arrays.len;
-
-    const pd = try allocator.create(StructWrapperData);
-    errdefer allocator.destroy(pd);
-
-    pd.child_arrays = try allocator.alloc(ArrowArray, n);
-    errdefer allocator.free(pd.child_arrays);
-    @memcpy(pd.child_arrays, arrays);
-
-    pd.child_ptrs = try allocator.alloc(*ArrowArray, n);
-    errdefer allocator.free(pd.child_ptrs);
-    for (pd.child_arrays, 0..) |*a, i| {
-        pd.child_ptrs[i] = a;
-    }
-
-    pd.buffers_storage = .{null};
-    pd.allocator = allocator;
-
-    const num_rows: i64 = if (n > 0) arrays[0].length else 0;
-
-    _ = schema;
-    return .{
-        .array = .{
-            .length = num_rows,
-            .null_count = 0,
-            .offset = 0,
-            .n_buffers = 1,
-            .n_children = safe.castTo(i64, n) catch return error.OutOfMemory,
-            .buffers = &pd.buffers_storage,
-            .children = @ptrCast(pd.child_ptrs.ptr),
-            .dictionary = null,
-            .release = &structWrapperRelease,
-            .private_data = @ptrCast(pd),
-        },
-    };
-}
-
-fn structWrapperRelease(arr: *ArrowArray) callconv(.c) void {
-    const pd: *StructWrapperData = @ptrCast(@alignCast(arr.private_data));
-    const allocator = pd.allocator;
-
-    for (pd.child_arrays) |*child| child.doRelease();
-    allocator.free(pd.child_arrays);
-    allocator.free(pd.child_ptrs);
-    allocator.destroy(pd);
-    arr.release = null;
-}
 
 // ============================================================================
 // Callback readers and writers with their context
@@ -277,12 +208,16 @@ const WriterBackend = union(enum) {
 
 pub const WriterHandle = struct {
     allocator: Allocator,
-    writer: ?*Writer = null,
+    state: union(enum) {
+        no_schema,
+        /// The output refused the magic. Another Writer would count its offsets from 0, so the
+        /// handle takes none.
+        refused,
+        open: *Writer,
+    } = .no_schema,
     backend: WriterBackend,
     column_defs: ?[]ColumnDef = null,
     err_ctx: ErrorContext = .{},
-    transport_failed: bool = false,
-    row_group_size: ?usize = null,
 
     pub fn openMemory() !*WriterHandle {
         const allocator = backing_allocator;
@@ -319,8 +254,26 @@ pub const WriterHandle = struct {
         };
     }
 
+    /// The Arrow writer, once a schema is set.
+    pub fn writer(self: *const WriterHandle) ?*Writer {
+        return switch (self.state) {
+            .open => |w| w,
+            .no_schema, .refused => null,
+        };
+    }
+
+    /// Whether the output refused a write, which ends the handle. The writer holds that
+    /// failure.
+    pub fn outputRefused(self: *const WriterHandle) bool {
+        return switch (self.state) {
+            .no_schema => false,
+            .refused => true,
+            .open => |w| w.target_writer.failure != null,
+        };
+    }
+
     pub fn setSchema(self: *WriterHandle, schema: *const ArrowSchema) !void {
-        if (self.writer != null) return error.InvalidState;
+        if (self.state != .no_schema) return error.InvalidState;
 
         const allocator = self.allocator;
         const col_defs = try arrow_batch.importSchemaFromArrow(allocator, schema);
@@ -329,22 +282,27 @@ pub const WriterHandle = struct {
 
         const w = try allocator.create(Writer);
         errdefer allocator.destroy(w);
-        w.* = try Writer.initWithTarget(allocator, self.getTarget(), col_defs);
+        w.* = Writer.initWithTarget(allocator, self.getTarget(), col_defs) catch |e| {
+            // A callback refuses a write with this error only. A memory buffer that could not
+            // grow has taken nothing of the magic, so another Writer can start in it.
+            if (e == error.WriteError) self.state = .refused;
+            return e;
+        };
 
-        self.writer = w;
+        self.state = .{ .open = w };
         self.column_defs = col_defs;
     }
 
+    /// Without a schema there is no file to finalize: `error.InvalidState`.
     pub fn close(self: *WriterHandle) !void {
-        if (self.writer) |w| {
-            try w.close();
-        }
+        const w = self.writer() orelse return error.InvalidState;
+        try w.close();
     }
 
     pub fn deinit(self: *WriterHandle) void {
         const allocator = self.allocator;
 
-        if (self.writer) |w| {
+        if (self.writer()) |w| {
             w.deinit();
             allocator.destroy(w);
         }
@@ -375,8 +333,7 @@ pub const RowReaderHandle = struct {
     reader: core_dynamic.DynamicReader,
     current_rows: ?[]value_mod.Row = null,
     cursor: usize = 0,
-    col_names: [][:0]u8 = &.{},
-    num_top_columns: usize = 0,
+    col_names: [][:0]u8,
     auto_rg_index: usize = 0,
     err_ctx: ErrorContext = .{},
 
@@ -406,38 +363,14 @@ pub const RowReaderHandle = struct {
         return finishInit(allocator, dr);
     }
 
-    fn finishInit(allocator: Allocator, dr: core_dynamic.DynamicReader) !*RowReaderHandle {
-        const handle = allocator.create(RowReaderHandle) catch |e| {
-            var dr_mut = dr;
-            dr_mut.deinit();
-            return e;
-        };
-        handle.* = .{ .allocator = allocator, .reader = dr };
-        handle.cacheColumnNames() catch |e| {
-            handle.reader.deinit();
-            allocator.destroy(handle);
-            return e;
-        };
+    fn finishInit(allocator: Allocator, reader: core_dynamic.DynamicReader) !*RowReaderHandle {
+        var owned = reader;
+        errdefer owned.deinit();
+        const col_names = try handle_helpers.columnNames(allocator, owned.metadata.schema);
+        errdefer handle_helpers.freeColumnNames(allocator, col_names);
+        const handle = try allocator.create(RowReaderHandle);
+        handle.* = .{ .allocator = allocator, .reader = owned, .col_names = col_names };
         return handle;
-    }
-
-    fn cacheColumnNames(self: *RowReaderHandle) !void {
-        const schema = self.reader.metadata.schema;
-        const indices = try format.topLevelIndices(self.allocator, schema);
-        defer self.allocator.free(indices);
-
-        const names = try self.allocator.alloc([:0]u8, indices.len);
-        var filled: usize = 0;
-        errdefer {
-            for (names[0..filled]) |name| self.allocator.free(name);
-            self.allocator.free(names);
-        }
-        for (names, indices) |*name, idx| {
-            name.* = try self.allocator.dupeSentinel(u8, schema[idx].name, 0);
-            filled += 1;
-        }
-        self.col_names = names;
-        self.num_top_columns = names.len;
     }
 
     pub fn freeCurrentRows(self: *RowReaderHandle) void {
@@ -490,8 +423,7 @@ pub const RowReaderHandle = struct {
 
     pub fn close(self: *RowReaderHandle) void {
         self.freeCurrentRows();
-        for (self.col_names) |name| self.allocator.free(name);
-        if (self.col_names.len > 0) self.allocator.free(self.col_names);
+        handle_helpers.freeColumnNames(self.allocator, self.col_names);
         self.reader.deinit();
         self.allocator.destroy(self);
     }
@@ -557,7 +489,6 @@ pub const RowWriterHandle = struct {
     backend: WriterBackend,
     writer: DynamicWriter,
     err_ctx: ErrorContext = .{},
-    transport_failed: bool = false,
 
     pub fn openMemory() !*RowWriterHandle {
         const allocator = backing_allocator;

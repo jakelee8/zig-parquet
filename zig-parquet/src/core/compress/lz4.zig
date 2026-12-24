@@ -36,23 +36,18 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
 
     const written = lz4CompressBlock(data, dst);
 
-    return allocator.realloc(dst, written) catch return error.OutOfMemory;
+    return allocator.realloc(dst, written);
 }
 
 /// Decompress LZ4 raw block format (pure Zig)
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
-
-    if (uncompressed_size == 0) {
-        return allocator.alloc(u8, 0) catch return error.OutOfMemory;
-    }
-
     const dst = allocator.alloc(u8, uncompressed_size) catch return error.OutOfMemory;
     errdefer allocator.free(dst);
 
     const written = lz4DecompressBlock(compressed, dst) catch return error.DecompressionError;
 
     // `uncompressed_size` bounds the output; some files declare more than the data holds.
-    return allocator.realloc(dst, written) catch return error.OutOfMemory;
+    return allocator.realloc(dst, written);
 }
 
 // =========================================================================

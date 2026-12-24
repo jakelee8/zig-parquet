@@ -64,8 +64,9 @@ pub fn build(b: *std.Build) void {
         .root_module = integration_test_mod,
     });
     const run_integration_tests = b.addRunArtifact(integration_tests);
-    // Integration tests depend on the executable being built
+    // The tests run the installed executable, so it is an input of their result.
     run_integration_tests.step.dependOn(b.getInstallStep());
+    run_integration_tests.addFileInput(exe.getEmittedBin());
 
     // Combined test step
     const test_step = b.step("test", "Run all tests");

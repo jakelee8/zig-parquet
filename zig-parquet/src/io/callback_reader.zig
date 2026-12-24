@@ -12,7 +12,7 @@
 //!     .size_fn = mySize,
 //! };
 //! const seekable = cb.reader();
-//! var reader = try Reader.initFromSeekable(allocator, seekable);
+//! var reader = try DynamicReader.initFromSeekable(allocator, seekable, .{});
 //! ```
 
 const std = @import("std");

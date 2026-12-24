@@ -6,9 +6,9 @@
 //! ```zig
 //! const parquet = @import("parquet");
 //!
-//! var writer = try parquet.Writer.init(allocator, file, &.{
-//!     .{ .name = "id", .type = .int64, .optional = true },
-//!     .{ .name = "name", .type = .byte_array, .optional = true },
+//! var writer = try parquet.writeToFile(allocator, file, io, &.{
+//!     .{ .name = "id", .type_ = .int64, .optional = true },
+//!     .{ .name = "name", .type_ = .byte_array, .optional = true },
 //! });
 //! defer writer.deinit();
 //!
@@ -40,9 +40,11 @@ const column_def_mod = @import("column_def.zig");
 const write_target = @import("write_target.zig");
 const page_index_writer = @import("page_index_writer.zig");
 const values_writer = @import("column_write_values.zig");
+const page_writer = @import("page_writer.zig");
 const leaf_table = @import("leaf_table.zig");
 
 const Optional = types.Optional;
+const ValueEncoding = page_writer.ValueEncoding;
 const Leaf = leaf_table.Leaf;
 const WrittenChunk = column_writer.WrittenChunk;
 const LeafEntries = values_writer.LeafEntries;
@@ -96,8 +98,9 @@ pub const WriterError = types.WriterError;
 ///
 /// Each column write and `close` take effect whole or not at all: after an error the call can
 /// be repeated, and what it had already written stays in the file as unused bytes. Only a
-/// write that the target refused is final: every later write and `close` then return
-/// `error.WriteError`.
+/// write that the target refused is final: every later write and `close` then return the
+/// target's error again, also when that is `error.OutOfMemory` of a buffer that could not
+/// grow.
 pub const Writer = struct {
     allocator: std.mem.Allocator,
     target_writer: WriteTargetWriter,
@@ -116,10 +119,13 @@ pub const Writer = struct {
 
     sorting_columns: ?[]const format.SortingColumn = null,
 
-    /// Target size of a data page, in bytes. Null writes each column chunk as one data page.
-    /// Pages of list, struct and map columns end only before a row, so a page holds whole
-    /// rows and can exceed this size. Applies to the columns written after it is set.
-    max_page_size: ?usize = null,
+    /// Target size of a data page, in bytes. A value or row larger than it gets a page of its
+    /// own, and pages of list, struct and map columns end only before a row. Null writes each
+    /// column chunk as one data page. Reading a page above 128 MiB needs a raised
+    /// `max_page_size` read limit, and this library reads no page of more than 64 Mi entries
+    /// at any limit; a page holds up to eight entries per byte of this size. Applies to the
+    /// columns written after it is set.
+    max_page_size: ?usize = page_writer.default_max_page_size,
     /// Write an OffsetIndex and a ColumnIndex for every column chunk, after the column data
     /// and before the footer, and point the chunk's metadata at them. Set before writing
     /// columns: once a column is written, writing another column or closing with a
@@ -158,6 +164,9 @@ pub const Writer = struct {
         errdefer schema_arena.deinit();
         const schema = try buildSchema(schema_arena.allocator(), columns);
         const leaves = try leaf_table.build(schema_arena.allocator(), schema);
+        for (columns, leaves) |column, column_leaves| for (column_leaves) |leaf| {
+            if (!page_writer.fits(column.value_encoding, leaf.info.physicalType())) return error.UnsupportedEncoding;
+        };
         const slots = allocator.alloc(?WrittenChunk, leaf_table.count(leaves)) catch return error.OutOfMemory;
         errdefer allocator.free(slots);
         @memset(slots, null);
@@ -173,7 +182,7 @@ pub const Writer = struct {
             .leaves = leaves,
             .slots = slots,
         };
-        self.target_writer.write(format.PARQUET_MAGIC) catch return error.WriteError;
+        try self.target_writer.write(format.PARQUET_MAGIC);
         return self;
     }
 
@@ -186,17 +195,6 @@ pub const Writer = struct {
         if (self._backend_cleanup) |cleanup| {
             cleanup.deinit_fn(cleanup.ptr, self.allocator);
         }
-    }
-
-    /// Map Zig type to Parquet PhysicalType at comptime
-    fn physicalTypeFor(comptime T: type) format.PhysicalType {
-        return if (T == i32) .int32
-        else if (T == i64) .int64
-        else if (T == f32) .float
-        else if (T == f64) .double
-        else if (T == bool) .boolean
-        else if (T == []const u8) .byte_array
-        else @compileError("Unsupported column type: " ++ @typeName(T));
     }
 
     /// Write a column (non-nullable)
@@ -230,7 +228,7 @@ pub const Writer = struct {
     /// Works for both required and optional columns (uses schema to control def levels).
     /// Supports: i32, i64, f32, f64, bool, []const u8
     pub fn writeColumnOptional(self: *Self, comptime T: type, column_index: usize, values: []const Optional(T)) WriterError!void {
-        const physical_type = comptime physicalTypeFor(T);
+        const physical_type = comptime page_writer.physicalTypeOf(T);
         const leaves = try self.validateColumnWrite(column_index, physical_type);
         const rows = try self.checkWrite(leaves, values.len);
         const leaf = leaves[0];
@@ -241,37 +239,21 @@ pub const Writer = struct {
         const builder = if (page_index) |*p| p else null;
         const writer = self.target_writer.writer();
         const bounds = self.chunkBounds(leaf);
-        const result = if (T == []const u8)
-            column_writer.writeColumnChunkByteArrayOptionalWithEncoding(
-                self.allocator,
-                writer,
-                leaf.path,
-                values,
-                col_def.optional,
-                self.target_writer.position,
-                col_def.codec,
-                .plain,
-                self.max_page_size,
-                true, // write_page_checksum
-                builder,
-                bounds,
-            ) catch |e| return mapColumnError(e)
-        else
-            column_writer.writeColumnChunkOptionalWithEncoding(
-                T,
-                self.allocator,
-                writer,
-                leaf.path,
-                values,
-                col_def.optional,
-                self.target_writer.position,
-                col_def.codec,
-                .plain,
-                self.max_page_size,
-                true, // write_page_checksum
-                builder,
-                bounds,
-            ) catch |e| return mapColumnError(e);
+        const result = column_writer.writeColumnChunkOptionalWithEncoding(
+            T,
+            self.allocator,
+            writer,
+            leaf.path,
+            values,
+            col_def.optional,
+            self.target_writer.position,
+            col_def.codec,
+            .of(col_def.value_encoding),
+            self.max_page_size,
+            true, // write_page_checksum
+            builder,
+            bounds,
+        ) catch |e| return self.target_writer.failure orelse e;
 
         var chunk: WrittenChunk = .init(result, page_index);
         if (T == []const u8) chunk.bbox = boundingBox(col_def, values);
@@ -311,12 +293,12 @@ pub const Writer = struct {
             col_def.optional,
             self.target_writer.position,
             col_def.codec,
-            col_def.value_encoding,
+            .of(col_def.value_encoding),
             self.max_page_size,
             true, // write_page_checksum
             if (page_index) |*p| p else null,
             self.chunkBounds(leaf),
-        ) catch |e| return mapColumnError(e);
+        ) catch |e| return self.target_writer.failure orelse e;
 
         var chunk: WrittenChunk = .init(result, page_index);
         chunk.bbox = boundingBox(col_def, values);
@@ -341,7 +323,7 @@ pub const Writer = struct {
         column_index: usize,
         lists: []const Optional([]const Optional(T)),
     ) WriterError!void {
-        const pt = comptime physicalTypeFor(T);
+        const pt = comptime page_writer.physicalTypeOf(T);
         const leaves = try self.validateListColumnWrite(column_index, pt);
         const rows = try self.checkWrite(leaves, lists.len);
         const col_def = self.columns[column_index];
@@ -374,7 +356,7 @@ pub const Writer = struct {
             },
         };
 
-        const chunk = try self.writeEntries(T, leaves[0], &leaf, max_def, 1, col_def.codec);
+        const chunk = try self.writeEntries(T, leaves[0], &leaf, max_def, 1, col_def);
         self.commit(leaves, &.{chunk}, rows);
     }
 
@@ -405,7 +387,7 @@ pub const Writer = struct {
         values: []const ?T,
         parent_nulls: []const bool,
     ) WriterError!void {
-        const physical_type = comptime physicalTypeFor(T);
+        const physical_type = comptime page_writer.physicalTypeOf(T);
         const leaves = try self.validateStructFieldWrite(struct_col_index, field_index, physical_type);
         if (parent_nulls.len != values.len) return error.RowCountMismatch;
         const rows = try self.checkWrite(leaves, values.len);
@@ -432,7 +414,7 @@ pub const Writer = struct {
             }
         }
 
-        const chunk = try self.writeEntries(T, leaves[0], &leaf, max_def, 0, col_def.codec);
+        const chunk = try self.writeEntries(T, leaves[0], &leaf, max_def, 0, col_def);
         self.commit(leaves, &.{chunk}, rows);
     }
 
@@ -465,8 +447,8 @@ pub const Writer = struct {
         column_index: usize,
         maps: []const Optional([]const MapEntry(K, V)),
     ) WriterError!void {
-        const key_pt = comptime zigTypeToPhysicalType(K);
-        const value_pt = comptime zigTypeToPhysicalType(V);
+        const key_pt = comptime page_writer.physicalTypeOf(K);
+        const value_pt = comptime page_writer.physicalTypeOf(V);
         const leaves = try self.validateMapColumnWrite(column_index, key_pt, value_pt);
         const rows = try self.checkWrite(leaves, maps.len);
         const col_def = self.columns[column_index];
@@ -507,9 +489,9 @@ pub const Writer = struct {
             },
         };
 
-        var key_chunk = try self.writeEntries(K, leaves[0], &keys, key_max_def, 1, col_def.codec);
+        var key_chunk = try self.writeEntries(K, leaves[0], &keys, key_max_def, 1, col_def);
         errdefer key_chunk.deinit(self.allocator);
-        const value_chunk = try self.writeEntries(V, leaves[1], &vals, value_max_def, 1, col_def.codec);
+        const value_chunk = try self.writeEntries(V, leaves[1], &vals, value_max_def, 1, col_def);
         self.commit(leaves, &.{ key_chunk, value_chunk }, rows);
     }
 
@@ -521,16 +503,6 @@ pub const Writer = struct {
         maps: []const Optional([]const MapEntry([]const u8, i32)),
     ) WriterError!void {
         return self.writeMapColumn([]const u8, i32, column_index, maps);
-    }
-
-    fn zigTypeToPhysicalType(comptime T: type) format.PhysicalType {
-        if (T == i32) return .int32;
-        if (T == i64) return .int64;
-        if (T == f32) return .float;
-        if (T == f64) return .double;
-        if (T == bool) return .boolean;
-        if (T == []const u8) return .byte_array;
-        @compileError("Unsupported map key/value type");
     }
 
     /// Write a column using the Value type for nested data.
@@ -550,7 +522,7 @@ pub const Writer = struct {
     /// const list_node = SchemaNode{ .list = &struct_node };
     ///
     /// const columns = [_]ColumnDef{ColumnDef.fromNode("items", &list_node)};
-    /// var writer = try Writer.init(allocator, file, &columns);
+    /// var writer = try parquet.writeToFile(allocator, file, io, &columns);
     ///
     /// // Write data as Value
     /// const row_values = [_]Value{...};  // Array of list values, one per row
@@ -591,7 +563,7 @@ pub const Writer = struct {
                 inline else => |_, kind| blk: {
                     const committed = entries.committed(kind);
                     const levels: values_writer.Levels = .{ .def = committed.def, .rep = committed.rep, .max_def = entries.max_def, .max_rep = leaf.info.max_rep_level };
-                    break :blk try self.writeLeaf(kind, leaf, committed.values, levels, col_def.codec);
+                    break :blk try self.writeLeaf(kind, leaf, committed.values, levels, col_def);
                 },
             };
             written += 1;
@@ -620,7 +592,7 @@ pub const Writer = struct {
     pub fn close(self: *Self) WriterError!void {
         if (self.state == .closed) return error.InvalidState;
         // Before the check for missing columns, of which a refused write is the cause.
-        if (self.target_writer.failure != null) return error.WriteError;
+        if (self.target_writer.failure) |failure| return failure;
 
         try self.checkPageIndexUnchanged();
         // Callers set `schema_name` after init.
@@ -635,16 +607,12 @@ pub const Writer = struct {
             // Every ColumnIndex, then every OffsetIndex; DynamicWriter uses the same order.
             for (std.enums.values(column_writer.PageIndexPart)) |part| {
                 for (self.slots, chunks) |*slot, *chunk| {
-                    slot.*.?.writePageIndex(self.allocator, &self.target_writer, part, chunk) catch |e| return switch (e) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        error.WriteError => error.WriteError,
-                        error.IntegerOverflow => error.IntegerOverflow,
-                    };
+                    try slot.*.?.writePageIndex(self.allocator, &self.target_writer, part, chunk);
                 }
             }
         }
         try self.writeFooter(chunks);
-        self.target_writer.close() catch return error.WriteError;
+        try self.target_writer.close();
 
         self.state = .closed;
     }
@@ -660,31 +628,7 @@ pub const Writer = struct {
 
     /// Writes the footer of the one row group of `chunks`, its length and the closing magic.
     fn writeFooter(self: *Self, chunks: []format.ColumnChunk) WriterError!void {
-        var total_byte_size: i64 = 0;
-        // The first page of the row group. Columns are written in any order, and a failed write
-        // leaves unused bytes.
-        var file_offset = self.target_writer.position;
-        for (chunks) |chunk| {
-            file_offset = @min(file_offset, chunk.file_offset);
-            if (chunk.meta_data) |md| {
-                total_byte_size = std.math.add(i64, total_byte_size, md.total_compressed_size) catch return error.IntegerOverflow;
-            }
-        }
-
-        const row_group = format.RowGroup{
-            .columns = chunks,
-            .total_byte_size = total_byte_size,
-            .num_rows = self.num_rows orelse 0,
-            .sorting_columns = self.sorting_columns,
-            .file_offset = file_offset,
-            .total_compressed_size = total_byte_size,
-            .ordinal = 0,
-        };
-
-        // Build row groups array
-        const row_groups = self.allocator.alloc(format.RowGroup, 1) catch return error.OutOfMemory;
-        defer self.allocator.free(row_groups);
-        row_groups[0] = row_group;
+        var row_groups = [_]format.RowGroup{try column_writer.rowGroup(chunks, self.num_rows orelse 0, 0, self.sorting_columns)};
 
         // Build GeoParquet metadata if there are geospatial columns
         const geo_metadata = try self.buildGeoParquetMetadata();
@@ -709,7 +653,7 @@ pub const Writer = struct {
             .version = 1,
             .schema = self.schema,
             .num_rows = self.num_rows orelse 0,
-            .row_groups = row_groups,
+            .row_groups = &row_groups,
             .key_value_metadata = key_value_slice,
             .created_by = "zig-parquet",
         };
@@ -724,7 +668,7 @@ pub const Writer = struct {
         var len_buf: [4]u8 = undefined;
         std.mem.writeInt(u32, &len_buf, try safe.castTo(u32, footer.len), .little);
         for ([_][]const u8{ footer, &len_buf, format.PARQUET_MAGIC }) |part| {
-            self.target_writer.write(part) catch return error.WriteError;
+            try self.target_writer.write(part);
         }
     }
 
@@ -1024,29 +968,13 @@ pub const Writer = struct {
             }
         }
 
-        // Set converted_type for older Parquet readers that don't support LogicalType
-        const converted_type: ?i32 = if (logical_type) |lt| blk: {
-            break :blk switch (lt) {
-                .decimal => format.ConvertedType.DECIMAL,
-                .date => format.ConvertedType.DATE,
-                .time => |t| if (t.unit == .millis) format.ConvertedType.TIME_MILLIS else format.ConvertedType.TIME_MICROS,
-                .timestamp => |t| if (t.unit == .millis) format.ConvertedType.TIMESTAMP_MILLIS else format.ConvertedType.TIMESTAMP_MICROS,
-                .string => format.ConvertedType.UTF8,
-                .json => format.ConvertedType.JSON,
-                .bson => format.ConvertedType.BSON,
-                .enum_ => format.ConvertedType.ENUM,
-                .uuid => null, // No converted_type for UUID (new logical type only)
-                else => null,
-            };
-        } else null;
-
         return .{
             .type_ = type_,
             .type_length = type_length,
             .repetition_type = rep_type,
             .name = name,
             .num_children = null,
-            .converted_type = converted_type,
+            .converted_type = if (logical_type) |lt| convertedTypeOf(lt) else null,
             .scale = scale,
             .precision = precision,
             .field_id = null,
@@ -1302,10 +1230,10 @@ pub const Writer = struct {
         entries: *const LeafEntries(T),
         max_def: u8,
         max_rep: u8,
-        codec: format.CompressionCodec,
+        col_def: ColumnDef,
     ) WriterError!WrittenChunk {
         const levels: values_writer.Levels = .{ .def = entries.def.items, .rep = entries.rep.items, .max_def = max_def, .max_rep = max_rep };
-        return self.writeLeaf(comptime values_writer.kindOf(T), leaf, entries.values.items, levels, codec);
+        return self.writeLeaf(comptime values_writer.kindOf(T), leaf, entries.values.items, levels, col_def);
     }
 
     /// Writes the column chunk of a nested leaf. Pages end only before a row; with
@@ -1316,7 +1244,7 @@ pub const Writer = struct {
         leaf: Leaf,
         values: []const values_writer.Elem(kind),
         levels: values_writer.Levels,
-        codec: format.CompressionCodec,
+        col_def: ColumnDef,
     ) WriterError!WrittenChunk {
         var page_index = self.pageIndexFor(leaf);
         errdefer if (page_index) |*p| p.deinit();
@@ -1328,40 +1256,34 @@ pub const Writer = struct {
             values,
             levels,
             self.target_writer.position,
-            codec,
+            col_def.codec,
             self.chunkBounds(leaf),
             .{
+                .values = .of(col_def.value_encoding),
                 .max_page_size = self.max_page_size,
                 .page_index = if (page_index) |*p| p else null,
             },
-        ) catch |e| return mapColumnError(e);
+        ) catch |e| return self.target_writer.failure orelse e;
         return .init(result, page_index);
-    }
-
-    fn mapColumnError(e: column_writer.ColumnWriteError) WriterError {
-        return switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.WriteError => error.WriteError,
-            error.InvalidFixedLength => error.InvalidFixedLength,
-            error.CompressionError => error.CompressionError,
-            error.UnsupportedCompression => error.UnsupportedCompression,
-            error.IntegerOverflow => error.IntegerOverflow,
-            error.ValueTooLarge => error.ValueTooLarge,
-            error.NullInRequiredColumn => error.NullInRequiredColumn,
-            error.UnsupportedEncoding => error.UnsupportedEncoding,
-        };
     }
 };
 
-// Tests
 /// The legacy converted type written alongside a logical type, or null when there is none
-/// (UUID and the newer types have only the logical type).
+/// (nanosecond times, UUID and the newer types have only the logical type).
 fn convertedTypeOf(lt: format.LogicalType) ?i32 {
     return switch (lt) {
         .decimal => format.ConvertedType.DECIMAL,
         .date => format.ConvertedType.DATE,
-        .time => |t| if (t.unit == .millis) format.ConvertedType.TIME_MILLIS else format.ConvertedType.TIME_MICROS,
-        .timestamp => |t| if (t.unit == .millis) format.ConvertedType.TIMESTAMP_MILLIS else format.ConvertedType.TIMESTAMP_MICROS,
+        .time => |t| switch (t.unit) {
+            .millis => format.ConvertedType.TIME_MILLIS,
+            .micros => format.ConvertedType.TIME_MICROS,
+            .nanos => null,
+        },
+        .timestamp => |t| switch (t.unit) {
+            .millis => format.ConvertedType.TIMESTAMP_MILLIS,
+            .micros => format.ConvertedType.TIMESTAMP_MICROS,
+            .nanos => null,
+        },
         .string => format.ConvertedType.UTF8,
         .json => format.ConvertedType.JSON,
         .bson => format.ConvertedType.BSON,
@@ -1370,6 +1292,7 @@ fn convertedTypeOf(lt: format.LogicalType) ?i32 {
     };
 }
 
+// Tests
 test "Writer basic i64 column" {
     const allocator = std.testing.allocator;
 

@@ -275,7 +275,7 @@ const of_enc: OFEncTable = OFEncTable.build(zstd_lib.offset_codes_default_distri
 const Sequence = struct {
     lit_length: u32,
     match_length: u32,
-    offset: u32, // 0 = rep[0] match, >= 1 = raw distance
+    offset: u32, // 0 = the repeat offset, >= 1 = raw distance
 };
 
 // =========================================================================
@@ -288,32 +288,29 @@ fn hash4(ptr: [*]const u8) u32 {
     return h >> @intCast(32 - @as(u32, HASH_LOG));
 }
 
+/// `repeat_offset` is the distance of the frame's last match, which a decoder keeps from block
+/// to block; the matches found here are recorded in it.
 fn findSequences(
     src: []const u8,
     hash_table: []u32,
     sequences: *std.ArrayListUnmanaged(Sequence),
     allocator: std.mem.Allocator,
+    repeat_offset: *u32,
 ) error{OutOfMemory}!void {
     if (src.len < MIN_MATCH) return;
 
     @memset(hash_table, 0);
-
-    var rep: [3]u32 = .{
-        zstd_lib.start_repeated_offset_1,
-        zstd_lib.start_repeated_offset_2,
-        zstd_lib.start_repeated_offset_3,
-    };
 
     var anchor: usize = 0;
     var ip: usize = 0;
     const ip_limit = src.len - MIN_MATCH;
 
     while (ip <= ip_limit) {
-        // Check rep[0] before hash lookup, but only when lit_length > 0.
-        // When lit_length == 0, off_base=1 means rep[1] in the zstd spec
-        // (RFC 8878 sec 3.1.2.1.2), so we skip rep matching for adjacent matches.
-        if (ip > anchor and rep[0] <= ip) {
-            const rep_candidate = ip - rep[0];
+        // Check the repeat offset before the hash lookup, but only when lit_length > 0.
+        // When lit_length == 0, off_base=1 means the offset before it (RFC 8878 sec
+        // 3.1.1.5), so we skip rep matching for adjacent matches.
+        if (ip > anchor and repeat_offset.* <= ip) {
+            const rep_candidate = ip - repeat_offset.*;
             if (std.mem.readInt(u32, src[rep_candidate..][0..4], .little) ==
                 std.mem.readInt(u32, src[ip..][0..4], .little))
             {
@@ -329,7 +326,7 @@ fn findSequences(
                 try sequences.append(allocator, .{
                     .lit_length = safe.castTo(u32, lit_length) catch unreachable, // bounded by BLOCK_SIZE_MAX
                     .match_length = safe.castTo(u32, match_len) catch unreachable, // bounded by BLOCK_SIZE_MAX
-                    .offset = 0, // rep[0] match
+                    .offset = 0, // the repeat offset
                 });
 
                 ip += match_len;
@@ -363,9 +360,7 @@ fn findSequences(
                 .offset = safe.castTo(u32, distance) catch unreachable, // bounded by BLOCK_SIZE_MAX
             });
 
-            rep[2] = rep[1];
-            rep[1] = rep[0];
-            rep[0] = safe.castTo(u32, distance) catch unreachable; // bounded by BLOCK_SIZE_MAX
+            repeat_offset.* = safe.castTo(u32, distance) catch unreachable; // bounded by BLOCK_SIZE_MAX
 
             ip += match_len;
             anchor = ip;
@@ -379,18 +374,27 @@ fn findSequences(
 // Block Encoder
 // =========================================================================
 
-fn encodeBlock(allocator: std.mem.Allocator, src: []const u8) Error!?[]u8 {
+const CompressedBlock = struct {
+    data: []u8,
+    /// The frame's repeat offset after this block.
+    repeat_offset: u32,
+};
+
+/// Returns null when `src` is to be stored as a raw block, which leaves a decoder's repeat
+/// offset as it was.
+fn encodeBlock(allocator: std.mem.Allocator, src: []const u8, repeat_offset: u32) error{OutOfMemory}!?CompressedBlock {
     if (src.len < MIN_MATCH) return null;
 
     // Allocate hash table
-    const hash_table = allocator.alloc(u32, HASH_SIZE) catch return error.OutOfMemory;
+    const hash_table = try allocator.alloc(u32, HASH_SIZE);
     defer allocator.free(hash_table);
 
     // Find matches
     var sequences: std.ArrayListUnmanaged(Sequence) = .empty;
     defer sequences.deinit(allocator);
 
-    findSequences(src, hash_table, &sequences, allocator) catch return error.OutOfMemory;
+    var next_offset = repeat_offset;
+    try findSequences(src, hash_table, &sequences, allocator, &next_offset);
     if (sequences.items.len == 0) return null;
 
     const nb_seq = sequences.items.len;
@@ -405,7 +409,7 @@ fn encodeBlock(allocator: std.mem.Allocator, src: []const u8) Error!?[]u8 {
     total_lit_len += trailing_lit;
 
     const max_block_out = src.len * 2 + 64;
-    var block_buf = allocator.alloc(u8, max_block_out) catch return error.OutOfMemory;
+    var block_buf = try allocator.alloc(u8, max_block_out);
 
     var out_pos: usize = 0;
 
@@ -456,10 +460,11 @@ fn encodeBlock(allocator: std.mem.Allocator, src: []const u8) Error!?[]u8 {
         return null;
     }
 
-    return allocator.realloc(block_buf, out_pos) catch {
+    block_buf = allocator.realloc(block_buf, out_pos) catch {
         allocator.free(block_buf);
         return error.OutOfMemory;
     };
+    return .{ .data = block_buf, .repeat_offset = next_offset };
 }
 
 fn encodeSequences(sequences: []const Sequence, bitstream_buf: []u8) ?usize {
@@ -567,22 +572,19 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
         pos += 3;
     } else {
         var block_start: usize = 0;
+        var repeat_offset: u32 = zstd_lib.start_repeated_offset_1;
         while (block_start < data.len) {
             const block_end = @min(block_start + BLOCK_SIZE_MAX, data.len);
             const block_data = data[block_start..block_end];
             const is_last = (block_end == data.len);
 
-            const compressed_block = encodeBlock(allocator, block_data) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            };
-
-            if (compressed_block) |cb| {
-                defer allocator.free(cb);
-                writeBlockHeader(frame_buf[pos..], cb.len, 2, is_last);
+            if (try encodeBlock(allocator, block_data, repeat_offset)) |block| {
+                defer allocator.free(block.data);
+                writeBlockHeader(frame_buf[pos..], block.data.len, 2, is_last);
                 pos += 3;
-                @memcpy(frame_buf[pos..][0..cb.len], cb);
-                pos += cb.len;
+                @memcpy(frame_buf[pos..][0..block.data.len], block.data);
+                pos += block.data.len;
+                repeat_offset = block.repeat_offset;
             } else {
                 // Raw block
                 writeBlockHeader(frame_buf[pos..], block_data.len, 0, is_last);
@@ -596,7 +598,7 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     }
 
     // Resize to actual size
-    return allocator.realloc(frame_buf, pos) catch return error.OutOfMemory;
+    return allocator.realloc(frame_buf, pos);
 }
 
 fn writeFrameHeader(dst: []u8, content_size: usize) usize {
@@ -651,11 +653,13 @@ const content_checksum_flag: u8 = 1 << 2;
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
     if (compressed.len == 0) return error.DecompressionError;
 
-    // std's decoder asks for room for a whole block, however few bytes the block holds. With
-    // that room past the output, the writer never grows.
+    // std's decoder asks for room for a whole block, however few bytes the block holds, and
+    // can write more than that for a damaged block before it checks. The writer cannot grow
+    // past the room for one block after the declared size.
     const capacity = std.math.add(usize, uncompressed_size, BLOCK_SIZE_MAX) catch return error.OutOfMemory;
-    var out: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(allocator, capacity) catch return error.OutOfMemory;
-    errdefer out.deinit();
+    const buf = allocator.alloc(u8, capacity) catch return error.OutOfMemory;
+    errdefer allocator.free(buf);
+    var out: std.Io.Writer = .fixed(buf);
 
     var in: std.Io.Reader = .fixed(compressed);
     // The writer keeps all output, so each frame can use a window of any size.
@@ -665,29 +669,28 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     var has_checksum = false;
     while (true) {
         if (stream.state == .new_frame) {
-            frame_start = out.written().len;
+            frame_start = out.end;
             const frame = compressed[in.seek..];
             has_checksum = frame.len > descriptor_offset and
                 std.mem.readInt(u32, frame[0..4], .little) == ZSTD_MAGIC and
                 frame[descriptor_offset] & content_checksum_flag != 0;
         }
-        // One byte past the declared size tells a stream that is too long from one that ends
-        // there. A damaged or hostile stream cannot grow the output past one block more.
-        const room = uncompressed_size - out.written().len + 1;
-        _ = stream.reader.stream(&out.writer, .limited(room)) catch |e| switch (e) {
+        // std's decoder writes whole blocks, whatever the limit, and `Reader.stream` asserts
+        // the limit, so the buffer is the bound.
+        _ = stream.reader.stream(&out, .unlimited) catch |e| switch (e) {
             error.EndOfStream => break,
             else => return error.DecompressionError,
         };
-        if (out.written().len > uncompressed_size) return error.DecompressionError;
+        if (out.end > uncompressed_size) return error.DecompressionError;
         if (has_checksum and stream.state == .new_frame) {
             // std's decoder reads the checksum, the frame's last 4 bytes, without checking it.
             const expected = std.mem.readInt(u32, compressed[in.seek - 4 ..][0..4], .little);
-            const actual: u32 = @truncate(std.hash.XxHash64.hash(0, out.written()[frame_start..]));
+            const actual: u32 = @truncate(std.hash.XxHash64.hash(0, out.buffered()[frame_start..]));
             if (actual != expected) return error.DecompressionError;
         }
     }
     // `uncompressed_size` bounds the output; some files declare more than the data holds.
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    return allocator.realloc(buf, out.end);
 }
 
 // =========================================================================

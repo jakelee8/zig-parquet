@@ -31,9 +31,14 @@ extern "C" {
 #define ZP_ERROR_INVALID_DATA    1   /* Malformed Parquet structure */
 #define ZP_ERROR_NOT_PARQUET     2   /* Not a Parquet file (bad magic) */
 #define ZP_ERROR_IO              3   /* Transport-level I/O failure */
-#define ZP_ERROR_OUT_OF_MEMORY   4   /* Allocation failure */
+#define ZP_ERROR_OUT_OF_MEMORY   4   /* Allocation failure, or a size above a limit
+                                        (AllocationLimitExceeded): a page, a
+                                        dictionary or decoded data above what the
+                                        read allows. The data may be sound; raise
+                                        the limit or read less at once. */
 #define ZP_ERROR_UNSUPPORTED     5   /* Unsupported codec or encoding */
-#define ZP_ERROR_INVALID_ARGUMENT 6  /* Bad argument (null ptr, bad index) */
+#define ZP_ERROR_INVALID_ARGUMENT 6  /* Bad argument (null ptr, bad index, a value
+                                        that its column does not take) */
 #define ZP_ERROR_INVALID_STATE   7   /* Wrong lifecycle state */
 #define ZP_ERROR_CHECKSUM        8   /* Page checksum mismatch */
 #define ZP_ERROR_SCHEMA          9   /* Schema-level error */
@@ -144,14 +149,17 @@ typedef struct zp_writer_s* zp_writer_t;
 
 /**
  * Open a reader from an in-memory buffer.
- * The buffer must remain valid until zp_reader_close().
+ * The buffer must remain valid until zp_reader_close() and, for a reader with
+ * streams, until each of them is released.
  */
 int zp_reader_open_memory(const uint8_t* data, size_t len,
                           zp_reader_t* handle_out);
 
 /**
  * Open a reader using random-access callbacks.
- * The context and callbacks must remain valid until zp_reader_close().
+ * The context and callbacks must remain valid until zp_reader_close() and,
+ * for a reader with streams, until each of them is released.
+ * A read_at that reports more bytes than its buffer holds fails the read.
  * A stream with threads >= 2 (zp_stream_options) calls read_at from several
  * threads at once.
  */
@@ -194,7 +202,7 @@ int zp_reader_get_schema(zp_reader_t handle,
 /**
  * Read a row group as Arrow arrays.
  *
- * Fails with ZP_ERROR_INVALID_DATA for a page above 128 MiB, a dictionary
+ * Fails with ZP_ERROR_OUT_OF_MEMORY for a page above 128 MiB, a dictionary
  * above 64 MiB, or a column that decodes to more than 4 GiB (1 GiB on
  * 32-bit targets). Read such a row group with a stream, whose options set
  * the page and column limits and the rows per batch.
@@ -280,8 +288,8 @@ const char* zp_reader_error_message(zp_reader_t handle);
  * struct ArrowArray (children are column arrays). Returns a released
  * array (release == NULL) when all row groups have been consumed.
  *
- * The stream borrows the reader handle; the reader must remain open
- * for the lifetime of the stream. Call stream->release() when done.
+ * The stream uses the reader handle, and its buffer or callbacks, until
+ * stream->release(). Call it when done.
  *
  * @param handle      Reader handle. zp_reader_close() with the stream open frees the
  *                    reader when the stream is released.
@@ -349,7 +357,7 @@ typedef struct zp_stream_options {
  * and ignore threads and read_ahead.
  *
  * A page above max_page_size, or a column with more than max_decoded_size
- * bytes of decoded data held, fails with ZP_ERROR_INVALID_DATA. With
+ * bytes of decoded data held, fails with ZP_ERROR_OUT_OF_MEMORY. With
  * batch_rows > 0 and read_ahead 0, a column holds the entries of one batch
  * and one page; otherwise it holds whole row groups.
  *
@@ -425,10 +433,9 @@ int zp_writer_set_column_codec(zp_writer_t handle,
                                int codec);
 
 /**
- * Set the target row group size in bytes.
- * This is advisory; the library may write slightly larger row groups.
- * Must be called before writing any row groups.
- * Default: library-chosen (typically 128 MB).
+ * Accepted for compatibility and without effect: each
+ * zp_writer_write_row_group() writes one row group, of its whole batch.
+ * size_bytes must be positive.
  */
 int zp_writer_set_row_group_size(zp_writer_t handle,
                                  int64_t size_bytes);
@@ -436,15 +443,31 @@ int zp_writer_set_row_group_size(zp_writer_t handle,
 /**
  * Write a row group from a struct ArrowArray.
  *
+ * A writer takes one row group: a call after a successful one returns
+ * ZP_ERROR_INVALID_STATE.
+ *
  * @param handle  Writer handle.
  * @param batch   Struct ArrowArray whose children are column arrays, one for
  *                each column of the schema set via zp_writer_set_schema().
  * @param schema  ArrowSchema describing the batch. Its columns and struct
- *                fields have the names of that schema, in the same order.
+ *                fields have the names of that schema, in the same order, and
+ *                formats whose values the columns take: the same type, or
+ *                integers of a range that the column holds, seconds for a
+ *                millisecond column, date64 for a date, the other offset
+ *                width, any time zone name for a UTC timestamp, or a decimal
+ *                of the column's scale and no higher precision. A
+ *                dictionary-encoded array returns ZP_ERROR_UNSUPPORTED, and a
+ *                null entry of the batch itself is an error.
  *
  * After a data error the file holds nothing of the batch, and the call can be
  * repeated. Bytes that were already written stay in the output, unused.
- * Transport errors may corrupt the output (handle becomes unusable).
+ *
+ * A write that the output refuses is final: ZP_ERROR_IO of a file or callback,
+ * or ZP_ERROR_OUT_OF_MEMORY of a memory writer whose buffer could not grow.
+ * Each later write and zp_writer_close() then returns ZP_ERROR_INVALID_STATE,
+ * and the output is not a valid file. ZP_ERROR_OUT_OF_MEMORY of an allocation
+ * outside the output buffer is not final; the result of a repeated call tells
+ * the two apart.
  */
 int zp_writer_write_row_group(zp_writer_t handle,
                               const struct ArrowArray* batch,
@@ -467,6 +490,8 @@ const char* zp_writer_error_message(zp_writer_t handle);
 
 /**
  * Finalize the Parquet footer and close the internal writer.
+ * Returns ZP_ERROR_INVALID_STATE before a successful zp_writer_set_schema():
+ * there is no file to finalize. zp_writer_free() alone abandons a writer.
  * After this, zp_writer_get_buffer() returns the complete file.
  * The handle must still be freed with zp_writer_free().
  */
@@ -494,7 +519,7 @@ void zp_writer_free(zp_writer_t handle);
  * group when it moves to the next one, so copy the values you keep.
  *
  * A row group is decoded whole. Reading one fails with
- * ZP_ERROR_INVALID_DATA above the limits of zp_reader_read_row_group(), or
+ * ZP_ERROR_OUT_OF_MEMORY above the limits of zp_reader_read_row_group(), or
  * when it has more than 256 Mi values (rows times columns read). Read
  * fewer columns with read_row_group_projected, or use an Arrow stream.
  * ======================================================================== */
@@ -1054,13 +1079,20 @@ int zp_row_writer_end_map(zp_row_writer_t handle, int col_index);
  * is an error for a nested column whose schema is not optional.
  * Must be called after begin().
  * An error means that the row was not added and stays current, so the call can
- * be repeated.
+ * be repeated, except after a write that the output refused (see
+ * zp_row_writer_flush()).
  */
 int zp_row_writer_add_row(zp_row_writer_t handle);
 
 /**
  * Write buffered rows as a row group.
  * Does nothing if no rows are buffered.
+ * After an error the rows stay buffered, and the call can be repeated. Only a
+ * write that the output refuses is final: ZP_ERROR_IO of a file or callback, or
+ * ZP_ERROR_OUT_OF_MEMORY of a memory writer whose buffer could not grow. Every
+ * later flush of rows, zp_row_writer_close() and zp_row_writer_add_row() to a
+ * full row group then returns the same error, and the output is not a valid
+ * file.
  */
 int zp_row_writer_flush(zp_row_writer_t handle);
 
@@ -1068,6 +1100,7 @@ int zp_row_writer_flush(zp_row_writer_t handle);
  * Flush remaining rows, write the Parquet footer, and close the output.
  * After this, get_buffer() returns the complete file (memory backend).
  * The handle must still be freed with zp_row_writer_free().
+ * Errors are as for zp_row_writer_flush().
  */
 int zp_row_writer_close(zp_row_writer_t handle);
 

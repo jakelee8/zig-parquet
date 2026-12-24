@@ -546,3 +546,37 @@ test "round-trip JSON logical type" {
         }
     }
 }
+
+test "nanosecond times have no converted type" {
+    const allocator = std.testing.allocator;
+    var writer = try parquet.writeToBuffer(allocator, &.{
+        parquet.ColumnDef.timestamp("timestamp", .nanos, true, false),
+        parquet.ColumnDef.time("time", .nanos, false, false),
+    });
+    defer writer.deinit();
+    try writer.writeColumn(i64, 0, &.{1});
+    try writer.writeColumn(i64, 1, &.{1});
+    try writer.close();
+    const typed = try writer.toOwnedSlice();
+    defer allocator.free(typed);
+
+    var dynamic = try parquet.createBufferDynamic(allocator);
+    defer dynamic.deinit();
+    const timestamp = try dynamic.allocSchemaNode(.{ .int64 = .{ .logical = parquet.TypeInfo.timestamp_nanos.logical } });
+    const time = try dynamic.allocSchemaNode(.{ .int64 = .{ .logical = parquet.TypeInfo.time_nanos.logical } });
+    try dynamic.addColumnNested("timestamp", timestamp, .{});
+    try dynamic.addColumnNested("time", time, .{});
+    try dynamic.begin();
+    try dynamic.close();
+    const nested = try dynamic.toOwnedSlice();
+    defer allocator.free(nested);
+
+    for ([_][]const u8{ typed, nested }) |bytes| {
+        var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+        defer reader.deinit();
+        for (reader.getSchema()[1..]) |element| {
+            try std.testing.expect(element.logical_type != null);
+            try std.testing.expectEqual(@as(?i32, null), element.converted_type);
+        }
+    }
+}

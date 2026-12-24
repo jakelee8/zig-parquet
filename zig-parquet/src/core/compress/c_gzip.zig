@@ -72,13 +72,13 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
     _ = c.deflateEnd(&stream);
 
     // Resize to actual compressed size
-    return allocator.realloc(dst, compressed_size) catch return error.OutOfMemory;
+    return allocator.realloc(dst, compressed_size);
 }
 
 /// Decompress gzip-compressed data
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
-    // Empty uncompressed size is valid - return empty slice
-    if (uncompressed_size == 0) {
+    // A page of no bytes may hold no gzip member at all.
+    if (uncompressed_size == 0 and compressed.len == 0) {
         return allocator.alloc(u8, 0) catch return error.OutOfMemory;
     }
     if (uncompressed_size / max_ratio > compressed.len) return error.InvalidSize;
@@ -115,7 +115,10 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     // We need to loop until all input is consumed.
     // Note: inflateReset preserves next_out/avail_out, so output position is maintained.
 
-    while (stream.avail_in > 0 and stream.avail_out > 0) {
+    // Once the output is full, a further member is still read: it must hold no data.
+    while (stream.avail_in > 0 and
+        (stream.avail_out > 0 or result != c.Z_STREAM_END or (stream.avail_in >= 2 and std.mem.eql(u8, stream.next_in[0..2], "\x1f\x8b"))))
+    {
         result = c.inflate(&stream, c.Z_NO_FLUSH);
         if (result == c.Z_STREAM_END) {
             // End of current gzip stream - check for more data (concatenated member)

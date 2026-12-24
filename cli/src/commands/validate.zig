@@ -4,12 +4,15 @@
 //! - File can be opened
 //! - Magic bytes (PAR1) at start and end
 //! - Metadata can be parsed
+//! - The schema is a tree with a root group
+//! - The footer's row count is the sum of the row groups'
 //! - All columns in all row groups can be decoded
 //! - CRC32 page checksums (if present)
 
 const std = @import("std");
 const parquet = @import("parquet");
 const helpers = @import("../helpers.zig");
+const cat = @import("cat.zig");
 
 /// Options for the validate command
 pub const ValidateOptions = struct {
@@ -82,13 +85,34 @@ pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []con
         try stdout.writeAll("  Checksums: disabled\n");
     }
 
+    // Reading needs the schema to be a tree with a root group.
+    var columns = cat.Columns.init(allocator, &reader) catch |err| {
+        try stdout.print("  Schema: FAILED ({s})\n", .{@errorName(err)});
+        try stdout.writeAll("Invalid\n");
+        try stdout.flush();
+        std.process.exit(1);
+    };
+    defer columns.deinit(allocator);
+
     // Step 4: Validate each row group by reading all data
     var all_valid = true;
     var all_read = true;
+
+    // The row groups are what a read takes its rows from; the footer's total has to agree.
+    if (helpers.rowCount(reader.metadata.row_groups)) |rows| {
+        if (reader.getTotalNumRows() != std.math.cast(i64, rows)) {
+            try stdout.print("  Row count: FAILED (the footer says {}, the row groups hold {})\n", .{ reader.getTotalNumRows(), rows });
+            all_valid = false;
+        }
+    } else |err| {
+        try stdout.print("  Row count: FAILED ({s})\n", .{@errorName(err)});
+        all_valid = false;
+    }
+
     for (0..num_row_groups) |rg_idx| {
-        const num_rows = readRowGroup(allocator, &reader, rg_idx) catch |err| {
+        const num_rows = readRowGroup(allocator, &reader, rg_idx, columns.names.len) catch |err| {
             if (err == error.AllocationLimitExceeded) {
-                try stdout.print("  Row group {}: NOT CHECKED (larger than pqi reads at once)\n", .{rg_idx});
+                try stdout.print("  Row group {}: NOT CHECKED ({s})\n", .{ rg_idx, helpers.limit_exceeded });
                 all_read = false;
                 continue;
             }
@@ -107,11 +131,7 @@ pub fn runWithOptions(allocator: std.mem.Allocator, io: std.Io, file_path: []con
 
 /// Decodes every column of a row group and returns its number of rows. A column with another
 /// number of rows is an error of the read.
-fn readRowGroup(allocator: std.mem.Allocator, reader: *parquet.DynamicReader, rg_idx: usize) !usize {
-    const top_level = try parquet.format.topLevelIndices(allocator, reader.getSchema());
-    defer allocator.free(top_level);
-    // The columns of a schema without a root group are the row group's chunks.
-    const num_columns = if (top_level.len > 0) top_level.len else reader.metadata.row_groups[rg_idx].columns.len;
+fn readRowGroup(allocator: std.mem.Allocator, reader: *parquet.DynamicReader, rg_idx: usize, num_columns: usize) !usize {
     var num_rows: usize = 0;
     var reads: helpers.ColumnReads = .{ .allocator = allocator, .reader = reader, .row_group = rg_idx, .num_columns = num_columns };
     while (try reads.next()) |part| {
