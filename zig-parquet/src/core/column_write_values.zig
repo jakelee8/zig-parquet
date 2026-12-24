@@ -6,10 +6,10 @@
 //!
 //! The chunk is split into data pages of about `max_page_size` bytes of encoded values. A
 //! page ends only before an entry with repetition level 0, so every page starts at a row;
-//! page indexes and the readers require this. With `page_index`, one entry per data page
-//! is recorded: its location, first row, row count, min, max and null count. A dictionary,
-//! when used, is built once for the chunk and written as one dictionary page before the
-//! data pages.
+//! page indexes and the readers require this. A row that alone exceeds the size starts a
+//! page of its own. With `page_index`, one entry per data page is recorded: its location,
+//! first row, row count, min, max and null count. A dictionary, when used, is built once
+//! for the chunk and written as one dictionary page before the data pages.
 
 const std = @import("std");
 const safe = @import("safe.zig");
@@ -353,27 +353,37 @@ fn Chunk(comptime kind: Kind) type {
 
             var chunk_stats: statistics.StatisticsBuilder(Elem(kind)) = .init(self.bounds.order);
 
-            // Pages are cut before a row start once the page's values reach this many bits.
+            // Pages are cut before a row once the page's values reach this many bits, before a
+            // row that alone exceeds it, and, for the levels of entries without a value, at
+            // this many entries.
             const limit_bits: ?u64 = if (self.opts.max_page_size) |m| std.math.mul(u64, m, 8) catch std.math.maxInt(u64) else null;
 
             var e0: usize = 0;
             var v0: usize = 0;
             var first_row: i64 = 0;
             while (true) {
-                // Extend the page to the first row start past the size limit.
+                // Extend the page row by row.
                 var e = e0;
                 var v = v0;
                 var rows: i64 = 0;
                 var bits: u64 = 0;
-                while (e < num_entries) : (e += 1) {
-                    if (self.levels.max_rep == 0 or self.levels.rep[e] == 0) {
-                        if (limit_bits) |lim| if (e > e0 and bits >= lim) break;
-                        rows += 1;
+                while (e < num_entries) {
+                    var row_end = e;
+                    var row_values_end = v;
+                    var row_bits: u64 = 0;
+                    while (true) {
+                        if (self.levels.def[row_end] == self.levels.max_def) {
+                            row_bits +|= if (dict) |d| @max(d.bit_width, 1) else plainBits(kind, vals[row_values_end]);
+                            row_values_end += 1;
+                        }
+                        row_end += 1;
+                        if (row_end == num_entries or self.levels.max_rep == 0 or self.levels.rep[row_end] == 0) break;
                     }
-                    if (self.levels.def[e] == self.levels.max_def) {
-                        bits +|= if (dict) |d| @max(d.bit_width, 1) else plainBits(kind, vals[v]);
-                        v += 1;
-                    }
+                    if (limit_bits) |lim| if (e > e0 and (bits >= lim or row_bits > lim or e - e0 >= lim)) break;
+                    bits +|= row_bits;
+                    e = row_end;
+                    v = row_values_end;
+                    rows += 1;
                 }
 
                 const page_vals = vals[v0..v];

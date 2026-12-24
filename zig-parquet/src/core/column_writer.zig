@@ -458,10 +458,10 @@ test "write column chunk with statistics i32 optional" {
 
 /// Writes a flat column chunk of values of `T` (`[]const u8` for BYTE_ARRAY) as
 /// `value_encoding` asks. With `max_page_size`, the chunk is split into data pages of about
-/// that many bytes of PLAIN-encoded values; a BYTE_ARRAY page ends before the first value at
+/// that many bytes of PLAIN-encoded values. A BYTE_ARRAY page ends before the first value at
 /// which its values reach that size in PLAIN form (4 length bytes and the bytes of each
-/// non-null value), as `column_write_values` cuts the pages of nested columns. Without it,
-/// the chunk is one page.
+/// non-null value), or before a value that alone exceeds it, as `column_write_values` cuts
+/// the pages of nested columns. Without it, the chunk is one page.
 /// is_optional: true if column is optional in schema (writes def levels), false for required columns.
 /// page_index_builder (optional) receives one entry per data page.
 pub fn writeColumnChunkOptionalWithEncoding(
@@ -718,7 +718,9 @@ const PageLimit = union(enum) {
     /// At most this many values.
     values: usize,
     /// Before the first value at which the page's byte-array values reach this many bytes
-    /// in PLAIN form; a page holds at least one value.
+    /// in PLAIN form, or before a value that alone exceeds it. Nulls, which take only a bit
+    /// of the levels, end a page at eight times as many values. A page holds at least one
+    /// value.
     plain_bytes: usize,
 
     /// The end of the page that starts at `start`.
@@ -730,11 +732,12 @@ const PageLimit = union(enum) {
                 var bytes: usize = 0;
                 var end = start;
                 while (end < values.len) : (end += 1) {
-                    if (end > start and bytes >= limit) break;
-                    switch (values[end]) {
-                        .value => |v| bytes +|= 4 + v.len,
-                        .null_value => {},
-                    }
+                    const size = switch (values[end]) {
+                        .value => |v| 4 + v.len,
+                        .null_value => 0,
+                    };
+                    if (end > start and (bytes >= limit or size > limit or end - start >= limit *| 8)) break;
+                    bytes +|= size;
                 }
                 return end;
             },

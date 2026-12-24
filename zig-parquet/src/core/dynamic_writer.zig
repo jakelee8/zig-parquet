@@ -293,7 +293,8 @@ pub const DynamicWriter = struct {
     use_dictionary: bool = true,
     int_encoding: format.Encoding = .plain,
     float_encoding: format.Encoding = .plain,
-    max_page_size: ?usize = null,
+    /// Target size of a data page, in bytes, as `Writer.max_page_size` of the typed writer.
+    max_page_size: ?usize = page_writer.default_max_page_size,
     dictionary_size_limit: ?usize = page_writer.default_dictionary_size_limit,
     dictionary_cardinality_threshold: ?f32 = null,
     write_page_checksum: bool = true,
@@ -492,7 +493,9 @@ pub const DynamicWriter = struct {
         self.float_encoding = enc;
     }
 
-    pub fn setMaxPageSize(self: *DynamicWriter, size: usize) void {
+    /// Sets the target size of a data page. Null writes each column chunk as one data page.
+    /// `Writer.max_page_size` of the typed writer says what larger pages need from a reader.
+    pub fn setMaxPageSize(self: *DynamicWriter, size: ?usize) void {
         self.max_page_size = size;
     }
 

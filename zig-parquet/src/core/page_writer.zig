@@ -49,6 +49,10 @@ pub const DataPageResult = struct {
 /// The default size limit of a chunk's dictionary.
 pub const default_dictionary_size_limit = 1_048_576; // as Arrow and parquet-go
 
+/// The page size the writers split column chunks by when the caller sets none. It is far
+/// below the page size that the readers accept by default.
+pub const default_max_page_size: usize = 1_048_576; // as Arrow
+
 /// How the values of a column chunk are written.
 pub const ValueEncoding = union(enum) {
     /// In a dictionary, or in `fallback` when the dictionary exceeds a limit.
