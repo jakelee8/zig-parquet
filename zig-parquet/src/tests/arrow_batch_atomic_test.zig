@@ -320,17 +320,21 @@ test "the children of a struct have the names of its fields, in their order" {
         }
     }
 
-    // Two fields of one name keep their own values.
-    const twice: SchemaNode = .{ .struct_ = .{ .fields = &.{ .{ .name = "a", .node = &nullable }, .{ .name = "a", .node = &nullable } } } };
+    // The schemas are compared, and not the rows: these have no struct.
+    var all_null: u8 = 0;
+    var null_buffers = [_]?*anyopaque{&all_null};
+    const optional_node: SchemaNode = .{ .optional = &node };
+    for ([_]i64{ 2, 0 }) |rows| {
+        try testing.expectError(error.TypeMismatch, written(a, ColumnDef.fromNode("s", &optional_node), array(rows, &null_buffers, children[0..2]), schemaOf("+s", "s", &misnamed)));
+    }
+
+    // The fields of a flat struct are addressed by their index, and may share a name.
     const flat_twice: ColumnDef = .{ .name = "s", .type_ = .int32, .is_struct = true, .struct_fields = &.{
         .{ .name = "a", .type_ = .int32, .optional = true },
         .{ .name = "a", .type_ = .int32, .optional = true },
     } };
     var same_names = [_]*ArrowSchema{ &a_schema, &a_schema };
-    for ([_]ColumnDef{ flat_twice, ColumnDef.fromNode("s", &twice) }) |def| {
-        const rows = try written(a, def, array(2, &no_validity, children[0..2]), schemaOf("+s", "s", &same_names));
-        try testing.expectEqualStrings("(1,7,)(2,8,)", rows);
-    }
+    try testing.expectEqualStrings("(1,7,)(2,8,)", try written(a, flat_twice, array(2, &no_validity, children[0..2]), schemaOf("+s", "s", &same_names)));
 }
 
 test "a batch has the names of the columns, in their order" {

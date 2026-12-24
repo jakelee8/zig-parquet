@@ -2479,6 +2479,7 @@ fn writeNestedColumnFromArrow(
     arr: ArrowArray,
     sch: ArrowSchema,
 ) WriterError!void {
+    if (!schemaFits(&sch, node)) return error.TypeMismatch;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
@@ -2499,23 +2500,42 @@ fn writeNestedColumnFromArrow(
 
 const ArrowValueError = error{ InvalidSchema, IntegerOverflow, UnsupportedType, OutOfMemory };
 
-/// `node` is the schema node that the value is written to. A container that is not the one of
-/// the node returns `error.InvalidSchema`.
+/// Whether an array of `sch`, which `checkedArray` has read, has the lists, maps and structs of
+/// `node`, and each struct a child for each field, of its name and in its order.
+fn schemaFits(sch: *const ArrowSchema, node: *const SchemaNode) bool {
+    const fmt = std.mem.sliceTo(sch.format, 0);
+    switch (node.*) {
+        .optional => |child| return schemaFits(sch, child),
+        .list => |element| return (std.mem.eql(u8, fmt, "+l") or std.mem.eql(u8, fmt, "+L")) and schemaFits(sch.children.?[0], element),
+        .map => |map| {
+            if (!std.mem.eql(u8, fmt, "+m")) return false;
+            const entry = sch.children.?[0].children.?; // the key and the value
+            return schemaFits(entry[0], map.key) and schemaFits(entry[1], map.value);
+        },
+        .struct_ => |s| {
+            if (!std.mem.eql(u8, fmt, "+s") or sch.n_children != s.fields.len) return false;
+            return for (s.fields, sch.children.?) |field, child| {
+                if (!hasName(child, field.name) or !schemaFits(child, field.node)) break false;
+            } else true;
+        },
+        .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => return !hasNestedFormat(fmt),
+    }
+}
+
+/// `optional_node` is the schema node that the value is written to, which `schemaFits`.
 fn arrowToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, optional_node: *const SchemaNode, idx: usize) ArrowValueError!Value {
     const fmt = std.mem.sliceTo(sch.format, 0);
     if (!Validity.of(arr).has(idx)) return .null_val;
-    const node = unwrapOptional(optional_node);
-
-    if (std.mem.eql(u8, fmt, "+l")) return arrowListToValue(i32, allocator, arr, sch, node, idx);
-    if (std.mem.eql(u8, fmt, "+L")) return arrowListToValue(i64, allocator, arr, sch, node, idx);
-    if (std.mem.eql(u8, fmt, "+s")) {
-        return arrowStructToValue(allocator, arr, sch, node, idx);
-    }
-    if (std.mem.eql(u8, fmt, "+m")) {
-        return arrowMapToValue(allocator, arr, sch, node, idx);
-    }
-
-    return arrowLeafToValue(allocator, arr, fmt, .ofNode(node), idx);
+    const node = optional_node.unwrapOptional();
+    return switch (node.*) {
+        .list => |element| if (std.mem.eql(u8, fmt, "+L"))
+            arrowListToValue(i64, allocator, arr, sch, element, idx)
+        else
+            arrowListToValue(i32, allocator, arr, sch, element, idx),
+        .struct_ => |s| arrowStructToValue(allocator, arr, sch, s.fields, idx),
+        .map => |map| arrowMapToValue(allocator, arr, sch, map.key, map.value, idx),
+        else => arrowLeafToValue(allocator, arr, fmt, .ofNode(node), idx),
+    };
 }
 
 /// `allocator` holds the bytes of FIXED_LEN_BYTE_ARRAY decimal values.
@@ -2645,12 +2665,6 @@ fn arrowLeafToValue(allocator: Allocator, arr: ArrowArray, fmt: []const u8, int_
     return error.UnsupportedType;
 }
 
-fn unwrapOptional(node: *const SchemaNode) *const SchemaNode {
-    var inner = node;
-    while (inner.* == .optional) inner = inner.optional;
-    return inner;
-}
-
 /// The child entries of list or map `idx` of `arr`, whose offsets are of type `Offset`.
 fn listRange(comptime Offset: type, arr: ArrowArray, idx: usize) ArrowValueError!struct { start: usize, len: usize } {
     const offsets: [*]align(1) const Offset = @ptrCast(arr.buffers[1].?);
@@ -2660,33 +2674,21 @@ fn listRange(comptime Offset: type, arr: ArrowArray, idx: usize) ArrowValueError
     return .{ .start = start, .len = end - start };
 }
 
-fn arrowListToValue(comptime Offset: type, allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, node: *const SchemaNode, idx: usize) ArrowValueError!Value {
-    const child_arr_ptr: [*]*ArrowArray = arr.children orelse return error.InvalidSchema;
-    const child_sch_ptr: [*]*ArrowSchema = sch.children orelse return error.InvalidSchema;
-    const child_arr = child_arr_ptr[0];
-    const child_sch = child_sch_ptr[0];
+fn arrowListToValue(comptime Offset: type, allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, element: *const SchemaNode, idx: usize) ArrowValueError!Value {
+    const child_arr = arr.children.?[0];
+    const child_sch = sch.children.?[0];
 
     const range = try listRange(Offset, arr, idx);
     const elems = allocator.alloc(Value, range.len) catch return error.OutOfMemory;
-    const element = if (node.* == .list) node.list else return error.InvalidSchema;
     for (elems, range.start..) |*elem, j| {
         elem.* = try arrowToValue(allocator, child_arr.*, child_sch.*, element, j);
     }
     return .{ .list_val = elems };
 }
 
-/// The fields of the schema node with the values of the children, which must have the names of
-/// the fields in their order.
-fn arrowStructToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, node: *const SchemaNode, idx: usize) ArrowValueError!Value {
-    const nc = safe.castTo(usize, arr.n_children) catch return error.InvalidSchema;
-    const child_arrs: [*]*ArrowArray = arr.children orelse return error.InvalidSchema;
-    const child_schs: [*]*ArrowSchema = sch.children orelse return error.InvalidSchema;
-
-    const node_fields = if (node.* == .struct_) node.struct_.fields else return error.InvalidSchema;
-    if (nc != node_fields.len) return error.InvalidSchema;
-    const fields = allocator.alloc(Value.FieldValue, nc) catch return error.OutOfMemory;
-    for (fields, node_fields, child_arrs, child_schs) |*field, node_field, child_arr, child_sch| {
-        if (!hasName(child_sch, node_field.name)) return error.InvalidSchema;
+fn arrowStructToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, node_fields: []const SchemaNode.Field, idx: usize) ArrowValueError!Value {
+    const fields = allocator.alloc(Value.FieldValue, node_fields.len) catch return error.OutOfMemory;
+    for (fields, node_fields, arr.children.?, sch.children.?) |*field, node_field, child_arr, child_sch| {
         field.* = .{
             .name = node_field.name,
             .value = try arrowToValue(allocator, child_arr.*, child_sch.*, node_field.node, idx),
@@ -2699,26 +2701,16 @@ fn hasName(sch: *const ArrowSchema, name: []const u8) bool {
     return std.mem.eql(u8, if (sch.name) |n| std.mem.sliceTo(n, 0) else "", name);
 }
 
-fn arrowMapToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, node: *const SchemaNode, idx: usize) ArrowValueError!Value {
-    const entries_arr_ptr: [*]*ArrowArray = arr.children orelse return error.InvalidSchema;
-    const entries_sch_ptr: [*]*ArrowSchema = sch.children orelse return error.InvalidSchema;
-    const entries_arr = entries_arr_ptr[0];
-    const entries_sch = entries_sch_ptr[0];
-
-    const kv_arrs: [*]*ArrowArray = entries_arr.children orelse return error.InvalidSchema;
-    const kv_schs: [*]*ArrowSchema = entries_sch.children orelse return error.InvalidSchema;
-    const key_arr = kv_arrs[0];
-    const val_arr = kv_arrs[1];
-    const key_sch = kv_schs[0];
-    const val_sch = kv_schs[1];
+fn arrowMapToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, key_node: *const SchemaNode, value_node: *const SchemaNode, idx: usize) ArrowValueError!Value {
+    const arrays = arr.children.?[0].children.?;
+    const schemas = sch.children.?[0].children.?;
 
     const range = try listRange(i32, arr, idx);
     const entries = allocator.alloc(Value.MapEntryValue, range.len) catch return error.OutOfMemory;
-    const map = if (node.* == .map) node.map else return error.InvalidSchema;
     for (entries, range.start..) |*entry, j| {
         entry.* = .{
-            .key = try arrowToValue(allocator, key_arr.*, key_sch.*, map.key, j),
-            .value = try arrowToValue(allocator, val_arr.*, val_sch.*, map.value, j),
+            .key = try arrowToValue(allocator, arrays[0].*, schemas[0].*, key_node, j),
+            .value = try arrowToValue(allocator, arrays[1].*, schemas[1].*, value_node, j),
         };
     }
     return .{ .map_val = entries };

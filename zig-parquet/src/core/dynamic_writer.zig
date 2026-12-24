@@ -167,7 +167,8 @@ const Cell = union(enum) {
 /// A value that the builders have opened and not ended.
 const Frame = union(enum) {
     list: std.ArrayList(Value),
-    struct_: std.ArrayList(Value.FieldValue),
+    /// One entry for each field of the schema, null until it is set.
+    struct_: []Value.FieldValue,
     map: std.ArrayList(Value.MapEntryValue),
     map_entry: struct { key: ?Value = null, value: ?Value = null },
 
@@ -631,6 +632,27 @@ pub const DynamicWriter = struct {
 
     // -- Nested value builders --
 
+    /// The schema node, without its optional ones, of the next value that the builders add to
+    /// `column`, or null when the open frames are not those of the schema or take no value.
+    fn nextNode(column: *const Column) ?*const SchemaNode {
+        var node = (column.node orelse return null).unwrapOptional();
+        const frames: []const Frame = switch (column.cell) {
+            .building => |stack| stack.items,
+            .unset, .set => &.{},
+        };
+        for (frames) |frame| {
+            const next = switch (frame) {
+                .list => if (node.* == .list) node.list else return null,
+                .map => if (node.* == .map) node else return null,
+                // The frame before is the map, whose node this still is.
+                .map_entry => |entry| if (entry.key == null) node.map.key else node.map.value,
+                .struct_ => return null,
+            };
+            node = next.unwrapOptional();
+        }
+        return node;
+    }
+
     /// The innermost open frame of the column's value.
     fn topFrame(column: *Column) DynamicWriterError!*Frame {
         return switch (column.cell) {
@@ -670,7 +692,7 @@ pub const DynamicWriter = struct {
         const depth = stack.items.len;
         const value: Value = switch (stack.items[depth - 1]) {
             .list => |items| if (kind == .list) .{ .list_val = items.items } else return error.InvalidState,
-            .struct_ => |fields| if (kind == .struct_) .{ .struct_val = fields.items } else return error.InvalidState,
+            .struct_ => |fields| if (kind == .struct_) .{ .struct_val = fields } else return error.InvalidState,
             .map => |entries| if (kind == .map) .{ .map_val = entries.items } else return error.InvalidState,
             .map_entry => |entry| {
                 if (kind != .map_entry) return error.InvalidState;
@@ -697,18 +719,24 @@ pub const DynamicWriter = struct {
         return self.endFrame(col, .list);
     }
 
+    /// Opens a struct whose fields are null until `setStructField` sets them. Returns
+    /// `error.InvalidState` where the schema has no struct.
     pub fn beginStruct(self: *DynamicWriter, col: usize) DynamicWriterError!void {
-        return self.beginNested(col, .{ .struct_ = .empty });
+        const column = try self.columnAt(col);
+        if (column.type_ != .nested) return error.InvalidArgument;
+        const node = nextNode(column) orelse return error.InvalidState;
+        if (node.* != .struct_) return error.InvalidState;
+        const fields = self.bytes_arena.allocator().alloc(Value.FieldValue, node.struct_.fields.len) catch return error.OutOfMemory;
+        for (fields, node.struct_.fields) |*field, schema_field| field.* = .{ .name = schema_field.name, .value = .null_val };
+        try self.beginFrame(column, .{ .struct_ = fields });
     }
 
+    /// Sets field `field_idx` of the open struct. The last value set counts.
     pub fn setStructField(self: *DynamicWriter, col: usize, field_idx: usize, val: Value) DynamicWriterError!void {
-        const column = try self.columnAt(col);
-        const frame = try topFrame(column);
+        const frame = try topFrame(try self.columnAt(col));
         if (frame.* != .struct_) return error.InvalidState;
-        const node = column.node orelse return error.InvalidState;
-        const fields = getStructFields(node) orelse return error.InvalidState;
-        if (field_idx >= fields.len) return error.InvalidArgument;
-        frame.struct_.append(self.bytes_arena.allocator(), .{ .name = fields[field_idx].name, .value = val }) catch return error.OutOfMemory;
+        if (field_idx >= frame.struct_.len) return error.InvalidArgument;
+        frame.struct_[field_idx].value = val;
     }
 
     pub fn setStructFieldBytes(self: *DynamicWriter, col: usize, field_idx: usize, data: []const u8) DynamicWriterError!void {
@@ -753,16 +781,6 @@ pub const DynamicWriter = struct {
     pub fn appendNestedFixedBytes(self: *DynamicWriter, col: usize, data: []const u8) DynamicWriterError!void {
         const copy = self.bytes_arena.allocator().dupe(u8, data) catch return error.OutOfMemory;
         try self.appendNestedValue(col, .{ .fixed_bytes_val = copy });
-    }
-
-    fn getStructFields(node: *const SchemaNode) ?[]const SchemaNode.Field {
-        return switch (node.*) {
-            .optional => |child| getStructFields(child),
-            .list => |element| getStructFields(element),
-            .map => |m| getStructFields(m.value),
-            .struct_ => |s| s.fields,
-            else => null,
-        };
     }
 
     // -- Row finalization --

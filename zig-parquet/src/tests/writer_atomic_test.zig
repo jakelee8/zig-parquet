@@ -456,6 +456,61 @@ test "a nested column that was written cannot be written again" {
     try testing.expectError(error.ColumnAlreadyWritten, writer.writeNestedColumn(0, &.{.{ .list_val = &.{} }}));
 }
 
+test "a struct that is built has one value for each field of its own schema node" {
+    var writer = try parquet.createBufferDynamic(testing.allocator);
+    defer writer.deinit();
+    const int = try writer.allocSchemaNode(.{ .int32 = .{} });
+    const nullable = try writer.allocSchemaNode(.{ .optional = int });
+    const key_fields = try writer.allocSchemaFields(2);
+    key_fields[0] = .{ .name = "k", .node = int };
+    key_fields[1] = .{ .name = "l", .node = int };
+    const value_fields = try writer.allocSchemaFields(2);
+    value_fields[0] = .{ .name = "a", .node = nullable };
+    value_fields[1] = .{ .name = "b", .node = nullable };
+    const key = try writer.allocSchemaNode(.{ .struct_ = .{ .fields = key_fields } });
+    const value = try writer.allocSchemaNode(.{ .struct_ = .{ .fields = value_fields } });
+    const twice = try writer.allocSchemaFields(2);
+    twice[0] = .{ .name = "a", .node = nullable };
+    twice[1] = .{ .name = "a", .node = nullable };
+    try testing.expectError(error.InvalidArgument, writer.addColumnNested("twice", try writer.allocSchemaNode(.{ .struct_ = .{ .fields = twice } }), .{}));
+    try writer.addColumnNested("m", try writer.allocSchemaNode(.{ .map = .{ .key = key, .value = value } }), .{});
+    try writer.begin();
+
+    // The map itself is no struct, and neither is a map entry.
+    try testing.expectError(error.InvalidState, writer.beginStruct(0));
+    try writer.beginMap(0);
+    try testing.expectError(error.InvalidState, writer.setStructField(0, 0, .{ .int32_val = 1 }));
+    for (0..2) |entry| {
+        try writer.beginMapEntry(0);
+        try writer.beginStruct(0);
+        // Out of order.
+        try writer.setStructField(0, 1, .{ .int32_val = 2 });
+        try writer.setStructField(0, 0, .{ .int32_val = 1 });
+        try testing.expectError(error.InvalidArgument, writer.setStructField(0, 2, .{ .int32_val = 1 }));
+        try writer.endStruct(0);
+        // One field set twice, and the other one not.
+        try writer.beginStruct(0);
+        try writer.setStructField(0, entry, .{ .int32_val = 3 });
+        try writer.setStructField(0, entry, .{ .int32_val = 4 });
+        try writer.endStruct(0);
+        try writer.endMapEntry(0);
+    }
+    try writer.endMap(0);
+    try writer.addRow();
+    try writer.close();
+
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer freeRows(rows);
+    for (rows[0].values[0].map_val, [_][2]?i32{ .{ 4, null }, .{ null, 4 } }) |entry, want| {
+        for (entry.key.struct_val, [_]i32{ 1, 2 }) |field, number| try testing.expectEqual(number, field.value.asInt32());
+        for (entry.value.struct_val, want) |field, number| try testing.expectEqual(number, field.value.asInt32());
+    }
+}
+
 test "the builders refuse what has no place, and keep what is open" {
     var writer = try parquet.createBufferDynamic(testing.allocator);
     defer writer.deinit();
