@@ -30,7 +30,6 @@ const format = @import("format.zig");
 const column_writer = @import("column_writer.zig");
 const values_writer = @import("column_write_values.zig");
 const page_writer = @import("page_writer.zig");
-const thrift = @import("thrift/mod.zig");
 const types = @import("types.zig");
 const nested_mod = @import("nested.zig");
 const schema_mod = @import("schema.zig");
@@ -360,13 +359,17 @@ pub const DynamicWriter = struct {
         return leaves;
     }
 
+    fn checkNewName(self: *const DynamicWriter, name: []const u8) error{DuplicateColumnName}!void {
+        for (self.pending_columns.items) |col| {
+            if (std.mem.eql(u8, col.name, name)) return error.DuplicateColumnName;
+        }
+    }
+
     /// Adds a column. A fixed-length column needs a `type_length` from 1 on.
     pub fn addColumn(self: *DynamicWriter, name: []const u8, info: TypeInfo, opts: ColumnProperties) DynamicWriterError!void {
         if (self.hasBegun()) return error.InvalidState;
         if (info.physical == .fixed_bytes and (info.type_length orelse 0) < 1) return error.InvalidArgument;
-        for (self.pending_columns.items) |col| {
-            if (std.mem.eql(u8, col.name, name)) return error.DuplicateColumnName;
-        }
+        try self.checkNewName(name);
         // The footer is written at `close`; the caller's CRS string need not live that long.
         var logical = info.logical;
         if (logical) |*lt| switch (lt.*) {
@@ -422,9 +425,7 @@ pub const DynamicWriter = struct {
     /// `dupeSchemaName` allocate them for that long.
     pub fn addColumnNested(self: *DynamicWriter, name: []const u8, node: *const SchemaNode, opts: ColumnProperties) DynamicWriterError!void {
         if (self.hasBegun()) return error.InvalidState;
-        for (self.pending_columns.items) |col| {
-            if (std.mem.eql(u8, col.name, name)) return error.DuplicateColumnName;
-        }
+        try self.checkNewName(name);
         if (!nested_mod.schemaSupported(node)) return error.InvalidArgument;
         try self.addPending(.{
             .name = name,
@@ -1155,25 +1156,14 @@ pub const DynamicWriter = struct {
 
     /// Writes the footer, its length and the closing magic.
     fn writeFooter(self: *DynamicWriter, schema: []format.SchemaElement, row_groups: []format.RowGroup, total_rows: i64) DynamicWriterError!void {
-        const file_metadata = format.FileMetaData{
+        try column_writer.writeFooter(self.allocator, &self.target_writer, .{
             .version = 1,
             .schema = schema,
             .num_rows = total_rows,
             .row_groups = row_groups,
             .key_value_metadata = if (self.kv_metadata.items.len > 0) self.kv_metadata.items else null,
             .created_by = "zig-parquet",
-        };
-
-        var thrift_writer = thrift.CompactWriter.init(self.allocator);
-        defer thrift_writer.deinit();
-        file_metadata.serialize(&thrift_writer) catch return error.OutOfMemory;
-        const footer = thrift_writer.getWritten();
-
-        var len_buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len_buf, safe.castTo(u32, footer.len) catch return error.IntegerOverflow, .little);
-        for ([_][]const u8{ footer, &len_buf, format.PARQUET_MAGIC }) |part| {
-            try self.target_writer.write(part);
-        }
+        });
     }
 
     /// The footer's schema of `columns`, in `arena`; the names stay owned by the columns.
@@ -1187,18 +1177,7 @@ pub const DynamicWriter = struct {
 
         const schema = arena.alloc(format.SchemaElement, total_elements) catch return error.OutOfMemory;
 
-        schema[0] = .{
-            .type_ = null,
-            .type_length = null,
-            .repetition_type = null,
-            .name = "schema",
-            .num_children = safe.castTo(i32, n) catch return error.IntegerOverflow,
-            .converted_type = null,
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-            .logical_type = null,
-        };
+        schema[0] = .{ .name = "schema", .num_children = safe.castTo(i32, n) catch return error.IntegerOverflow };
 
         var idx: usize = 1;
         for (columns) |column| {
@@ -1225,11 +1204,9 @@ pub const DynamicWriter = struct {
                     .type_length = column.type_length,
                     .repetition_type = if (column.required) .required else .optional,
                     .name = column.name,
-                    .num_children = null,
                     .converted_type = converted_type,
                     .scale = scale,
                     .precision = precision,
-                    .field_id = null,
                     .logical_type = lt,
                 };
                 idx += 1;

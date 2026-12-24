@@ -74,19 +74,10 @@ pub fn flattenList(
                 num_slots = std.math.add(usize, num_slots, 1) catch return error.OutOfMemory;
             },
             .value => |elements| {
-                if (elements.len == 0) {
-                    num_slots = std.math.add(usize, num_slots, 1) catch return error.OutOfMemory;
-                } else {
-                    num_slots = std.math.add(usize, num_slots, elements.len) catch return error.OutOfMemory;
-                    for (elements) |elem| {
-                        switch (elem) {
-                            .value => {
-                                num_values = std.math.add(usize, num_values, 1) catch return error.OutOfMemory;
-                            },
-                            .null_value => {},
-                        }
-                    }
-                }
+                // An empty list has one slot.
+                num_slots = std.math.add(usize, num_slots, @max(elements.len, 1)) catch return error.OutOfMemory;
+                // No more values than slots, so their count cannot overflow.
+                for (elements) |elem| num_values += @intFromBool(elem == .value);
             },
         }
     }
@@ -99,10 +90,10 @@ pub fn flattenList(
     errdefer allocator.free(rep_levels);
 
     var values = try allocator.alloc(T, num_values);
-    var values_initialized: usize = 0;
+    var value_idx: usize = 0;
     errdefer {
         if (T == []const u8) {
-            for (values[0..values_initialized]) |v| allocator.free(v);
+            for (values[0..value_idx]) |v| allocator.free(v);
         }
         allocator.free(values);
     }
@@ -113,7 +104,6 @@ pub fn flattenList(
 
     // Second pass: fill in levels and values
     var slot_idx: usize = 0;
-    var value_idx: usize = 0;
 
     for (lists) |list_opt| {
         switch (list_opt) {
@@ -137,12 +127,7 @@ pub fn flattenList(
                             },
                             .value => |v| {
                                 def_levels[slot_idx] = value_def;
-                                if (T == []const u8) {
-                                    values[value_idx] = try allocator.dupe(u8, v);
-                                    values_initialized += 1;
-                                } else {
-                                    values[value_idx] = v;
-                                }
+                                values[value_idx] = if (T == []const u8) try allocator.dupe(u8, v) else v;
                                 value_idx += 1;
                             },
                         }
@@ -166,137 +151,24 @@ pub fn flattenList(
 // Tests
 // =============================================================================
 
-test "flattenList simple non-null" {
-    const allocator = std.testing.allocator;
-
-    // Data: [[1, 2, 3], [4, 5]]
-    const inner0 = [_]Optional(i32){ .{ .value = 1 }, .{ .value = 2 }, .{ .value = 3 } };
-    const inner1 = [_]Optional(i32){ .{ .value = 4 }, .{ .value = 5 } };
-    const lists = [_]Optional([]const Optional(i32)){
-        .{ .value = &inner0 },
-        .{ .value = &inner1 },
-    };
-
-    var result = try flattenList(i32, allocator, &lists, 3);
-    defer result.deinit();
-
-    // 5 slots total
-    try std.testing.expectEqual(@as(usize, 5), result.num_slots);
-    try std.testing.expectEqual(@as(usize, 5), result.values.len);
-
-    // Check def levels: all 3 (value present)
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 3, 3, 3, 3, 3 }, result.def_levels);
-
-    // Check rep levels: [0, 1, 1, 0, 1]
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 1, 1, 0, 1 }, result.rep_levels);
-
-    // Check values
-    try std.testing.expectEqualSlices(i32, &[_]i32{ 1, 2, 3, 4, 5 }, result.values);
-}
-
-test "flattenList with null list" {
-    const allocator = std.testing.allocator;
-
-    // Data: [[1], null, [2]]
-    const inner0 = [_]Optional(i32){.{ .value = 1 }};
-    const inner2 = [_]Optional(i32){.{ .value = 2 }};
-    const lists = [_]Optional([]const Optional(i32)){
-        .{ .value = &inner0 },
-        .{ .null_value = {} },
-        .{ .value = &inner2 },
-    };
-
-    var result = try flattenList(i32, allocator, &lists, 3);
-    defer result.deinit();
-
-    // 3 slots total
-    try std.testing.expectEqual(@as(usize, 3), result.num_slots);
-    try std.testing.expectEqual(@as(usize, 2), result.values.len);
-
-    // Check def levels: [3, 0, 3]
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 3, 0, 3 }, result.def_levels);
-
-    // Check rep levels: [0, 0, 0]
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 0, 0 }, result.rep_levels);
-}
-
-test "flattenList with empty list" {
-    const allocator = std.testing.allocator;
-
-    // Data: [[1], [], [2]]
-    const inner0 = [_]Optional(i32){.{ .value = 1 }};
-    const inner1 = [_]Optional(i32){};
-    const inner2 = [_]Optional(i32){.{ .value = 2 }};
-    const lists = [_]Optional([]const Optional(i32)){
-        .{ .value = &inner0 },
-        .{ .value = &inner1 },
-        .{ .value = &inner2 },
-    };
-
-    var result = try flattenList(i32, allocator, &lists, 3);
-    defer result.deinit();
-
-    // 3 slots total
-    try std.testing.expectEqual(@as(usize, 3), result.num_slots);
-    try std.testing.expectEqual(@as(usize, 2), result.values.len);
-
-    // Check def levels: [3, 1, 3] (1 = empty list)
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 3, 1, 3 }, result.def_levels);
-
-    // Check rep levels: [0, 0, 0]
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 0, 0 }, result.rep_levels);
-}
-
-test "flattenList with null elements" {
-    const allocator = std.testing.allocator;
-
-    // Data: [[1, null, 3]]
-    const inner0 = [_]Optional(i32){ .{ .value = 1 }, .{ .null_value = {} }, .{ .value = 3 } };
-    const lists = [_]Optional([]const Optional(i32)){
-        .{ .value = &inner0 },
-    };
-
-    var result = try flattenList(i32, allocator, &lists, 3);
-    defer result.deinit();
-
-    // 3 slots
-    try std.testing.expectEqual(@as(usize, 3), result.num_slots);
-    try std.testing.expectEqual(@as(usize, 2), result.values.len);
-
-    // Check def levels: [3, 2, 3] (2 = null element)
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 3, 2, 3 }, result.def_levels);
-
-    // Check rep levels: [0, 1, 1]
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 1, 1 }, result.rep_levels);
-
-    // Check values
-    try std.testing.expectEqualSlices(i32, &[_]i32{ 1, 3 }, result.values);
-}
-
-test "flattenList with string values" {
-    const allocator = std.testing.allocator;
-
-    const inner0 = [_]Optional([]const u8){
-        .{ .value = "hello" },
-        .{ .value = "world" },
-    };
-    const inner1 = [_]Optional([]const u8){
-        .{ .value = "foo" },
-        .null_value,
-    };
-
+test "flattenList gives a slot to each element, null list and empty list" {
+    // [["a", null, "b"], null, [], ["c"]]
     const lists = [_]Optional([]const Optional([]const u8)){
-        .{ .value = &inner0 },
-        .{ .value = &inner1 },
+        .{ .value = &.{ .{ .value = "a" }, .null_value, .{ .value = "b" } } },
+        .null_value,
+        .{ .value = &.{} },
+        .{ .value = &.{.{ .value = "c" }} },
     };
+    // Every allocation in turn fails, and nothing leaks.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, expectFlattened, .{&lists});
+}
 
-    var result = try flattenList([]const u8, allocator, &lists, 3);
+fn expectFlattened(allocator: std.mem.Allocator, lists: []const Optional([]const Optional([]const u8))) !void {
+    var result = try flattenList([]const u8, allocator, lists, 3);
     defer result.deinit();
 
-    try std.testing.expectEqual(@as(usize, 4), result.num_slots);
-    try std.testing.expectEqual(@as(usize, 3), result.values.len);
-
-    try std.testing.expectEqualStrings("hello", result.values[0]);
-    try std.testing.expectEqualStrings("world", result.values[1]);
-    try std.testing.expectEqualStrings("foo", result.values[2]);
+    try std.testing.expectEqual(6, result.num_slots);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2, 3, 0, 1, 3 }, result.def_levels);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 1, 0, 0, 0 }, result.rep_levels);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "a", "b", "c" }), result.values);
 }

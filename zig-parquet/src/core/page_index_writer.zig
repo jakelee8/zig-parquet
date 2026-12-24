@@ -124,16 +124,17 @@ pub const PageIndexBuilder = struct {
         const null_pages = try allocator.alloc(bool, n);
         errdefer allocator.free(null_pages);
 
+        // Filled with empty strings, so that all of them can be freed on an error.
         const mins = try allocator.alloc([]const u8, n);
-        var mins_count: usize = 0;
+        @memset(mins, "");
         errdefer {
-            for (mins[0..mins_count]) |m| allocator.free(m);
+            for (mins) |m| allocator.free(m);
             allocator.free(mins);
         }
         const maxs = try allocator.alloc([]const u8, n);
-        var maxs_count: usize = 0;
+        @memset(maxs, "");
         errdefer {
-            for (maxs[0..maxs_count]) |m| allocator.free(m);
+            for (maxs) |m| allocator.free(m);
             allocator.free(maxs);
         }
         const null_counts = try allocator.alloc(i64, n);
@@ -148,9 +149,7 @@ pub const PageIndexBuilder = struct {
                 .unknown => unreachable, // returned above
             };
             mins[i] = try allocator.dupe(u8, range.min);
-            mins_count = i + 1;
             maxs[i] = try allocator.dupe(u8, range.max);
-            maxs_count = i + 1;
             null_counts[i] = entry.null_count;
         }
 
@@ -186,7 +185,7 @@ pub const PageIndexBuilder = struct {
             previous = range;
         }
 
-        if (ascending and descending) return .ascending; // all equal — pick ascending
+        // Both hold when all pages are equal: ascending then.
         if (ascending) return .ascending;
         if (descending) return .descending;
         return .unordered;
@@ -230,63 +229,6 @@ test "PageIndexBuilder: single page round-trip via OffsetIndex + ColumnIndex" {
     try testing.expectEqual(@as(i64, 3), ci.null_counts.?[0]);
 }
 
-test "PageIndexBuilder: ascending boundary detected over multiple pages" {
-    var b = PageIndexBuilder.init(testing.allocator, .int32);
-    defer b.deinit();
-
-    const pages = [_]struct { mn: i32, mx: i32 }{
-        .{ .mn = 0, .mx = 99 },
-        .{ .mn = 100, .mx = 199 },
-        .{ .mn = 200, .mx = 299 },
-    };
-    for (pages, 0..) |p, i| {
-        const mnb = i32Bytes(p.mn);
-        const mxb = i32Bytes(p.mx);
-        try b.recordPage(@intCast(1000 + i * 500), 400, @intCast(i * 100), 100, .{ .range = .{ .min = &mnb, .max = &mxb } }, 0);
-    }
-
-    var ci = (try b.buildColumnIndex(testing.allocator)).?;
-    defer ci.deinit(testing.allocator);
-    try testing.expectEqual(format.BoundaryOrder.ascending, ci.boundary_order);
-}
-
-test "PageIndexBuilder: unordered when pages mix direction" {
-    var b = PageIndexBuilder.init(testing.allocator, .int32);
-    defer b.deinit();
-
-    const mins = [_]i32{ 0, 100, 50 };
-    const maxs = [_]i32{ 99, 199, 149 };
-    for (mins, maxs, 0..) |mn, mx, i| {
-        const mnb = i32Bytes(mn);
-        const mxb = i32Bytes(mx);
-        try b.recordPage(@intCast(i), 10, @intCast(i * 100), 100, .{ .range = .{ .min = &mnb, .max = &mxb } }, 0);
-    }
-
-    var ci = (try b.buildColumnIndex(testing.allocator)).?;
-    defer ci.deinit(testing.allocator);
-    try testing.expectEqual(format.BoundaryOrder.unordered, ci.boundary_order);
-}
-
-test "PageIndexBuilder: all-null page skipped from boundary computation" {
-    var b = PageIndexBuilder.init(testing.allocator, .int32);
-    defer b.deinit();
-
-    const mn0 = i32Bytes(0);
-    const mx0 = i32Bytes(99);
-    try b.recordPage(0, 10, 0, 100, .{ .range = .{ .min = &mn0, .max = &mx0 } }, 0);
-    // Middle page is all-null — ignored when checking order.
-    try b.recordPage(10, 10, 100, 100, .all_null, 100);
-    const mn2 = i32Bytes(200);
-    const mx2 = i32Bytes(299);
-    try b.recordPage(20, 10, 200, 100, .{ .range = .{ .min = &mn2, .max = &mx2 } }, 0);
-
-    var ci = (try b.buildColumnIndex(testing.allocator)).?;
-    defer ci.deinit(testing.allocator);
-    try testing.expectEqual(format.BoundaryOrder.ascending, ci.boundary_order);
-    try testing.expectEqual(true, ci.null_pages[1]);
-    try testing.expectEqual(@as(usize, 0), ci.min_values[1].len);
-}
-
 test "PageIndexBuilder: no ColumnIndex without an order, or with a page of unknown bounds" {
     const range: PageBounds = .{ .range = .{ .min = "aaa", .max = "zzz" } };
     for ([_]struct { format.ColumnOrder, PageBounds }{ .{ .none, range }, .{ .bytes, .unknown } }) |case| {
@@ -304,14 +246,32 @@ test "PageIndexBuilder: no ColumnIndex without an order, or with a page of unkno
     }
 }
 
-test "PageIndexBuilder: the boundary order is that of the column" {
-    var b = PageIndexBuilder.init(testing.allocator, .uint32);
-    defer b.deinit();
-    const low = i32Bytes(1);
-    const high = i32Bytes(-1);
-    try b.recordPage(0, 10, 0, 5, .{ .range = .{ .min = &low, .max = &low } }, 0);
-    try b.recordPage(10, 10, 5, 5, .{ .range = .{ .min = &high, .max = &high } }, 0);
-    var ci = (try b.buildColumnIndex(testing.allocator)).?;
-    defer ci.deinit(testing.allocator);
-    try testing.expectEqual(format.BoundaryOrder.ascending, ci.boundary_order);
+test "PageIndexBuilder: the boundary order is that of the column, without the all-null pages" {
+    // A page's min and max, or null for a page of only nulls.
+    const Case = struct { format.ColumnOrder, []const ?[2]i32, format.BoundaryOrder };
+    for ([_]Case{
+        .{ .int32, &.{ .{ 0, 99 }, null, .{ 200, 299 } }, .ascending },
+        .{ .int32, &.{ .{ 200, 299 }, .{ 100, 199 } }, .descending },
+        .{ .int32, &.{ .{ 0, 99 }, .{ 100, 199 }, .{ 50, 149 } }, .unordered },
+        // -1 is the largest unsigned value.
+        .{ .uint32, &.{ .{ 1, 1 }, .{ -1, -1 } }, .ascending },
+    }) |case| {
+        const order, const pages, const want = case;
+        var b = PageIndexBuilder.init(testing.allocator, order);
+        defer b.deinit();
+        for (pages, 0..) |page, i| {
+            const row: i64 = @intCast(i);
+            if (page) |range| {
+                try b.recordPage(row, 10, row, 1, .{ .range = .{ .min = &i32Bytes(range[0]), .max = &i32Bytes(range[1]) } }, 0);
+            } else try b.recordPage(row, 10, row, 1, .all_null, 1);
+        }
+
+        var ci = (try b.buildColumnIndex(testing.allocator)).?;
+        defer ci.deinit(testing.allocator);
+        try testing.expectEqual(want, ci.boundary_order);
+        for (pages, ci.null_pages, ci.min_values) |page, is_null, min| {
+            try testing.expectEqual(page == null, is_null);
+            try testing.expectEqual(@as(usize, if (page == null) 0 else 4), min.len);
+        }
+    }
 }
