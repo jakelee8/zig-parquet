@@ -485,13 +485,9 @@ test "a struct that is built has one value for each field of its own schema node
     }
     try writer.endMap(0);
     try writer.addRow();
-    try writer.close();
-
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    const rows = try written.reader.readAllRows(0);
     defer helpers.freeRows(rows);
     for (rows[0].values[0].map_val, [_][2]?i32{ .{ 4, null }, .{ null, 4 } }) |entry, want| {
         for (entry.key.struct_val, [_]i32{ 1, 2 }) |field, number| try testing.expectEqual(number, field.value.asInt32());
@@ -756,13 +752,9 @@ test "DynamicWriter reports a codec that it cannot write, and writes the rows wi
     try writer.setColumnCompression(0, .uncompressed);
     try testing.expectError(error.UnsupportedCompression, writer.flush());
     try writer.setColumnCompression(1, .uncompressed);
-    try writer.close();
-
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    const rows = try written.reader.readAllRows(0);
     defer helpers.freeRows(rows);
     try testing.expectEqual(1, rows.len);
     try testing.expectEqual(7, rows[0].values[0].int32_val);

@@ -59,28 +59,23 @@ test "read list_nullable.parquet" {
 // Write Round-Trip Tests
 // =============================================================================
 
-/// Writes `lists` to one INT32 list column and expects the rows `expected`.
-fn expectListRoundTrip(lists: []const Optional([]const Optional(i32)), expected: []const Value) !void {
+test "write and read list column with null, empty and null elements" {
     var tmp = try helpers.TmpFile.create();
     defer tmp.deinit();
     {
         const columns = [_]parquet.ColumnDef{parquet.ColumnDef.listInt32("numbers", true)};
         var writer = try parquet.writeToFile(std.testing.allocator, tmp.file, io, &columns);
         defer writer.deinit();
-        try writer.writeListColumnI32(0, lists);
+        try writer.writeListColumnI32(0, &.{
+            .{ .value = &.{ .{ .value = 1 }, .{ .value = 2 }, .{ .value = 3 } } },
+            .null_value,
+            .{ .value = &.{} },
+            .{ .value = &.{ .{ .value = 4 }, .null_value, .{ .value = 5 } } },
+        });
         try writer.close();
     }
 
     var reader = try tmp.openReader();
     defer reader.deinit();
-    try helpers.expectColumns(&reader, .{expected});
-}
-
-test "write and read list column with null, empty and null elements" {
-    try expectListRoundTrip(&.{
-        .{ .value = &.{ .{ .value = 1 }, .{ .value = 2 }, .{ .value = 3 } } },
-        .null_value,
-        .{ .value = &.{} },
-        .{ .value = &.{ .{ .value = 4 }, .null_value, .{ .value = 5 } } },
-    }, &.{ int32List(&.{ 1, 2, 3 }), .null_val, int32List(&.{}), int32List(&.{ 4, null, 5 }) });
+    try helpers.expectColumns(&reader, .{&[_]Value{ int32List(&.{ 1, 2, 3 }), .null_val, int32List(&.{}), int32List(&.{ 4, null, 5 }) }});
 }

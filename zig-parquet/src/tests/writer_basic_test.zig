@@ -1,7 +1,8 @@
 //! Basic round-trip tests for the Parquet writer
 //!
 //! Tests write files using the Writer API and read them back with the DynamicReader
-//! to verify correctness for all physical types.
+//! to verify null and byte array columns, the dictionary fallback, sorting columns and row
+//! group metadata.
 
 const std = @import("std");
 const io = std.testing.io;
@@ -10,24 +11,20 @@ const helpers = @import("write_helpers.zig");
 const format = parquet.format;
 const build_options = @import("build_options");
 
-/// Writes `data` to `columns` and reads it back.
-fn expectRoundTrip(columns: []const parquet.ColumnDef, data: anytype) !void {
+test "round-trip nullable columns" {
+    const data = .{ &[_]?i64{ 1, null, 3, null, 5 }, &[_]?f64{ 1.5, 2.5, null, null, -4.5 } };
     var tmp = try helpers.TmpFile.create();
     defer tmp.deinit();
-    try tmp.writeColumns(columns, data);
+    try tmp.writeColumns(&.{
+        .{ .name = "id", .type_ = .int64, .optional = true },
+        .{ .name = "value", .type_ = .double, .optional = true },
+    }, data);
 
     var reader = try tmp.openReader();
     defer reader.deinit();
-    try std.testing.expectEqual(@as(i64, @intCast(data[0].len)), reader.metadata.num_rows);
+    try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
     try std.testing.expectEqual(@as(usize, 1), reader.metadata.row_groups.len);
     try helpers.expectColumns(&reader, data);
-}
-
-test "round-trip nullable columns" {
-    try expectRoundTrip(&.{
-        .{ .name = "id", .type_ = .int64, .optional = true },
-        .{ .name = "value", .type_ = .double, .optional = true },
-    }, .{ &[_]?i64{ 1, null, 3, null, 5 }, &[_]?f64{ 1.5, 2.5, null, null, -4.5 } });
 }
 
 test "round-trip byte_array column" {
@@ -190,10 +187,7 @@ test "a row group without columns has no offset" {
     const allocator = std.testing.allocator;
     var writer = try parquet.writeToBuffer(allocator, &.{});
     defer writer.deinit();
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    try std.testing.expectEqual(@as(?i64, null), reader.metadata.row_groups[0].file_offset);
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    try std.testing.expectEqual(@as(?i64, null), written.reader.metadata.row_groups[0].file_offset);
 }

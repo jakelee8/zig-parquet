@@ -351,7 +351,7 @@ test "round-trip list of UUIDs (DynamicWriter)" {
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     try helpers.expectValue(Value{ .list_val = &.{ .{ .bytes_val = &uuid_low }, .{ .bytes_val = &uuid_high } } }, rows[0].getColumn(0).?);
     try helpers.expectValue(Value{ .list_val = &.{.{ .bytes_val = &uuid_descending }} }, rows[1].getColumn(0).?);
-    try helpers.expectNullOr(Value{ .list_val = &.{} }, rows[2].getColumn(0).?);
+    try helpers.expectValue(Value{ .list_val = &.{} }, rows[2].getColumn(0).?);
 }
 
 test "round-trip list of structs with UUID field (DynamicWriter)" {
@@ -615,10 +615,8 @@ test "round-trip struct with bool and f32 fields (DynamicWriter)" {
 // =============================================================================
 
 test "round-trip statistics int32 logical types" {
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    var tmp = try helpers.TmpFile.create();
+    defer tmp.deinit();
 
     const i8_vals = [_]i32{ 5, -3, 127, -128, 0 };
     const i16_vals = [_]i32{ 1000, -500, 32767, -32768, 0 };
@@ -629,70 +627,45 @@ test "round-trip statistics int32 logical types" {
     const time_ms_vals = [_]i32{ 0, 43200000, 86399999, 1000, 60000 };
     const dec9_vals = [_]i32{ 123456789, -999999999, 0, 500000000, -100 };
 
-    {
-        const file = try tmp_dir.dir.createFile(io, "stats_int32_logical.parquet", .{});
-        defer file.close(io);
+    try tmp.writeColumns(&.{
+        parquet.ColumnDef.int8("i8_col", false),
+        parquet.ColumnDef.int16("i16_col", false),
+        parquet.ColumnDef.uint8("u8_col", false),
+        parquet.ColumnDef.uint16("u16_col", false),
+        parquet.ColumnDef.uint32("u32_col", false),
+        parquet.ColumnDef.date("date_col", false),
+        parquet.ColumnDef.time("time_ms_col", .millis, false, false),
+        parquet.ColumnDef.decimal("dec9_col", 9, 2, false),
+    }, .{ &i8_vals, &i16_vals, &u8_vals, &u16_vals, &u32_vals, &date_vals, &time_ms_vals, &dec9_vals });
 
-        const columns = [_]parquet.ColumnDef{
-            parquet.ColumnDef.int8("i8_col", false),
-            parquet.ColumnDef.int16("i16_col", false),
-            parquet.ColumnDef.uint8("u8_col", false),
-            parquet.ColumnDef.uint16("u16_col", false),
-            parquet.ColumnDef.uint32("u32_col", false),
-            parquet.ColumnDef.date("date_col", false),
-            parquet.ColumnDef.time("time_ms_col", .millis, false, false),
-            parquet.ColumnDef.decimal("dec9_col", 9, 2, false),
-        };
+    var reader = try tmp.openReader();
+    defer reader.deinit();
 
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
+    const Expectation = struct { col: usize, min: i32, max: i32 };
+    const expectations = [_]Expectation{
+        .{ .col = 0, .min = -128, .max = 127 },
+        .{ .col = 1, .min = -32768, .max = 32767 },
+        .{ .col = 2, .min = 0, .max = 255 },
+        .{ .col = 3, .min = 0, .max = 65535 },
+        .{ .col = 4, .min = 0, .max = 2000000 },
+        .{ .col = 5, .min = 17500, .max = 19500 },
+        .{ .col = 6, .min = 0, .max = 86399999 },
+        .{ .col = 7, .min = -999999999, .max = 500000000 },
+    };
 
-        try writer.writeColumn(i32, 0, &i8_vals);
-        try writer.writeColumn(i32, 1, &i16_vals);
-        try writer.writeColumn(i32, 2, &u8_vals);
-        try writer.writeColumn(i32, 3, &u16_vals);
-        try writer.writeColumn(i32, 4, &u32_vals);
-        try writer.writeColumn(i32, 5, &date_vals);
-        try writer.writeColumn(i32, 6, &time_ms_vals);
-        try writer.writeColumn(i32, 7, &dec9_vals);
-        try writer.close();
-    }
-
-    {
-        const file = try tmp_dir.dir.openFile(io, "stats_int32_logical.parquet", .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        const Expectation = struct { col: usize, min: i32, max: i32 };
-        const expectations = [_]Expectation{
-            .{ .col = 0, .min = -128, .max = 127 },
-            .{ .col = 1, .min = -32768, .max = 32767 },
-            .{ .col = 2, .min = 0, .max = 255 },
-            .{ .col = 3, .min = 0, .max = 65535 },
-            .{ .col = 4, .min = 0, .max = 2000000 },
-            .{ .col = 5, .min = 17500, .max = 19500 },
-            .{ .col = 6, .min = 0, .max = 86399999 },
-            .{ .col = 7, .min = -999999999, .max = 500000000 },
-        };
-
-        for (expectations) |exp| {
-            const stats = reader.getColumnStatistics(exp.col, 0);
-            try std.testing.expect(stats != null);
-            const s = stats.?;
-            try std.testing.expectEqual(exp.min, s.minAsI32().?);
-            try std.testing.expectEqual(exp.max, s.maxAsI32().?);
-            try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
-        }
+    for (expectations) |exp| {
+        const stats = reader.getColumnStatistics(exp.col, 0);
+        try std.testing.expect(stats != null);
+        const s = stats.?;
+        try std.testing.expectEqual(exp.min, s.minAsI32().?);
+        try std.testing.expectEqual(exp.max, s.maxAsI32().?);
+        try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
     }
 }
 
 test "round-trip statistics int64 logical types" {
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    var tmp = try helpers.TmpFile.create();
+    defer tmp.deinit();
 
     const u64_vals = [_]i64{ 0, 1000000, 4294967296, 100, 9999999999 };
     const ts_us_vals = [_]i64{ 1700000000000000, 1600000000000000, 1800000000000000, 1650000000000000, 1750000000000000 };
@@ -702,67 +675,43 @@ test "round-trip statistics int64 logical types" {
     const time_ns_vals = [_]i64{ 0, 43200000000000, 86399999999999, 1000000000, 60000000000 };
     const dec18_vals = [_]i64{ 1234567890123456, -9999999999999999, 0, 5000000000000000, -100 };
 
-    {
-        const file = try tmp_dir.dir.createFile(io, "stats_int64_logical.parquet", .{});
-        defer file.close(io);
+    try tmp.writeColumns(&.{
+        parquet.ColumnDef.uint64("u64_col", false),
+        parquet.ColumnDef.timestamp("ts_us_col", .micros, true, false),
+        parquet.ColumnDef.timestamp("ts_ms_col", .millis, true, false),
+        parquet.ColumnDef.timestamp("ts_ns_col", .nanos, true, false),
+        parquet.ColumnDef.time("time_us_col", .micros, false, false),
+        parquet.ColumnDef.time("time_ns_col", .nanos, false, false),
+        parquet.ColumnDef.decimal("dec18_col", 18, 4, false),
+    }, .{ &u64_vals, &ts_us_vals, &ts_ms_vals, &ts_ns_vals, &time_us_vals, &time_ns_vals, &dec18_vals });
 
-        const columns = [_]parquet.ColumnDef{
-            parquet.ColumnDef.uint64("u64_col", false),
-            parquet.ColumnDef.timestamp("ts_us_col", .micros, true, false),
-            parquet.ColumnDef.timestamp("ts_ms_col", .millis, true, false),
-            parquet.ColumnDef.timestamp("ts_ns_col", .nanos, true, false),
-            parquet.ColumnDef.time("time_us_col", .micros, false, false),
-            parquet.ColumnDef.time("time_ns_col", .nanos, false, false),
-            parquet.ColumnDef.decimal("dec18_col", 18, 4, false),
-        };
+    var reader = try tmp.openReader();
+    defer reader.deinit();
 
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
+    const Expectation = struct { col: usize, min: i64, max: i64 };
+    const expectations = [_]Expectation{
+        .{ .col = 0, .min = 0, .max = 9999999999 },
+        .{ .col = 1, .min = 1600000000000000, .max = 1800000000000000 },
+        .{ .col = 2, .min = 1600000000000, .max = 1800000000000 },
+        .{ .col = 3, .min = 1600000000000000000, .max = 1800000000000000000 },
+        .{ .col = 4, .min = 0, .max = 86399999999 },
+        .{ .col = 5, .min = 0, .max = 86399999999999 },
+        .{ .col = 6, .min = -9999999999999999, .max = 5000000000000000 },
+    };
 
-        try writer.writeColumn(i64, 0, &u64_vals);
-        try writer.writeColumn(i64, 1, &ts_us_vals);
-        try writer.writeColumn(i64, 2, &ts_ms_vals);
-        try writer.writeColumn(i64, 3, &ts_ns_vals);
-        try writer.writeColumn(i64, 4, &time_us_vals);
-        try writer.writeColumn(i64, 5, &time_ns_vals);
-        try writer.writeColumn(i64, 6, &dec18_vals);
-        try writer.close();
-    }
-
-    {
-        const file = try tmp_dir.dir.openFile(io, "stats_int64_logical.parquet", .{});
-        defer file.close(io);
-
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        const Expectation = struct { col: usize, min: i64, max: i64 };
-        const expectations = [_]Expectation{
-            .{ .col = 0, .min = 0, .max = 9999999999 },
-            .{ .col = 1, .min = 1600000000000000, .max = 1800000000000000 },
-            .{ .col = 2, .min = 1600000000000, .max = 1800000000000 },
-            .{ .col = 3, .min = 1600000000000000000, .max = 1800000000000000000 },
-            .{ .col = 4, .min = 0, .max = 86399999999 },
-            .{ .col = 5, .min = 0, .max = 86399999999999 },
-            .{ .col = 6, .min = -9999999999999999, .max = 5000000000000000 },
-        };
-
-        for (expectations) |exp| {
-            const stats = reader.getColumnStatistics(exp.col, 0);
-            try std.testing.expect(stats != null);
-            const s = stats.?;
-            try std.testing.expectEqual(exp.min, s.minAsI64().?);
-            try std.testing.expectEqual(exp.max, s.maxAsI64().?);
-            try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
-        }
+    for (expectations) |exp| {
+        const stats = reader.getColumnStatistics(exp.col, 0);
+        try std.testing.expect(stats != null);
+        const s = stats.?;
+        try std.testing.expectEqual(exp.min, s.minAsI64().?);
+        try std.testing.expectEqual(exp.max, s.maxAsI64().?);
+        try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
     }
 }
 
 test "round-trip statistics fixed byte array logical types" {
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
+    var tmp = try helpers.TmpFile.create();
+    defer tmp.deinit();
 
     const uuid_a = [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF };
     const uuid_b = [_]u8{ 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00 };
@@ -786,64 +735,46 @@ test "round-trip statistics fixed byte array logical types" {
     const dec_expected_min = dec_small;
     const dec_expected_max = dec_large;
 
+    try tmp.writeColumns(&.{
+        parquet.ColumnDef.uuid("uuid_col", false),
+        parquet.ColumnDef.float16("f16_col", false),
+        parquet.ColumnDef.decimal("dec38_col", 38, 10, false),
+    }, .{ &uuid_values, &f16_values, &dec_values });
+
+    var reader = try tmp.openReader();
+    defer reader.deinit();
+
     {
-        const file = try tmp_dir.dir.createFile(io, "stats_fixed_logical.parquet", .{});
-        defer file.close(io);
-
-        const columns = [_]parquet.ColumnDef{
-            parquet.ColumnDef.uuid("uuid_col", false),
-            parquet.ColumnDef.float16("f16_col", false),
-            parquet.ColumnDef.decimal("dec38_col", 38, 10, false),
-        };
-
-        var writer = try parquet.writeToFile(allocator, file, io, &columns);
-        defer writer.deinit();
-
-        try writer.writeColumnFixedByteArray(0, &uuid_values);
-        try writer.writeColumnFixedByteArray(1, &f16_values);
-        try writer.writeColumnFixedByteArray(2, &dec_values);
-        try writer.close();
+        const stats = reader.getColumnStatistics(0, 0);
+        try std.testing.expect(stats != null);
+        const s = stats.?;
+        try std.testing.expectEqualSlices(u8, &uuid_expected_min, s.getMinBytes().?);
+        try std.testing.expectEqualSlices(u8, &uuid_expected_max, s.getMaxBytes().?);
+        try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
     }
 
     {
-        const file = try tmp_dir.dir.openFile(io, "stats_fixed_logical.parquet", .{});
-        defer file.close(io);
+        const stats = reader.getColumnStatistics(1, 0);
+        try std.testing.expect(stats != null);
+        const s = stats.?;
+        // In the numeric order, which the bytes do not have.
+        try std.testing.expectEqualSlices(u8, &f16_bytes_half, s.getMinBytes().?);
+        try std.testing.expectEqualSlices(u8, &f16_bytes_three, s.getMaxBytes().?);
+        try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
+    }
 
-        var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-        defer reader.deinit();
-
-        {
-            const stats = reader.getColumnStatistics(0, 0);
-            try std.testing.expect(stats != null);
-            const s = stats.?;
-            try std.testing.expectEqualSlices(u8, &uuid_expected_min, s.getMinBytes().?);
-            try std.testing.expectEqualSlices(u8, &uuid_expected_max, s.getMaxBytes().?);
-            try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
-        }
-
-        {
-            const stats = reader.getColumnStatistics(1, 0);
-            try std.testing.expect(stats != null);
-            const s = stats.?;
-            // In the numeric order, which the bytes do not have.
-            try std.testing.expectEqualSlices(u8, &f16_bytes_half, s.getMinBytes().?);
-            try std.testing.expectEqualSlices(u8, &f16_bytes_three, s.getMaxBytes().?);
-            try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
-        }
-
-        {
-            const stats = reader.getColumnStatistics(2, 0);
-            try std.testing.expect(stats != null);
-            const s = stats.?;
-            try std.testing.expectEqualSlices(u8, &dec_expected_min, s.getMinBytes().?);
-            try std.testing.expectEqualSlices(u8, &dec_expected_max, s.getMaxBytes().?);
-            try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
-        }
+    {
+        const stats = reader.getColumnStatistics(2, 0);
+        try std.testing.expect(stats != null);
+        const s = stats.?;
+        try std.testing.expectEqualSlices(u8, &dec_expected_min, s.getMinBytes().?);
+        try std.testing.expectEqualSlices(u8, &dec_expected_max, s.getMaxBytes().?);
+        try std.testing.expectEqual(@as(i64, 0), s.null_count.?);
     }
 }
 
 // =============================================================================
-// WriteTarget external target round-trip tests
+// Nested columns, path properties and leaf statistics
 // =============================================================================
 
 test "round-trip optional list of i32 (DynamicWriter)" {
@@ -870,7 +801,7 @@ test "round-trip optional list of i32 (DynamicWriter)" {
     try std.testing.expectEqual(@as(usize, 3), list0.len);
     try std.testing.expectEqual(@as(?i32, 1), list0[0].asInt32());
     try std.testing.expect(rows[1].getColumn(0).?.isNull());
-    try helpers.expectNullOr(Value{ .list_val = &.{} }, rows[2].getColumn(0).?);
+    try helpers.expectValue(Value{ .list_val = &.{} }, rows[2].getColumn(0).?);
 }
 
 test "round-trip optional nested list (DynamicWriter)" {
@@ -914,7 +845,7 @@ test "round-trip optional nested list (DynamicWriter)" {
     try std.testing.expect(rows[1].getColumn(0).?.isNull());
     const outer2 = rows[2].getColumn(0).?.asList().?;
     try std.testing.expectEqual(@as(usize, 1), outer2.len);
-    try helpers.expectNullOr(Value{ .list_val = &.{} }, outer2[0]);
+    try helpers.expectValue(Value{ .list_val = &.{} }, outer2[0]);
 }
 
 test "path properties with list column (items.list.element)" {
@@ -1236,7 +1167,7 @@ test "nested list byte_array with dictionary encoding (default)" {
     const list_node = try writer.allocSchemaNode(.{ .list = try writer.allocSchemaNode(.{ .byte_array = .{ .logical = .string } }) });
     try writer.addColumnNested("tags", list_node, .{});
 
-    // DynamicWriter defaults to use_dictionary=true, which now applies to nested columns
+    // DynamicWriter uses a dictionary by default, also for nested columns
     try writer.begin();
 
     try writer.beginList(0);

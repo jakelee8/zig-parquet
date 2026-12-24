@@ -8,17 +8,11 @@ const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
 
 const Value = parquet.Value;
+const int = helpers.int;
+const text = helpers.text;
 const ColumnDef = parquet.ColumnDef;
 const Optional = parquet.Optional;
 const WriterMapEntry = @import("../core/map_encoder.zig").MapEntry;
-
-fn text(comptime bytes: []const u8) Value {
-    return .{ .bytes_val = bytes };
-}
-
-fn int(comptime v: i32) Value {
-    return .{ .int32_val = v };
-}
 
 fn entry(comptime key: Value, comptime value: Value) Value.MapEntryValue {
     return .{ .key = key, .value = value };
@@ -113,11 +107,7 @@ test "write and read map with null and empty maps" {
 }
 
 test "write and read large map column (multi-page accumulator test)" {
-    // This test verifies that the map column reader correctly accumulates values
-    // when processing large datasets. While this test may fit in a single page
-    // when written by zig-parquet, the accumulator-based reading logic in
-    // decodeMapColumn is essential for reading multi-page maps from other writers
-    // (e.g., Spark, PyArrow with large datasets).
+    // 0 to 10 entries in a row, about 500 in the column.
     const allocator = std.testing.allocator;
 
     var tmp = try helpers.TmpFile.create();
@@ -240,16 +230,12 @@ test "ColumnDef.mapStringInt32 and mapStringString write STRING keys and values"
     try writer.writeMapColumnStringInt32(0, &.{.{ .value = &int_entries }});
     const str_entries = [_]WriterMapEntry([]const u8, []const u8){.{ .key = "b", .value = .{ .value = "x" } }};
     try writer.writeMapColumn([]const u8, []const u8, 1, &.{.{ .value = &str_entries }});
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-
-    var reader = try parquet.openBufferDynamic(allocator, buf, .{});
-    defer reader.deinit();
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
     // Leaves in schema order: ints key, ints value, strs key, strs value.
     var strings: [4]bool = undefined;
     var k: usize = 0;
-    for (reader.metadata.schema) |elem| {
+    for (written.reader.metadata.schema) |elem| {
         if (elem.num_children != null) continue;
         const is_string = elem.logical_type != null and elem.logical_type.? == .string;
         try std.testing.expectEqual(is_string, elem.converted_type == parquet.format.ConvertedType.UTF8);
@@ -276,11 +262,7 @@ test "dynamic writer keeps the physical type of a nested column whose values are
         try writer.endList(0);
         try writer.addRow();
     }
-    try writer.close();
-    const buf = try writer.toOwnedSlice();
-    defer allocator.free(buf);
-
-    var reader = try parquet.openBufferDynamic(allocator, buf, .{});
-    defer reader.deinit();
-    try std.testing.expectEqual(parquet.format.PhysicalType.int64, reader.metadata.row_groups[0].columns[0].meta_data.?.type_);
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    try std.testing.expectEqual(parquet.format.PhysicalType.int64, written.reader.metadata.row_groups[0].columns[0].meta_data.?.type_);
 }

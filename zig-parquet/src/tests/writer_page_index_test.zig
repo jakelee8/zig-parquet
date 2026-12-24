@@ -339,14 +339,10 @@ test "writer page index: typed Writer writes levels that match required list, st
     try writer.writeStructField(i32, 1, 0, &.{ 5, 6, 7 }, &.{ false, false, false });
     const entries = [_]MapEntry(i32, i64){ .{ .key = 1, .value = .{ .value = 10 } }, .{ .key = 2, .value = .{ .value = 20 } } };
     try writer.writeMapColumn(i32, i64, 2, &.{ .{ .value = &entries }, .{ .value = &.{} }, .{ .value = entries[1..] } });
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    try expectWriterPages(allocator, &reader);
-    const rows = try reader.readAllRows(0);
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    try expectWriterPages(allocator, &written.reader);
+    const rows = try written.reader.readAllRows(0);
     defer helpers.freeRows(rows);
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     try expectValueEqual(.{ .list_val = &.{ .{ .int32_val = 1 }, .{ .int32_val = 2 } } }, rows[0].values[0]);
@@ -550,14 +546,10 @@ test "a column whose pages get smaller values has descending bounds" {
     writer.write_page_index = true;
     writer.max_page_size = 8;
     try writer.writeColumn(i32, 0, &.{ 9, 8, 7, 6, 5, 4 });
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    var pages = parquet.PageIndexReader.init(allocator, reader.getSource());
-    var index = (try pages.readColumnIndex(&reader.metadata.row_groups[0].columns[0])).?;
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    var pages = parquet.PageIndexReader.init(allocator, written.reader.getSource());
+    var index = (try pages.readColumnIndex(&written.reader.metadata.row_groups[0].columns[0])).?;
     defer index.deinit(allocator);
     try std.testing.expectEqual(3, index.null_pages.len);
     try std.testing.expectEqual(.descending, index.boundary_order);
@@ -682,15 +674,11 @@ test "writer page index: a value or row larger than the page size gets a page of
     const one: []const Optional(i64) = &.{.{ .value = 1 }};
     const nine: [9]Optional(i64) = @splat(.{ .value = 9 });
     try writer.writeListColumn(i64, 1, &.{ .{ .value = one }, .{ .value = one }, .{ .value = &nine }, .{ .value = one } });
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    var pages_of = parquet.PageIndexReader.init(allocator, reader.getSource());
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    var pages_of = parquet.PageIndexReader.init(allocator, written.reader.getSource());
     for (0..2) |column| {
-        var offsets = (try pages_of.readOffsetIndex(&reader.metadata.row_groups[0].columns[column])).?;
+        var offsets = (try pages_of.readOffsetIndex(&written.reader.metadata.row_groups[0].columns[column])).?;
         defer offsets.deinit(allocator);
         var first_rows: [3]i64 = undefined;
         try std.testing.expectEqual(first_rows.len, offsets.page_locations.len);
@@ -778,11 +766,7 @@ test "writer page index: entries without a value end a page too" {
     const empty: [20]Optional([]const Optional(i64)) = @splat(.{ .value = &.{} });
     try writer.writeColumnOptional([]const u8, 0, &nulls);
     try writer.writeListColumn(i64, 1, &empty);
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    for (0..2) |column| try std.testing.expectEqual(3, try pageCount(&reader, column));
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    for (0..2) |column| try std.testing.expectEqual(3, try pageCount(&written.reader, column));
 }

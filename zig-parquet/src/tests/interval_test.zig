@@ -41,8 +41,12 @@ test "round-trip INTERVAL with Writer/Reader API" {
     try helpers.expectColumns(&reader, .{&values});
 }
 
-/// Writes `values` with a DynamicWriter to one INTERVAL column of a file and reads them back.
-fn expectDynamicRoundTrip(values: []const ?*const [12]u8) !void {
+test "round-trip nullable INTERVAL with DynamicWriter/DynamicReader API" {
+    const values = [_]?*const [12]u8{
+    &Interval.fromMonths(6).toBytes(),
+    null,
+    &Interval.fromSeconds(90).toBytes(),
+    };
     var tmp = try helpers.TmpFile.create();
     defer tmp.deinit();
     {
@@ -50,21 +54,13 @@ fn expectDynamicRoundTrip(values: []const ?*const [12]u8) !void {
         defer writer.deinit();
         try writer.addColumn("duration", TypeInfo.interval, .{});
         try writer.begin();
-        try helpers.addRows(&writer, .{values});
+        try helpers.addRows(&writer, .{&values});
         try writer.close();
     }
 
     var reader = try tmp.openReader();
     defer reader.deinit();
-    try helpers.expectColumns(&reader, .{values});
-}
-
-test "round-trip nullable INTERVAL with DynamicWriter/DynamicReader API" {
-    try expectDynamicRoundTrip(&.{
-        &Interval.fromMonths(6).toBytes(),
-        null,
-        &Interval.fromSeconds(90).toBytes(),
-    });
+    try helpers.expectColumns(&reader, .{&values});
 }
 
 test "INTERVAL statistics are not written" {

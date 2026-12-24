@@ -1,7 +1,7 @@
 //! Tests for nested type composition
 //!
-//! Tests the new SchemaNode, Value, and nested flatten/assemble functionality
-//! for complex nested structures like list<struct>, struct<list>, map<list>.
+//! SchemaNode levels, the split of rows into leaf columns, and round trips of nested
+//! structures such as list<struct>, struct<list> and map<list>.
 
 const std = @import("std");
 const io = std.testing.io;
@@ -191,13 +191,8 @@ const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
 const ColumnDef = parquet.ColumnDef;
 
-fn int(v: i32) Value {
-    return .{ .int32_val = v };
-}
-
-fn text(v: []const u8) Value {
-    return .{ .bytes_val = v };
-}
+const int = helpers.int;
+const text = helpers.text;
 
 /// One column written with `writeNestedColumn`, and the rows read back.
 const Nested = struct {
@@ -240,9 +235,6 @@ const string_node: SchemaNode = .{ .byte_array = .{} };
 const int32_list_node: SchemaNode = .{ .list = &int32_node };
 const string_int_map_node: SchemaNode = .{ .map = .{ .key = &string_node, .value = &int32_node } };
 const optional_string_int_map_node: SchemaNode = .{ .optional = &string_int_map_node };
-
-const empty_list: Value = .{ .list_val = &.{} };
-const empty_map: Value = .{ .map_val = &.{} };
 
 test "round-trip list<struct<id:i64, name:bytes, score:f64>>" {
     const id_node: SchemaNode = .{ .int64 = .{} };
@@ -309,16 +301,7 @@ test "round-trip list<list<i32>>" {
         .{ .list_val = &.{} },
         .{ .list_val = &.{ .{ .list_val = &.{} }, .{ .list_val = &.{ .{ .int32_val = 5 }, .{ .int32_val = 6 } } } } },
     };
-    var read = try writeAndRead(&.{ .list = &int32_list_node }, rows);
-    defer read.deinit();
-    try helpers.expectValue(rows[0], read.value(0));
-    try helpers.expectValue(rows[1], read.value(1));
-    // A bare list without entries may read as null, also as an inner list.
-    try helpers.expectNullOr(empty_list, read.value(2));
-    const last = read.value(3).asList().?;
-    try std.testing.expectEqual(@as(usize, 2), last.len);
-    try helpers.expectNullOr(empty_list, last[0]);
-    try helpers.expectValue(rows[3].list_val[1], last[1]);
+    try expectRoundTrip(&.{ .list = &int32_list_node }, rows);
 }
 
 test "round-trip optional<list<i32>> with null rows" {
@@ -328,12 +311,7 @@ test "round-trip optional<list<i32>> with null rows" {
         .{ .list_val = &.{} },
         .{ .list_val = &.{.{ .int32_val = 3 }} },
     };
-    var read = try writeAndRead(&.{ .optional = &int32_list_node }, rows);
-    defer read.deinit();
-    try helpers.expectValue(rows[0], read.value(0));
-    try helpers.expectValue(rows[1], read.value(1));
-    try helpers.expectNullOr(empty_list, read.value(2));
-    try helpers.expectValue(rows[3], read.value(3));
+    try expectRoundTrip(&.{ .optional = &int32_list_node }, rows);
 }
 
 test "round-trip list<optional<i32>> with null elements" {
@@ -343,11 +321,7 @@ test "round-trip list<optional<i32>> with null elements" {
         .{ .list_val = &.{.null_val} },
         .{ .list_val = &.{} },
     };
-    var read = try writeAndRead(&.{ .list = &element }, rows);
-    defer read.deinit();
-    try helpers.expectValue(rows[0], read.value(0));
-    try helpers.expectValue(rows[1], read.value(1));
-    try helpers.expectNullOr(empty_list, read.value(2));
+    try expectRoundTrip(&.{ .list = &element }, rows);
 }
 
 test "round-trip map<string, list<i32>>" {
@@ -360,14 +334,7 @@ test "round-trip map<string, list<i32>>" {
         .{ .map_val = &.{.{ .key = .{ .bytes_val = "empty" }, .value = .{ .list_val = &.{} } }} },
         .{ .map_val = &.{} },
     };
-    var read = try writeAndRead(&.{ .optional = &map }, rows);
-    defer read.deinit();
-    try helpers.expectValue(rows[0], read.value(0));
-    const second = read.value(1).asMap().?;
-    try std.testing.expectEqual(@as(usize, 1), second.len);
-    try helpers.expectValue(text("empty"), second[0].key);
-    try helpers.expectNullOr(empty_list, second[0].value);
-    try helpers.expectNullOr(empty_map, read.value(2));
+    try expectRoundTrip(&.{ .optional = &map }, rows);
 }
 
 test "round-trip list<map<string, i32>>" {
@@ -379,13 +346,7 @@ test "round-trip list<map<string, i32>>" {
         .{ .list_val = &.{.{ .map_val = &.{} }} },
         .{ .list_val = &.{} },
     };
-    var read = try writeAndRead(&.{ .list = &optional_string_int_map_node }, rows);
-    defer read.deinit();
-    try helpers.expectValue(rows[0], read.value(0));
-    const second = read.value(1).asList().?;
-    try std.testing.expectEqual(@as(usize, 1), second.len);
-    try helpers.expectNullOr(empty_map, second[0]);
-    try helpers.expectNullOr(empty_list, read.value(2));
+    try expectRoundTrip(&.{ .list = &optional_string_int_map_node }, rows);
 }
 
 test "round-trip struct<id:i32, meta:map<string, i32>>" {
@@ -406,11 +367,7 @@ test "round-trip struct<id:i32, meta:map<string, i32>>" {
             .{ .name = "meta", .value = .{ .map_val = &.{} } },
         } },
     };
-    var read = try writeAndRead(&node, rows);
-    defer read.deinit();
-    try helpers.expectValue(rows[0], read.value(0));
-    try helpers.expectValue(int(2), read.value(1).getField("id").?);
-    try helpers.expectNullOr(empty_map, read.value(1).getField("meta").?);
+    try expectRoundTrip(&node, rows);
 }
 
 test "round-trip map<string, struct<x:i32, y:i32>>" {
@@ -426,10 +383,7 @@ test "round-trip map<string, struct<x:i32, y:i32>>" {
         } } }} },
         .{ .map_val = &.{} },
     };
-    var read = try writeAndRead(&.{ .optional = &map }, rows);
-    defer read.deinit();
-    try helpers.expectValue(rows[0], read.value(0));
-    try helpers.expectNullOr(empty_map, read.value(1));
+    try expectRoundTrip(&.{ .optional = &map }, rows);
 }
 
 test "nested leaves keep their logical types" {

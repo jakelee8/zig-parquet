@@ -8,15 +8,9 @@ const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
 
 const Value = parquet.Value;
+const int = helpers.int;
+const text = helpers.text;
 const ColumnDef = parquet.ColumnDef;
-
-fn int(comptime v: i32) Value {
-    return .{ .int32_val = v };
-}
-
-fn text(comptime bytes: []const u8) Value {
-    return .{ .bytes_val = bytes };
-}
 
 fn field(comptime name: []const u8, comptime value: Value) Value.FieldValue {
     return .{ .name = name, .value = value };

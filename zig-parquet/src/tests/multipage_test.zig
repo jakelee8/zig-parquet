@@ -13,7 +13,7 @@ const TypeInfo = parquet.TypeInfo;
 const Row = parquet.Row;
 const build_options = @import("build_options");
 
-/// Rows of each test: three row groups of `group_size`.
+/// Rows of the tests of several row groups: three groups of `group_size`.
 const row_count = 12;
 const group_size = 4;
 
@@ -211,7 +211,7 @@ test "multi-page: all nulls in nullable column" {
 }
 
 /// Writes `row_count` rows of an id and a list of INT32: `len(i)` items `i`, `i + 1`, ... in
-/// row `i`. Reads them back; an empty list may be read as null.
+/// row `i`. Reads them back.
 fn expectListRows(len: *const fn (usize) usize) !void {
     var writer = try parquet.createBufferDynamic(std.testing.allocator);
     defer writer.deinit();
@@ -234,14 +234,9 @@ fn expectListRows(len: *const fn (usize) usize) !void {
     var read = try closeAndReadAll(&writer, row_count);
     defer read.deinit();
     for (read.rows, 0..) |row, i| {
-        const col = row.getColumn(1).?;
-        if (col.asList()) |list| {
-            try std.testing.expectEqual(len(i), list.len);
-            for (list, 0..) |v, j| try std.testing.expectEqual(@as(i32, @intCast(i + j)), v.asInt32().?);
-        } else {
-            try std.testing.expect(col.isNull());
-            try std.testing.expectEqual(@as(usize, 0), len(i));
-        }
+        const list = row.getColumn(1).?.asList().?;
+        try std.testing.expectEqual(len(i), list.len);
+        for (list, 0..) |v, j| try std.testing.expectEqual(@as(i32, @intCast(i + j)), v.asInt32().?);
     }
 }
 

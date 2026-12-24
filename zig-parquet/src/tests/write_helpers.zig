@@ -10,6 +10,14 @@ const parquet = @import("../lib.zig");
 const io = std.testing.io;
 const Value = parquet.Value;
 
+pub fn int(v: i32) Value {
+    return .{ .int32_val = v };
+}
+
+pub fn text(v: []const u8) Value {
+    return .{ .bytes_val = v };
+}
+
 /// Frees rows that a reader opened with `std.testing.allocator` returned.
 pub fn freeRows(rows: []parquet.Row) void {
     for (rows) |row| row.deinit();
@@ -150,10 +158,4 @@ pub fn expectColumns(reader: *parquet.DynamicReader, data: anytype) !void {
     const rows = try reader.readAllRows(0);
     defer freeRows(rows);
     inline for (data, 0..) |values, column| try expectColumn(rows, column, values);
-}
-
-/// Expects `actual` to be null or to hold `expected`: what an empty list or map in a required
-/// place may be read as.
-pub fn expectNullOr(expected: Value, actual: Value) !void {
-    if (!actual.isNull()) try expectValue(expected, actual);
 }

@@ -32,10 +32,7 @@ test "BSON columns are written and detected" {
 
     const bson_schema = reader.getSchema()[2];
     try std.testing.expectEqual(format.PhysicalType.byte_array, bson_schema.type_.?);
-    // converted_type may be null if the reader doesn't populate it
-    if (bson_schema.converted_type) |ct| {
-        try std.testing.expectEqual(@as(i32, format.ConvertedType.BSON), ct);
-    }
+    try std.testing.expectEqual(@as(?i32, format.ConvertedType.BSON), bson_schema.converted_type);
 
     // Column 0: string
     try std.testing.expect(reader.isColumnType(0, .string));
