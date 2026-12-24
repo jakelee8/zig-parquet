@@ -8,7 +8,6 @@ const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
 
 const Value = parquet.Value;
-const Writer = parquet.Writer;
 const ColumnDef = parquet.ColumnDef;
 
 fn int(comptime v: i32) Value {

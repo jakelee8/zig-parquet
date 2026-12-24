@@ -4,7 +4,6 @@
 const std = @import("std");
 const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
-const format = parquet.format;
 const Optional = parquet.Optional;
 const ColumnDef = parquet.ColumnDef;
 const SchemaNode = parquet.SchemaNode;

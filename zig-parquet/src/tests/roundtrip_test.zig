@@ -10,7 +10,6 @@ const helpers = @import("write_helpers.zig");
 const Value = parquet.Value;
 const DynRow = parquet.Row;
 const TypeInfo = parquet.TypeInfo;
-const SchemaNode = parquet.SchemaNode;
 
 const ALL_CODECS = blk: {
     var codecs: []const parquet.format.CompressionCodec = &.{};

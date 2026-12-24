@@ -11,7 +11,6 @@ const DynamicWriter = parquet.DynamicWriter;
 const DynamicReader = parquet.DynamicReader;
 const TypeInfo = parquet.TypeInfo;
 const Row = parquet.Row;
-const SchemaNode = parquet.SchemaNode;
 const build_options = @import("build_options");
 
 /// Rows of each test: three row groups of `group_size`.

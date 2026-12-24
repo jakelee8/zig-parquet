@@ -8,7 +8,6 @@ const parquet = @import("../lib.zig");
 const helpers = @import("write_helpers.zig");
 
 const Value = parquet.Value;
-const Writer = parquet.Writer;
 const ColumnDef = parquet.ColumnDef;
 const Optional = parquet.Optional;
 const WriterMapEntry = @import("../core/map_encoder.zig").MapEntry;
