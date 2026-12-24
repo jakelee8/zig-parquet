@@ -41,7 +41,8 @@ pub const AllocationLimits = struct {
     max_dictionary_size: usize = 64 * 1024 * 1024,
 
     /// Maximum size of a page in bytes, data or dictionary page, compressed or not
-    /// (default: 128MB)
+    /// (default: 128MB). The values of a DELTA_BYTE_ARRAY page, which can be much larger than
+    /// the page, may take this many bytes or 256 MiB, whichever is more
     max_page_size: usize = 128 * 1024 * 1024,
 
     /// Maximum string length in bytes (default: 16MB)

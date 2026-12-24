@@ -509,6 +509,28 @@ test "an uncompressed page above max_page_size is refused" {
     try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, chunkMeta(.byte_array, 1000, page.len, &path), byte_column, .{ .limits = .{ .max_page_size = 2000 } }));
 }
 
+test "a raised max_page_size reads a DELTA_BYTE_ARRAY page of more than 256 MiB of values" {
+    const value = try testing.allocator.alloc(u8, 1 << 20);
+    defer testing.allocator.free(value);
+    @memset(value, 'v');
+    const values: [257][]const u8 = @splat(value);
+    var column = parquet.ColumnDef.string("s", false);
+    column.value_encoding = .delta_byte_array;
+    var writer = try parquet.writeToBuffer(testing.allocator, &.{column});
+    defer writer.deinit();
+    writer.max_page_size = null;
+    try writer.writeColumn([]const u8, 0, &values);
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    try testing.expectError(error.AllocationLimitExceeded, reader.readColumns(0, .{}));
+    var result = try reader.readColumns(0, .{ .limits = .{ .max_page_size = 257 << 20 } });
+    result.deinit();
+}
+
 test "a V2 page header is read as it was written" {
     var min = "a".*;
     for ([_]bool{ true, false }) |is_compressed| {

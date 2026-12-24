@@ -440,3 +440,31 @@ fn Chunk(comptime kind: Kind) type {
         }
     };
 }
+
+test "a page of a nested column ends at the most entries that the reader takes" {
+    const allocator = std.testing.allocator;
+    // Null or empty lists, so there are no values. One slice serves as both levels.
+    const zeros = try allocator.alloc(u32, max_page_entries + 1);
+    defer allocator.free(zeros);
+    @memset(zeros, 0);
+    var pages = page_index_writer.PageIndexBuilder.init(allocator, .int32);
+    defer pages.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    const bounds: ChunkBounds = .{ .order = .int32, .max_bound_len = null };
+    const opts: NestedEncodingOpts = .{ .page_index = &pages };
+    var two_pages = try writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = zeros, .rep = zeros, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, opts);
+    defer two_pages.deinit(allocator);
+    try std.testing.expectEqual(2, pages.entries.items.len);
+    try std.testing.expectEqual(@as(i64, max_page_entries), pages.entries.items[0].num_rows);
+    try std.testing.expectEqual(1, pages.entries.items[1].num_rows);
+
+    // One row of all entries: a page takes the most entries, and not one more.
+    const one_row = zeros;
+    @memset(one_row[1..], 1);
+    const written = discard.fullCount();
+    try std.testing.expectError(error.ValueTooLarge, writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = one_row, .rep = one_row, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, .{}));
+    try std.testing.expectEqual(written, discard.fullCount());
+    const most = one_row[0..max_page_entries];
+    var one_page = try writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = most, .rep = most, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, .{});
+    defer one_page.deinit(allocator);
+}

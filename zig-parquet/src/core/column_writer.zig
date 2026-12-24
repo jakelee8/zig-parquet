@@ -584,19 +584,18 @@ fn writeDictionaryChunk(
     const bit_width: u5 = if (dict_size <= 1) 0 else try safe.castTo(u5, std.math.log2_int(usize, dict_size - 1) + 1);
 
     // Calculate values per page
-    const values_per_page: usize = if (max_page_size) |max_size| blk: {
+    const limit: PageLimit = .{ .values = if (max_page_size) |max_size| blk: {
         const bytes_per_value_estimate: usize = 3;
         const usable_size = if (max_size > 20) max_size - 20 else max_size;
-        const vpp = usable_size / bytes_per_value_estimate;
-        break :blk std.math.clamp(vpp, 1, max_page_entries);
-    } else max_page_entries;
+        break :blk usable_size / bytes_per_value_estimate;
+    } else values.len };
 
     // Write data pages
     var value_offset: usize = 0;
     var index_offset: usize = 0;
 
     while (value_offset < values.len) {
-        const page_end = @min(value_offset + values_per_page, values.len);
+        const page_end = limit.pageEnd(T, values, value_offset);
         const page_values = values[value_offset..page_end];
 
         // Count non-null values in this page
@@ -727,19 +726,19 @@ const PageLimit = union(enum) {
 
     /// The end of the page that starts at `start`.
     fn pageEnd(self: PageLimit, comptime T: type, values: []const Optional(T), start: usize) usize {
+        const last = start + @min(max_page_entries, values.len - start);
         switch (self) {
-            .values => |n| return start + @min(std.math.clamp(n, 1, max_page_entries), values.len - start),
+            .values => |n| return start + @min(@max(n, 1), last - start),
             .plain_bytes => |limit| {
                 if (T != []const u8) unreachable; // only byte-array columns use this limit
-                const max_values = @min(limit *| 8, max_page_entries);
                 var bytes: usize = 0;
                 var end = start;
-                while (end < values.len) : (end += 1) {
+                while (end < last) : (end += 1) {
                     const size = switch (values[end]) {
                         .value => |v| 4 + v.len,
                         .null_value => 0,
                     };
-                    if (end > start and (bytes >= limit or size > limit or end - start >= max_values)) break;
+                    if (end > start and (bytes >= limit or size > limit or end - start >= limit *| 8)) break;
                     bytes +|= size;
                 }
                 return end;

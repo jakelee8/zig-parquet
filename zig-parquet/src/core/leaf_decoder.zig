@@ -1457,7 +1457,7 @@ const ChunkDecoder = struct {
                 if (self.physical != .byte_array and self.physical != .fixed_len_byte_array) return error.UnsupportedEncoding;
                 // The decoder allocates every value, which can repeat the one before it.
                 const left = if (b.kind == .bytes) b.bytesLeft(b.length + n) else std.math.maxInt(usize);
-                const max_bytes = @min(left, delta_byte_array.max_decoded_bytes);
+                const max_bytes = @min(left, @max(delta_byte_array.max_decoded_bytes, self.limits.max_page_size));
                 var result = delta_byte_array.decodeLimited(self.allocator, data, non_null, max_bytes) catch |e| switch (e) {
                     error.OutputTooLarge => return error.AllocationLimitExceeded,
                     else => return mapEncodingError(e),
