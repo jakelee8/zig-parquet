@@ -63,32 +63,72 @@ pub const CharIterator = struct {
 /// shows or selects a leaf takes its name from here.
 pub const Leaves = struct {
     arena: std.heap.ArenaAllocator,
+    schema: []const parquet.format.SchemaElement,
     columns: []const parquet.format.ColumnInfo,
-    /// The dotted path of each column, from the root's child to the leaf.
-    paths: []const []const u8,
+    positions: parquet.internals.schema_utils.LeafPositions,
 
     pub fn init(allocator: std.mem.Allocator, schema: []const parquet.format.SchemaElement) !Leaves {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
         const columns = try parquet.format.leafColumns(a, schema);
-        const paths = try parquet.internals.schema_utils.leafPaths(a, schema);
-        return .{ .arena = arena, .columns = columns, .paths = paths };
+        const positions = try parquet.internals.schema_utils.leafPositions(a, schema);
+        return .{ .arena = arena, .schema = schema, .columns = columns, .positions = positions };
     }
 
     pub fn deinit(self: *Leaves) void {
         self.arena.deinit();
     }
 
-    /// The path of column chunk `index`; a row group can hold more chunks than the schema has
-    /// leaves.
-    pub fn name(self: *const Leaves, index: usize) []const u8 {
-        return if (index < self.paths.len) self.paths[index] else "?";
+    /// The name of column chunk `index`, for `{f}`.
+    pub fn path(self: *const Leaves, index: usize) Path {
+        return .{ .leaves = self, .index = index };
     }
 
     pub fn column(self: *const Leaves, index: usize) ?parquet.format.ColumnInfo {
         return if (index < self.columns.len) self.columns[index] else null;
     }
+
+    /// The dotted path of a leaf, from the root's child to the leaf. It is read from the schema
+    /// each time: a copy per leaf would hold the names of its groups over and over.
+    pub const Path = struct {
+        leaves: *const Leaves,
+        index: usize,
+
+        /// Writes the path escaped as `text` does, or "?" for a chunk without a leaf: a row
+        /// group can hold more chunks than the schema has leaves.
+        pub fn format(self: Path, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+            if (self.index >= self.leaves.positions.leaves.len) return writer.writeAll("?");
+            var chain: [parquet.internals.schema_utils.LeafPositions.max_path_len]usize = undefined;
+            var len: usize = 0;
+            var element = self.leaves.positions.leaves[self.index];
+            while (true) {
+                chain[len] = element;
+                len += 1;
+                element = self.leaves.positions.parents[element];
+                if (element == 0) break;
+            }
+            while (len > 0) {
+                len -= 1;
+                try text(self.leaves.schema[chain[len]].name).format(writer);
+                if (len > 0) try writer.writeAll(".");
+            }
+        }
+
+        /// Whether the path, unescaped, is `name`. The column must have a leaf.
+        pub fn eql(self: Path, name: []const u8) bool {
+            var rest = name;
+            var element = self.leaves.positions.leaves[self.index];
+            while (true) {
+                const last = self.leaves.schema[element].name;
+                if (!std.mem.endsWith(u8, rest, last)) return false;
+                rest = rest[0 .. rest.len - last.len];
+                element = self.leaves.positions.parents[element];
+                if (element == 0) return rest.len == 0;
+                rest = std.mem.cutSuffix(u8, rest, ".") orelse return false;
+            }
+        }
+    };
 };
 
 /// The rows of a file: those of its row groups, which are what a read takes them from. The

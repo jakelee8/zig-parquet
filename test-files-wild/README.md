@@ -58,7 +58,7 @@ Real-world Parquet files from various sources for compatibility testing.
 | `repeated_no_annotation.parquet` | Row count: FAILED | The footer's `num_rows` is 0 and the row group holds 6 rows. The format defines `num_rows` as the rows of the file; `pqi` and PyArrow read the 6 rows | Expected failure |
 | `datapage_v1-corrupt-checksum.parquet` | PageChecksumMismatch | Intentionally corrupt CRC32 | Expected failure |
 | `rle-dict-uncompressed-corrupt-checksum.parquet` | PageChecksumMismatch | Intentionally corrupt CRC32 | Expected failure |
-| `large_string_map.brotli.parquet` | NOT CHECKED (a page over the limit) | A 3 KB file with a page of about 2 GiB, above the 128 MiB page limit | Expected failure |
+| `large_string_map.brotli.parquet` | NOT CHECKED | A 3 KB file with a page of about 2 GiB, above the 128 MiB page limit | Expected failure |
 
 ### Error Categories
 

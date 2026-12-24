@@ -102,12 +102,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
 
     // Print column statistics (for first row group)
     try stdout.writeAll("\nColumn Statistics:\n");
-    for (leaves.columns, leaves.paths, 0..) |leaf, path, col_idx| {
+    for (leaves.columns, 0..) |leaf, col_idx| {
         const stats = reader.getColumnStatistics(col_idx, 0);
 
         try stdout.print("  [{:>2}] {f} ({s}): ", .{
             col_idx,
-            helpers.text(path),
+            leaves.path(col_idx),
             helpers.physicalTypeToString(leaf.physicalType()),
         });
 

@@ -94,9 +94,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
         pct(total_data, file_size_f),
     });
 
-    for (leaves.paths, col_sizes) |path, col_size| {
+    for (col_sizes, 0..) |col_size, col_idx| {
         try stdout.print("    {f}: {:>10} bytes  ({d:>5.1}%)\n", .{
-            helpers.text(path),
+            leaves.path(col_idx),
             col_size,
             pct(col_size, file_size_f),
         });

@@ -46,7 +46,7 @@ pub fn computeBitWidth(max_level: u8) u5 {
 pub fn getColumnInfo(schema: []const SchemaElement, column_index: usize) ?ColumnInfo {
     if (schema.len == 0) return null;
     var state: TraversalState = .{ .schema = schema, .target_leaf_index = column_index };
-    walkFromRoot(&state) catch unreachable; // collects no paths, so it allocates nothing
+    walkFromRoot(&state);
     return state.result;
 }
 
@@ -59,28 +59,43 @@ pub fn leafColumns(allocator: std.mem.Allocator, schema: []const SchemaElement) 
     var leaves: std.ArrayList(ColumnInfo) = try .initCapacity(allocator, count);
     errdefer leaves.deinit(allocator);
     var state: TraversalState = .{ .schema = schema, .target_leaf_index = std.math.maxInt(usize), .leaves = &leaves };
-    walkFromRoot(&state) catch unreachable; // collects no paths, so it allocates nothing
+    walkFromRoot(&state);
     return leaves.toOwnedSlice(allocator);
 }
 
-/// The dotted path of each column of `leafColumns`, in its order: the names from the root's
-/// child down to the leaf. Everything is allocated in `arena`.
-pub fn leafPaths(arena: std.mem.Allocator, schema: []const SchemaElement) error{OutOfMemory}![]const []const u8 {
-    var paths: std.ArrayList([]const u8) = .empty;
+/// Where the columns of `leafColumns` stand in the schema. A column's path is the chain of
+/// parents from its element up to a child of the root, so no name is copied.
+pub const LeafPositions = struct {
+    /// The schema index of each column's element, in column order.
+    leaves: []const usize,
+    /// The schema index of each passed element's parent; 0 is the root.
+    parents: []const usize,
+
+    /// Elements in the longest chain.
+    pub const max_path_len = max_traversal_depth + 1;
+};
+
+/// Everything is allocated in `arena`.
+pub fn leafPositions(arena: std.mem.Allocator, schema: []const SchemaElement) error{OutOfMemory}!LeafPositions {
+    var count: usize = 0;
+    for (schema) |elem| count += @intFromBool(isLeaf(elem));
+    var leaves: std.ArrayList(usize) = try .initCapacity(arena, count);
+    const parents = try arena.alloc(usize, schema.len);
+    @memset(parents, 0);
     if (schema.len > 0) {
-        var state: TraversalState = .{ .schema = schema, .target_leaf_index = std.math.maxInt(usize), .paths = .{ .arena = arena, .list = &paths } };
-        try walkFromRoot(&state);
+        var state: TraversalState = .{ .schema = schema, .target_leaf_index = std.math.maxInt(usize), .positions = .{ .leaves = &leaves, .parents = parents } };
+        walkFromRoot(&state);
     }
-    return paths.toOwnedSlice(arena);
+    return .{ .leaves = leaves.items, .parents = parents };
 }
 
 /// Walks the leaves of a schema, which is not empty. A root without a child count is visited
 /// itself: it is the only column when it is a leaf, and there is none otherwise.
-fn walkFromRoot(state: *TraversalState) error{OutOfMemory}!void {
+fn walkFromRoot(state: *TraversalState) void {
     if (state.schema[0].num_children) |num_children| {
-        _ = try traverseChildren(state, 1, safe.cast(num_children) catch return, 0, 0, 0);
+        _ = traverseChildren(state, 0, 1, safe.cast(num_children) catch return, 0, 0, 0);
     } else {
-        _ = try traverseChildren(state, 0, 1, 0, 0, 0);
+        _ = traverseChildren(state, 0, 0, 1, 0, 0, 0);
     }
 }
 
@@ -148,10 +163,8 @@ const TraversalState = struct {
     result: ?ColumnInfo = null,
     /// Takes each leaf passed; it has room for all of them.
     leaves: ?*std.ArrayList(ColumnInfo) = null,
-    /// Takes the dotted path of each leaf passed.
-    paths: ?struct { arena: std.mem.Allocator, list: *std.ArrayList([]const u8) } = null,
-    /// The names down to the element at hand.
-    names: [max_traversal_depth + 1][]const u8 = undefined,
+    /// Takes the positions; see `LeafPositions`.
+    positions: ?struct { leaves: *std.ArrayList(usize), parents: []usize } = null,
 };
 
 /// Groups nested deeper than this end the traversal (see `schema_tree.max_schema_depth`).
@@ -160,12 +173,13 @@ const max_traversal_depth = 128;
 /// Traverse children of a group node, accumulating levels
 fn traverseChildren(
     state: *TraversalState,
+    parent: usize,
     start_idx: usize,
     num_children: usize,
     current_def_level: u8,
     current_rep_level: u8,
     depth: usize,
-) error{OutOfMemory}!usize {
+) usize {
     // Deeper schemas, and levels that do not fit in a u8, end the traversal without a result.
     if (depth > max_traversal_depth) return state.schema.len;
     var idx = start_idx;
@@ -179,7 +193,7 @@ fn traverseChildren(
         // Add level contribution from this element
         const def_level = std.math.add(u8, current_def_level, levelContribution(elem.repetition_type, true)) catch return state.schema.len;
         const rep_level = std.math.add(u8, current_rep_level, levelContribution(elem.repetition_type, false)) catch return state.schema.len;
-        state.names[depth] = elem.name;
+        if (state.positions) |positions| positions.parents[idx] = parent;
 
         if (isLeaf(elem)) {
             // This is a leaf column
@@ -190,13 +204,13 @@ fn traverseChildren(
                 .column_index = state.current_leaf_index,
             };
             if (state.leaves) |leaves| leaves.appendAssumeCapacity(info);
-            if (state.paths) |paths| try paths.list.append(paths.arena, try std.mem.join(paths.arena, ".", state.names[0 .. depth + 1]));
+            if (state.positions) |positions| positions.leaves.appendAssumeCapacity(idx);
             if (state.current_leaf_index == state.target_leaf_index) state.result = info;
             state.current_leaf_index += 1;
             idx += 1;
         } else if (elem.num_children) |nc| {
             // This is a group, recurse into its children
-            idx = try traverseChildren(state, idx + 1, safe.castTo(usize, nc) catch 0, def_level, rep_level, depth + 1);
+            idx = traverseChildren(state, idx, idx + 1, safe.castTo(usize, nc) catch 0, def_level, rep_level, depth + 1);
         } else {
             idx += 1;
         }

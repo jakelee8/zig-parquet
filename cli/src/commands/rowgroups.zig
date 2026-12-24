@@ -58,7 +58,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
 
             try stdout.print("    [{:>2}] {f} ({s}, {s})\n", .{
                 col_idx,
-                helpers.text(leaves.name(col_idx)),
+                leaves.path(col_idx),
                 helpers.physicalTypeToString(meta.type_),
                 helpers.codecToString(meta.codec),
             });

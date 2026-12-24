@@ -41,12 +41,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
 
     for (reader.metadata.row_groups, 0..) |rg, rg_idx| {
         for (rg.columns, 0..) |chunk, col_idx| {
-            const col_name = leaves.name(col_idx);
+            const col_name = leaves.path(col_idx);
 
             const has_oi = chunk.offset_index_offset != null;
             const has_ci = chunk.column_index_offset != null;
             if (!has_oi and !has_ci) {
-                try stdout.print("rg={d} col={d} ({f}): no page index\n", .{ rg_idx, col_idx, helpers.text(col_name) });
+                try stdout.print("rg={d} col={d} ({f}): no page index\n", .{ rg_idx, col_idx, col_name });
                 continue;
             }
 
@@ -74,7 +74,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
             const boundary_str = if (ci_holder) |ci| boundaryOrderString(ci.boundary_order) else "n/a";
             try stdout.print(
                 "rg={d} col={d} ({f}): pages={d} boundary={s}\n",
-                .{ rg_idx, col_idx, helpers.text(col_name), oi.page_locations.len, boundary_str },
+                .{ rg_idx, col_idx, col_name, oi.page_locations.len, boundary_str },
             );
 
             for (oi.page_locations, 0..) |loc, i| {

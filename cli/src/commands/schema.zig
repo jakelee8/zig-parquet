@@ -43,14 +43,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     var leaves = try helpers.Leaves.init(allocator, schema);
     defer leaves.deinit();
     var logical_type_buf: [64]u8 = undefined;
-    for (leaves.columns, leaves.paths, 0..) |leaf, path, i| {
+    for (leaves.columns, 0..) |leaf, i| {
         const elem = leaf.element;
         const prefix = if (i + 1 == leaves.columns.len) "└── " else "├── ";
 
         const type_name = helpers.physicalTypeToString(leaf.physicalType());
         const repetition = helpers.repetitionToString(elem.repetition_type);
 
-        try stdout.print("{s}{f}: {s}", .{ prefix, helpers.text(path), type_name });
+        try stdout.print("{s}{f}: {s}", .{ prefix, leaves.path(i), type_name });
 
         if (elem.logical_type) |lt| {
             const lt_str = lt.toDetailedString(&logical_type_buf);

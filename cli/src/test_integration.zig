@@ -460,6 +460,28 @@ test "pqi column prints nothing when one of the names is not a column" {
     try testing.expectEqualStrings("Error: Column 'nope' not found\n", result.stderr);
 }
 
+test "the names of the leaves take no memory per leaf" {
+    // A group of 1,000 leaves whose name has 100,000 bytes: a copy of the path per leaf would
+    // take 100 MB.
+    const long: [100_000]u8 = @splat('g');
+    var schema: [1002]parquet.format.SchemaElement = @splat(.{ .name = "x", .type_ = .int32 });
+    schema[0] = .{ .name = "root", .num_children = 1 };
+    schema[1] = .{ .name = &long, .num_children = 1000 };
+
+    const buffer = try testing.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer testing.allocator.free(buffer);
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    var leaves = try helpers.Leaves.init(fixed.allocator(), &schema);
+    defer leaves.deinit();
+
+    try testing.expect(leaves.path(999).eql(long ++ ".x"));
+    try testing.expect(!leaves.path(999).eql("x"));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try out.writer.print("{f}", .{leaves.path(999)});
+    try testing.expectEqualStrings(long ++ ".x", out.written());
+}
+
 test "pqi page-index fails for a damaged index" {
     const allocator = testing.allocator;
     const bytes = try nestedFile();
