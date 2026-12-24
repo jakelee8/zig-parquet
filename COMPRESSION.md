@@ -44,7 +44,7 @@ The module is `zig-out/bin/parquet_wasi.wasm` of `zig build -Dwasm_wasi -Doptimi
 | `gzip` | 611 KB | 143 KB | +11 KB |
 | `zstd` | 661 KB | 157 KB | +25 KB |
 | `brotli` | 763 KB | 180 KB | +48 KB |
-| `zig-only` | 878 KB | 212 KB | +80 KB |
+| `zig-only` | 878 KB | 213 KB | +81 KB |
 | `c-snappy` | 612 KB | 145 KB | +13 KB |
 | `c-lz4` | 615 KB | 142 KB | +10 KB |
 | `c-gzip` | 623 KB | 150 KB | +18 KB |
