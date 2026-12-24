@@ -203,9 +203,10 @@ int zp_reader_get_schema(zp_reader_t handle,
  * Read a row group as Arrow arrays.
  *
  * Fails with ZP_ERROR_OUT_OF_MEMORY for a page above 128 MiB, a dictionary
- * above 64 MiB, or a column that decodes to more than 4 GiB (1 GiB on
- * 32-bit targets). Read such a row group with a stream, whose options set
- * the page and column limits and the rows per batch.
+ * above 64 MiB, a DELTA_BYTE_ARRAY page whose values take more than 256 MiB,
+ * or a column that decodes to more than 4 GiB (1 GiB on 32-bit targets).
+ * Read such a row group with a stream, whose options set the page and column
+ * limits and the rows per batch.
  *
  * @param handle       Reader handle.
  * @param rg_index     Row group index (0-based).
@@ -356,10 +357,12 @@ typedef struct zp_stream_options {
  * batch that takes rows from it. WASM builds decode on the calling thread
  * and ignore threads and read_ahead.
  *
- * A page above max_page_size, or a column with more than max_decoded_size
- * bytes of decoded data held, fails with ZP_ERROR_OUT_OF_MEMORY. With
- * batch_rows > 0 and read_ahead 0, a column holds the entries of one batch
- * and one page; otherwise it holds whole row groups.
+ * A page above max_page_size, a DELTA_BYTE_ARRAY page whose values take more
+ * than max_page_size and more than 256 MiB, or a column with more than
+ * max_decoded_size bytes of decoded data held, fails with
+ * ZP_ERROR_OUT_OF_MEMORY. With batch_rows > 0 and read_ahead 0, a column
+ * holds the entries of one batch and one page; otherwise it holds whole row
+ * groups.
  *
  * The stream copies what it needs from options.
  *
@@ -725,7 +728,9 @@ int zp_row_reader_set_checksum_validation(zp_row_reader_t handle,
  * that exceeds one fails with ZP_ERROR_OUT_OF_MEMORY. The limits bound the
  * memory that a small file can claim: raise them only for files you trust.
  * @param max_page_size       Largest decompressed page in bytes, also for a
- *                            dictionary page; default 128 MiB.
+ *                            dictionary page; default 128 MiB. The values
+ *                            of a DELTA_BYTE_ARRAY page may take this many
+ *                            bytes or 256 MiB, whichever is more.
  * @param max_dictionary_size Largest decompressed dictionary page in bytes;
  *                            default 64 MiB.
  * @param max_decoded_size    Largest decoded data held for one column in

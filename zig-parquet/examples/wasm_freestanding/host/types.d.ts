@@ -356,8 +356,8 @@ export interface ParquetFreestandingExports {
    * size u32 @0, flags u32 @4, col_indices ptr @8, num_cols i32 @12, row_groups ptr @16,
    * num_row_groups i32 @20, batch_rows i64 @24, threads i32 @32, read_ahead i32 @36,
    * max_page_size i64 @40, max_decoded_size i64 @48; sizes of 32, 40 and 48 from earlier
-   * versions are accepted), or 0 for the defaults. This build decodes on the calling thread and ignores threads and
-   * read_ahead.
+   * versions are accepted), or 0 for the defaults. This build decodes on the calling thread
+   * and ignores threads and read_ahead.
    */
   zp_reader_stream_init_with_options(reader_handle_id: HandleId, options_ptr: number): HandleId;
   zp_reader_stream_get_schema(stream_handle_id: HandleId, schema_out_ptr: number): StatusCode;
