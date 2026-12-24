@@ -66,8 +66,9 @@ const max_reserve_ratio: u64 = 16;
 
 /// Upper bound on the entries of one data page. The entries are reserved, and their levels
 /// decoded, before the values: a few bytes of run-length levels can declare billions of
-/// entries. By default, writers end pages far below this (PyArrow and this library at 1 MiB).
-const max_page_entries: usize = 64 * 1024 * 1024;
+/// entries. The writers of this library end every page at this many entries or before; by
+/// default, they and PyArrow end pages far below it (at 1 MiB).
+pub const max_page_entries: usize = 64 * 1024 * 1024;
 
 /// Alignment of the output buffers. The Arrow C Data Interface requires at least 8 bytes and
 /// recommends 64.
@@ -1456,7 +1457,7 @@ const ChunkDecoder = struct {
                 if (self.physical != .byte_array and self.physical != .fixed_len_byte_array) return error.UnsupportedEncoding;
                 // The decoder allocates every value, which can repeat the one before it.
                 const left = if (b.kind == .bytes) b.bytesLeft(b.length + n) else std.math.maxInt(usize);
-                const max_bytes = @min(left, delta_byte_array.max_decoded_bytes);
+                const max_bytes = @min(left, @max(delta_byte_array.max_decoded_bytes, self.limits.max_page_size));
                 var result = delta_byte_array.decodeLimited(self.allocator, data, non_null, max_bytes) catch |e| switch (e) {
                     error.OutputTooLarge => return error.AllocationLimitExceeded,
                     else => return mapEncodingError(e),

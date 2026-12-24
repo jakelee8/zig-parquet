@@ -10,6 +10,7 @@ const format = @import("format.zig");
 const types = @import("types.zig");
 const thrift = @import("thrift/mod.zig");
 const page_writer = @import("page_writer.zig");
+const max_page_entries = @import("leaf_decoder.zig").max_page_entries;
 const compress = @import("compress/mod.zig");
 const rle_encoder = @import("encoding/rle_encoder.zig");
 const plain = @import("encoding/plain.zig");
@@ -461,7 +462,7 @@ test "write column chunk with statistics i32 optional" {
 /// that many bytes of PLAIN-encoded values. A BYTE_ARRAY page ends before the first value at
 /// which its values reach that size in PLAIN form (4 length bytes and the bytes of each
 /// non-null value), or before a value that alone exceeds it, as `column_write_values` cuts
-/// the pages of nested columns. Without it, the chunk is one page.
+/// the pages of nested columns. Without it, only `max_page_entries` ends a page.
 /// is_optional: true if column is optional in schema (writes def levels), false for required columns.
 /// page_index_builder (optional) receives one entry per data page.
 pub fn writeColumnChunkOptionalWithEncoding(
@@ -583,19 +584,18 @@ fn writeDictionaryChunk(
     const bit_width: u5 = if (dict_size <= 1) 0 else try safe.castTo(u5, std.math.log2_int(usize, dict_size - 1) + 1);
 
     // Calculate values per page
-    const values_per_page: usize = if (max_page_size) |max_size| blk: {
+    const limit: PageLimit = .{ .values = if (max_page_size) |max_size| blk: {
         const bytes_per_value_estimate: usize = 3;
         const usable_size = if (max_size > 20) max_size - 20 else max_size;
-        const vpp = usable_size / bytes_per_value_estimate;
-        break :blk if (vpp > 0) vpp else 1;
-    } else values.len;
+        break :blk usable_size / bytes_per_value_estimate;
+    } else values.len };
 
     // Write data pages
     var value_offset: usize = 0;
     var index_offset: usize = 0;
 
     while (value_offset < values.len) {
-        const page_end = @min(value_offset + values_per_page, values.len);
+        const page_end = limit.pageEnd(T, values, value_offset);
         const page_values = values[value_offset..page_end];
 
         // Count non-null values in this page
@@ -686,7 +686,7 @@ fn writeDictionaryChunk(
 
 /// Write a FIXED_LEN_BYTE_ARRAY column chunk with Optional values and a specific encoding.
 /// With `max_page_size`, a data page holds `max_page_size / fixed_len` values (at least one);
-/// without it, the chunk is one page.
+/// without it, only `max_page_entries` ends a page.
 /// is_optional: true if column is optional in schema (writes def levels), false for required columns.
 /// page_index_builder (optional) receives one entry per data page.
 pub fn writeColumnChunkFixedByteArrayOptionalWithEncoding(
@@ -713,7 +713,8 @@ pub fn writeColumnChunkFixedByteArrayOptionalWithEncoding(
     return writeFlatChunk(.fixed_len_byte_array, allocator, output, path_in_schema, values, fixed_len, is_optional, start_offset, codec, encoding, .{ .values = values_per_page }, write_page_checksum, page_index_builder, bounds);
 }
 
-/// Where `writeFlatChunk` ends a data page.
+/// Where `writeFlatChunk` ends a data page. Every page ends at `max_page_entries` values, if
+/// not before.
 const PageLimit = union(enum) {
     /// At most this many values.
     values: usize,
@@ -725,13 +726,14 @@ const PageLimit = union(enum) {
 
     /// The end of the page that starts at `start`.
     fn pageEnd(self: PageLimit, comptime T: type, values: []const Optional(T), start: usize) usize {
+        const last = start + @min(max_page_entries, values.len - start);
         switch (self) {
-            .values => |n| return start + @min(@max(n, 1), values.len - start),
+            .values => |n| return start + @min(@max(n, 1), last - start),
             .plain_bytes => |limit| {
                 if (T != []const u8) unreachable; // only byte-array columns use this limit
                 var bytes: usize = 0;
                 var end = start;
-                while (end < values.len) : (end += 1) {
+                while (end < last) : (end += 1) {
                     const size = switch (values[end]) {
                         .value => |v| 4 + v.len,
                         .null_value => 0,
@@ -851,7 +853,8 @@ fn writeFlatChunk(
 // INT96 Column Writing (Legacy timestamp format)
 // =============================================================================
 
-/// Write an INT96 column chunk (legacy timestamp format).
+/// Write an INT96 column chunk (legacy timestamp format) as one page. More than
+/// `max_page_entries` values return `error.ValueTooLarge`.
 /// Takes i64 nanoseconds and encodes as 12-byte INT96 values.
 /// is_optional: true if column is optional in schema (writes def levels), false for required columns.
 pub fn writeColumnChunkInt96OptionalWithPathArray(
@@ -864,6 +867,7 @@ pub fn writeColumnChunkInt96OptionalWithPathArray(
     codec: format.CompressionCodec,
     write_page_checksum: bool,
 ) ColumnWriteError!ColumnChunkResult {
+    if (values.len > max_page_entries) return error.ValueTooLarge;
     // Write data page using INT96 encoding
     var page_result = try page_writer.writeDataPageInt96Optional(allocator, values, is_optional);
     defer page_result.deinit(allocator);
@@ -1137,4 +1141,14 @@ test "byte array pages end once their values reach max_page_size bytes in PLAIN 
         try std.testing.expectEqual(rows, entry.num_rows);
         first_row += rows;
     }
+}
+
+test "a page of a flat column ends at the most entries that the reader takes" {
+    const allocator = std.testing.allocator;
+    // Only the count of the values is read.
+    const flags = try allocator.alloc(Optional(bool), max_page_entries + 1);
+    defer allocator.free(flags);
+    const unlimited: PageLimit = .{ .values = flags.len };
+    try std.testing.expectEqual(max_page_entries, unlimited.pageEnd(bool, flags, 0));
+    try std.testing.expectEqual(flags.len, unlimited.pageEnd(bool, flags, max_page_entries));
 }

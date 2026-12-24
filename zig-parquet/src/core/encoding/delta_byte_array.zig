@@ -30,7 +30,8 @@ pub const Error = error{
     OutOfMemory,
 } || delta_binary_packed.Error;
 
-/// Upper bound on the bytes of the values decoded from one page. Each value can repeat all of
+/// Upper bound on the bytes of the values decoded from one page, unless a read accepts larger
+/// pages (`AllocationLimits.max_page_size`). Each value can repeat all of
 /// the previous one as its prefix, so N values of a few encoded bytes each can decode to about
 /// N^2 / 2 bytes.
 pub const max_decoded_bytes: usize = 256 * 1024 * 1024;

@@ -185,6 +185,20 @@ export interface ParquetWasiExports {
   /** Get decimal scale for a DECIMAL column. Returns 0 for non-decimal. */
   zp_row_reader_get_decimal_scale(handle: HandlePtr, col_index: number): number;
 
+  /**
+   * Set the limits of subsequent reads; 0n sets a limit to its default: bytes of a
+   * decompressed page (128 MiB), bytes of a dictionary page (64 MiB), bytes of decoded data
+   * held for one column (1 GiB), and values (rows times columns) of one row group read
+   * (256 Mi).
+   */
+  zp_row_reader_set_limits(
+    handle: HandlePtr,
+    max_page_size: bigint,
+    max_dictionary_size: bigint,
+    max_decoded_size: bigint,
+    max_row_values: bigint,
+  ): StatusCode;
+
   /** Get most recent error code for this row reader. */
   zp_row_reader_error_code(handle: HandlePtr): StatusCode;
 

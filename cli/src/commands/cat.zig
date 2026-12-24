@@ -138,6 +138,10 @@ fn outputJson(
     }
 }
 
+/// The most bytes that a table cell is padded to. One long name or value would otherwise make
+/// every row as long.
+const max_padding = 256;
+
 /// Prints the first `max_rows` rows as a table.
 pub fn printTable(
     allocator: std.mem.Allocator,
@@ -201,6 +205,8 @@ pub fn printTable(
             }
         }
     }
+
+    for (col_widths) |*width| width.* = @min(width.*, max_padding);
 
     // Print header
     try writer.writeAll("|");

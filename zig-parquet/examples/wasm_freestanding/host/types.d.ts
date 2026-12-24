@@ -222,6 +222,20 @@ export interface ParquetFreestandingExports {
   /** Get decimal scale for a DECIMAL column. Returns 0 for non-decimal. */
   zp_row_reader_get_decimal_scale(handle_id: HandleId, col_index: number): number;
 
+  /**
+   * Set the limits of subsequent reads; 0n sets a limit to its default: bytes of a
+   * decompressed page (128 MiB), bytes of a dictionary page (64 MiB), bytes of decoded data
+   * held for one column (1 GiB), and values (rows times columns) of one row group read
+   * (256 Mi).
+   */
+  zp_row_reader_set_limits(
+    handle_id: HandleId,
+    max_page_size: bigint,
+    max_dictionary_size: bigint,
+    max_decoded_size: bigint,
+    max_row_values: bigint,
+  ): StatusCode;
+
   /** Get most recent error code. */
   zp_row_reader_error_code(handle_id: HandleId): StatusCode;
 
@@ -338,12 +352,12 @@ export interface ParquetFreestandingExports {
   /** Stream over all columns, one batch per row group. Returns a stream handle or -error. */
   zp_reader_stream_init(reader_handle_id: HandleId): HandleId;
   /**
-   * Stream configured by a zp_stream_options struct (see libparquet.h; 48 bytes on wasm32:
+   * Stream configured by a zp_stream_options struct (see libparquet.h; 56 bytes on wasm32:
    * size u32 @0, flags u32 @4, col_indices ptr @8, num_cols i32 @12, row_groups ptr @16,
    * num_row_groups i32 @20, batch_rows i64 @24, threads i32 @32, read_ahead i32 @36,
-   * max_page_size i64 @40; sizes of 32 and 40 from earlier versions are accepted), or 0 for
-   * the defaults. This build decodes on the calling thread and ignores threads and
-   * read_ahead.
+   * max_page_size i64 @40, max_decoded_size i64 @48; sizes of 32, 40 and 48 from earlier
+   * versions are accepted), or 0 for the defaults. This build decodes on the calling thread
+   * and ignores threads and read_ahead.
    */
   zp_reader_stream_init_with_options(reader_handle_id: HandleId, options_ptr: number): HandleId;
   zp_reader_stream_get_schema(stream_handle_id: HandleId, schema_out_ptr: number): StatusCode;

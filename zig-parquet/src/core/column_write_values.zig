@@ -7,9 +7,10 @@
 //! The chunk is split into data pages of about `max_page_size` bytes of encoded values. A
 //! page ends only before an entry with repetition level 0, so every page starts at a row;
 //! page indexes and the readers require this. A row that alone exceeds the size starts a
-//! page of its own. With `page_index`, one entry per data page is recorded: its location,
-//! first row, row count, min, max and null count. A dictionary, when used, is built once
-//! for the chunk and written as one dictionary page before the data pages.
+//! page of its own. No page has more than `max_page_entries` entries, the most that the reader
+//! takes, so a row with more is refused. With `page_index`, one entry per data page is
+//! recorded: its location, first row, row count, min, max and null count. A dictionary, when
+//! used, is built once for the chunk and written as one dictionary page before the data pages.
 
 const std = @import("std");
 const safe = @import("safe.zig");
@@ -21,6 +22,7 @@ const rle_encoder = @import("encoding/rle_encoder.zig");
 const statistics = @import("statistics.zig");
 const page_index_writer = @import("page_index_writer.zig");
 const column_writer = @import("column_writer.zig");
+const max_page_entries = @import("leaf_decoder.zig").max_page_entries;
 
 const Allocator = std.mem.Allocator;
 const ChunkBounds = column_writer.ChunkBounds;
@@ -55,7 +57,8 @@ pub fn LeafEntries(comptime T: type) type {
 pub const NestedEncodingOpts = struct {
     /// A leaf of a type without a dictionary takes `.direct` only.
     values: ValueEncoding = .{ .direct = .plain },
-    /// Target size of a data page's encoded values, in bytes. Null writes one data page.
+    /// Target size of a data page's encoded values, in bytes. With null, only
+    /// `max_page_entries` ends a page.
     max_page_size: ?usize = null,
     write_page_checksum: bool = true,
     /// Receives one entry per data page.
@@ -98,7 +101,8 @@ pub fn kindOf(comptime T: type) Kind {
 /// in entry order. Returns `error.WriteError` when the levels are inconsistent: a level above
 /// its maximum, repetition levels of another length than the definition levels, a first
 /// entry that does not start a row, or a value count that differs from the number of entries
-/// at the maximum definition level.
+/// at the maximum definition level. Returns `error.ValueTooLarge` for a row of more than
+/// `max_page_entries` entries.
 pub fn writeLeafChunk(
     comptime kind: Kind,
     allocator: Allocator,
@@ -119,8 +123,13 @@ pub fn writeLeafChunk(
     if (present != values.len) return error.WriteError;
     if (levels.max_rep > 0) {
         if (levels.rep.len != levels.def.len) return error.WriteError;
-        for (levels.rep) |r| if (r > levels.max_rep) return error.WriteError;
         if (levels.rep.len > 0 and levels.rep[0] != 0) return error.WriteError;
+        var row_start: usize = 0;
+        for (levels.rep, 0..) |r, i| {
+            if (r > levels.max_rep) return error.WriteError;
+            if (r == 0) row_start = i;
+            if (i - row_start >= max_page_entries) return error.ValueTooLarge;
+        }
     }
 
     const chunk: Chunk(kind) = .{
@@ -344,8 +353,8 @@ fn Chunk(comptime kind: Kind) type {
 
             // Pages are cut before a row once the page's values reach this many bits, before a
             // row that alone exceeds it, and, for the levels of entries without a value, at
-            // this many entries.
-            const limit_bits: ?u64 = if (self.opts.max_page_size) |m| std.math.mul(u64, m, 8) catch std.math.maxInt(u64) else null;
+            // this many entries. No row has more than `max_page_entries` entries.
+            const limit_bits: u64 = if (self.opts.max_page_size) |m| @as(u64, m) *| 8 else std.math.maxInt(u64);
 
             var e0: usize = 0;
             var v0: usize = 0;
@@ -368,7 +377,7 @@ fn Chunk(comptime kind: Kind) type {
                         row_end += 1;
                         if (row_end == num_entries or self.levels.max_rep == 0 or self.levels.rep[row_end] == 0) break;
                     }
-                    if (limit_bits) |lim| if (e > e0 and (bits >= lim or row_bits > lim or e - e0 >= lim)) break;
+                    if (e > e0 and (bits >= limit_bits or row_bits > limit_bits or e - e0 >= limit_bits or row_end - e0 > max_page_entries)) break;
                     bits +|= row_bits;
                     e = row_end;
                     v = row_values_end;
@@ -430,4 +439,32 @@ fn Chunk(comptime kind: Kind) type {
             };
         }
     };
+}
+
+test "a page of a nested column ends at the most entries that the reader takes" {
+    const allocator = std.testing.allocator;
+    // Null or empty lists, so there are no values. One slice serves as both levels.
+    const zeros = try allocator.alloc(u32, max_page_entries + 1);
+    defer allocator.free(zeros);
+    @memset(zeros, 0);
+    var pages = page_index_writer.PageIndexBuilder.init(allocator, .int32);
+    defer pages.deinit();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    const bounds: ChunkBounds = .{ .order = .int32, .max_bound_len = null };
+    const opts: NestedEncodingOpts = .{ .page_index = &pages };
+    var two_pages = try writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = zeros, .rep = zeros, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, opts);
+    defer two_pages.deinit(allocator);
+    try std.testing.expectEqual(2, pages.entries.items.len);
+    try std.testing.expectEqual(@as(i64, max_page_entries), pages.entries.items[0].num_rows);
+    try std.testing.expectEqual(1, pages.entries.items[1].num_rows);
+
+    // One row of all entries: a page takes the most entries, and not one more.
+    const one_row = zeros;
+    @memset(one_row[1..], 1);
+    const written = discard.fullCount();
+    try std.testing.expectError(error.ValueTooLarge, writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = one_row, .rep = one_row, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, .{}));
+    try std.testing.expectEqual(written, discard.fullCount());
+    const most = one_row[0..max_page_entries];
+    var one_page = try writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = most, .rep = most, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, .{});
+    defer one_page.deinit(allocator);
 }

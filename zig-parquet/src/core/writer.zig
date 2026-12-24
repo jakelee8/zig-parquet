@@ -120,10 +120,11 @@ pub const Writer = struct {
     sorting_columns: ?[]const format.SortingColumn = null,
 
     /// Target size of a data page, in bytes. A value or row larger than it gets a page of its
-    /// own, and pages of list, struct and map columns end only before a row. Null writes each
-    /// column chunk as one data page. Reading a page above 128 MiB needs a raised
-    /// `max_page_size` read limit, and this library reads no page of more than 64 Mi entries
-    /// at any limit; a page holds up to eight entries per byte of this size. Applies to the
+    /// own, and pages of list, struct and map columns end only before a row. Null sets no size.
+    /// A page holds up to eight entries per byte of this size, and never more than 64 Mi
+    /// entries, the most that this library reads; a list or map row with more returns
+    /// `error.ValueTooLarge`. Reading a page above 128 MiB, or a DELTA_BYTE_ARRAY page whose
+    /// values take more than 256 MiB, needs a raised `max_page_size` read limit. Applies to the
     /// columns written after it is set.
     max_page_size: ?usize = page_writer.default_max_page_size,
     /// Write an OffsetIndex and a ColumnIndex for every column chunk, after the column data

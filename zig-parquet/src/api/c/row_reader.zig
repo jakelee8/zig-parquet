@@ -18,6 +18,7 @@ const handles = @import("handles.zig");
 const safe = @import("../../core/safe.zig");
 const value_mod = @import("../../core/value.zig");
 const format = @import("../../core/format.zig");
+const stream_options = @import("../stream_options.zig");
 
 const Value = value_mod.Value;
 const RowReaderHandle = handles.RowReaderHandle;
@@ -472,6 +473,23 @@ pub export fn zp_row_reader_set_checksum_validation(
     handle.reader.checksum_options = .{
         .validate_page_checksum = validate != 0,
         .strict_checksum = strict != 0,
+    };
+    return ZP_OK;
+}
+
+/// Set the read limits of the row reader; 0 sets a limit to its default.
+pub export fn zp_row_reader_set_limits(
+    handle_ptr: ?*anyopaque,
+    max_page_size: i64,
+    max_dictionary_size: i64,
+    max_decoded_size: i64,
+    max_row_values: i64,
+) callconv(.c) c_int {
+    const handle = castHandle(handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    handle.err_ctx.setOk();
+    handle.reader.limits = stream_options.rowLimits(max_page_size, max_dictionary_size, max_decoded_size, max_row_values) catch {
+        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "a limit must not be negative");
+        return handle.err_ctx.code;
     };
     return ZP_OK;
 }

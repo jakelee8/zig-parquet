@@ -274,6 +274,7 @@ comptime {
         _ = &c_api.row_reader.zp_row_reader_get_kv_metadata_key;
         _ = &c_api.row_reader.zp_row_reader_get_kv_metadata_value;
         _ = &c_api.row_reader.zp_row_reader_set_checksum_validation;
+        _ = &c_api.row_reader.zp_row_reader_set_limits;
         _ = &c_api.row_reader.zp_row_reader_get_value;
         _ = &c_api.row_reader.zp_value_get_type;
         _ = &c_api.row_reader.zp_value_is_null;
@@ -428,6 +429,7 @@ comptime {
             _ = &wasi.zp_row_reader_get_kv_metadata_key;
             _ = &wasi.zp_row_reader_get_kv_metadata_value;
             _ = &wasi.zp_row_reader_set_checksum_validation;
+            _ = &wasi.zp_row_reader_set_limits;
             _ = &wasi.zp_row_reader_error_code;
             _ = &wasi.zp_row_reader_error_message;
             _ = &wasi.zp_row_reader_get_value;
@@ -587,6 +589,7 @@ comptime {
             _ = &freestanding.zp_row_reader_get_kv_metadata_value;
             _ = &freestanding.zp_row_reader_get_kv_metadata_value_len;
             _ = &freestanding.zp_row_reader_set_checksum_validation;
+            _ = &freestanding.zp_row_reader_set_limits;
             _ = &freestanding.zp_row_reader_error_code;
             _ = &freestanding.zp_row_reader_error_message;
             _ = &freestanding.zp_row_reader_get_value;
