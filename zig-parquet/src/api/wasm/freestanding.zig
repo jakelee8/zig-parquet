@@ -65,8 +65,8 @@ const HostReaderCtx = struct {
         const off_hi: u32 = @truncate(offset >> 32);
         const len: u32 = safe.castTo(u32, buf.len) catch return error.InputOutput;
         const result = host_read_at(self.host_ctx, off_lo, off_hi, buf.ptr, len);
-        if (result < 0) return error.InputOutput;
-        return safe.castTo(usize, result) catch error.InputOutput;
+        const got = safe.castTo(usize, result) catch return error.InputOutput; // negative: an error
+        return if (got > buf.len) error.InputOutput else got;
     }
 
     pub fn size(ptr: *anyopaque) u64 {
@@ -613,10 +613,6 @@ export fn zp_writer_set_row_group_size(
         return handle.err_ctx.code;
     }
 
-    handle.row_group_size = safe.castTo(usize, size_bytes) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "row group size out of range");
-        return handle.err_ctx.code;
-    };
     return ZP_OK;
 }
 
@@ -640,60 +636,9 @@ export fn zp_writer_write_row_group(
         return handle.err_ctx.code;
     };
 
-    const nc = safe.castTo(usize, b.n_children) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "invalid n_children");
-        return handle.err_ctx.code;
-    };
-    const snc = safe.castTo(usize, s.n_children) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "invalid schema n_children");
-        return handle.err_ctx.code;
-    };
-    if (nc != snc) {
-        handle.err_ctx.setErrorFmt(err.ZP_ERROR_INVALID_ARGUMENT, "array children ({d}) != schema children ({d})", .{ nc, snc });
-        return handle.err_ctx.code;
-    }
-
-    const arr_children: [*]*ArrowArray = b.children orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "null array children pointer");
-        return handle.err_ctx.code;
-    };
-    const sch_children: [*]*ArrowSchema = s.children orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "null schema children pointer");
-        return handle.err_ctx.code;
-    };
-
-    const arrays = handle.allocator.alloc(ArrowArray, nc) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_OUT_OF_MEMORY, "OutOfMemory");
-        return handle.err_ctx.code;
-    };
-    defer handle.allocator.free(arrays);
-
-    const schemas = handle.allocator.alloc(ArrowSchema, nc) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_OUT_OF_MEMORY, "OutOfMemory");
-        return handle.err_ctx.code;
-    };
-    defer handle.allocator.free(schemas);
-
-    // A struct's offset and length apply to its children.
-    for (0..nc) |i| {
-        arrays[i] = arr_children[i].*;
-        arrays[i].offset = std.math.add(i64, arrays[i].offset, b.offset) catch {
-            handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "invalid offset");
-            return handle.err_ctx.code;
-        };
-        // A struct's children must hold the entries its offset and length address.
-        const needed = std.math.add(i64, b.offset, b.length) catch std.math.maxInt(i64);
-        if (arr_children[i].length < needed) {
-            handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "a column is shorter than the batch");
-            return handle.err_ctx.code;
-        }
-        arrays[i].length = b.length;
-        schemas[i] = sch_children[i].*;
-    }
-
-    arrow_batch.writeRowGroupFromArrow(w, handle.allocator, arrays, schemas) catch |e| {
+    arrow_batch.writeRowGroupFromBatch(w, handle.allocator, b, s) catch |e| {
         const code = err.mapError(e);
-        handle.err_ctx.setErrorFmt(code, "writeRowGroupFromArrow failed: {s}", .{err.errorMessage(e)});
+        handle.err_ctx.setErrorFmt(code, "writing the row group failed: {s}", .{err.errorMessage(e)});
         if (code == err.ZP_ERROR_IO) {
             handle.transport_failed = true;
         }

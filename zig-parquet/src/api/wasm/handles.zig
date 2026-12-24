@@ -282,7 +282,6 @@ pub const WriterHandle = struct {
     column_defs: ?[]ColumnDef = null,
     err_ctx: ErrorContext = .{},
     transport_failed: bool = false,
-    row_group_size: ?usize = null,
 
     pub fn openMemory() !*WriterHandle {
         const allocator = backing_allocator;
@@ -329,16 +328,21 @@ pub const WriterHandle = struct {
 
         const w = try allocator.create(Writer);
         errdefer allocator.destroy(w);
-        w.* = try Writer.initWithTarget(allocator, self.getTarget(), col_defs);
+        w.* = Writer.initWithTarget(allocator, self.getTarget(), col_defs) catch |e| {
+            // The target may hold part of what it refused, so another Writer, which counts
+            // its offsets from 0, would write a damaged file.
+            if (e == error.WriteError) self.transport_failed = true;
+            return e;
+        };
 
         self.writer = w;
         self.column_defs = col_defs;
     }
 
+    /// Without a schema there is no file to finalize: `error.InvalidState`.
     pub fn close(self: *WriterHandle) !void {
-        if (self.writer) |w| {
-            try w.close();
-        }
+        const w = self.writer orelse return error.InvalidState;
+        try w.close();
     }
 
     pub fn deinit(self: *WriterHandle) void {
@@ -557,7 +561,6 @@ pub const RowWriterHandle = struct {
     backend: WriterBackend,
     writer: DynamicWriter,
     err_ctx: ErrorContext = .{},
-    transport_failed: bool = false,
 
     pub fn openMemory() !*RowWriterHandle {
         const allocator = backing_allocator;

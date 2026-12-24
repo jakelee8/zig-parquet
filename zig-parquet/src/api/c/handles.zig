@@ -75,7 +75,8 @@ pub const CCallbackAdapter = struct {
         const self: *CCallbackAdapter = @ptrCast(@alignCast(ptr));
         var bytes_read: usize = 0;
         const rc = self.c_read_at(self.user_ctx, offset, buf.ptr, buf.len, &bytes_read);
-        if (rc != 0) return error.InputOutput;
+        // A callback that says more than `buf` holds would have the reader read past it.
+        if (rc != 0 or bytes_read > buf.len) return error.InputOutput;
         return bytes_read;
     }
 
@@ -166,22 +167,28 @@ pub const ReaderHandle = struct {
         return try allocator.create(ReaderHandle);
     }
 
+    /// Reads the footer through `source` into the new handle `self`. The footer is the last
+    /// thing an open does, so its arena cannot leak.
+    fn init(self: *ReaderHandle, allocator: Allocator, source: SeekableReader, backend: ReaderBackend) !void {
+        const info = try parquet_reader.parseFooter(allocator, source);
+        self.* = .{
+            .allocator = allocator,
+            .source = source,
+            .metadata = info.metadata,
+            .footer_arena = info.arena,
+            .backend = backend,
+        };
+    }
+
     pub fn openMemory(data: [*]const u8, len: usize) !*ReaderHandle {
         const allocator = backing_allocator;
         const br = try allocator.create(BufferReader);
         errdefer allocator.destroy(br);
         br.* = BufferReader.init(data[0..len]);
 
-        const info = parquet_reader.parseFooter(allocator, br.reader()) catch |e| return e;
-
         const handle = try allocator.create(ReaderHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .source = br.reader(),
-            .metadata = info.metadata,
-            .footer_arena = info.arena,
-            .backend = .{ .buffer = br },
-        };
+        errdefer allocator.destroy(handle);
+        try handle.init(allocator, br.reader(), .{ .buffer = br });
         return handle;
     }
 
@@ -199,16 +206,9 @@ pub const ReaderHandle = struct {
             .c_size = size_fn,
         };
 
-        const info = parquet_reader.parseFooter(allocator, adapter.reader()) catch |e| return e;
-
         const handle = try allocator.create(ReaderHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .source = adapter.reader(),
-            .metadata = info.metadata,
-            .footer_arena = info.arena,
-            .backend = .{ .callback = adapter },
-        };
+        errdefer allocator.destroy(handle);
+        try handle.init(allocator, adapter.reader(), .{ .callback = adapter });
         return handle;
     }
 
@@ -218,21 +218,14 @@ pub const ReaderHandle = struct {
         const fr = try allocator.create(FileReader);
         errdefer allocator.destroy(fr);
 
+        const handle = try allocator.create(ReaderHandle);
+        errdefer allocator.destroy(handle);
+
         const file = std.Io.Dir.cwd().openFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
         errdefer file.close(io);
         fr.* = try FileReader.init(file, io);
 
-        // `fr` is destroyed by the errdefer above; destroying it here as well freed it twice.
-        const info = try parquet_reader.parseFooter(allocator, fr.reader());
-
-        const handle = try allocator.create(ReaderHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .source = fr.reader(),
-            .metadata = info.metadata,
-            .footer_arena = info.arena,
-            .backend = .{ .file = fr },
-        };
+        try handle.init(allocator, fr.reader(), .{ .file = fr });
         return handle;
     }
 
@@ -270,7 +263,6 @@ pub const WriterHandle = struct {
     column_defs: ?[]ColumnDef = null,
     err_ctx: ErrorContext = .{},
     transport_failed: bool = false,
-    row_group_size: ?usize = null,
 
     pub fn openMemory() !*WriterHandle {
         const allocator = backing_allocator;
@@ -314,10 +306,12 @@ pub const WriterHandle = struct {
         const ft = try allocator.create(FileTarget);
         errdefer allocator.destroy(ft);
 
+        const handle = try allocator.create(WriterHandle);
+        errdefer allocator.destroy(handle);
+
+        // Last, so that a failed open leaves no descriptor behind and the file as it was.
         const file = std.Io.Dir.cwd().createFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
         ft.* = FileTarget.init(file, io);
-
-        const handle = try allocator.create(WriterHandle);
         handle.* = .{
             .allocator = allocator,
             .backend = .{ .file = ft },
@@ -344,16 +338,21 @@ pub const WriterHandle = struct {
 
         const w = try allocator.create(Writer);
         errdefer allocator.destroy(w);
-        w.* = try Writer.initWithTarget(allocator, self.getTarget(), col_defs);
+        w.* = Writer.initWithTarget(allocator, self.getTarget(), col_defs) catch |e| {
+            // The target may hold part of what it refused, so another Writer, which counts
+            // its offsets from 0, would write a damaged file.
+            if (e == error.WriteError) self.transport_failed = true;
+            return e;
+        };
 
         self.writer = w;
         self.column_defs = col_defs;
     }
 
+    /// Without a schema there is no file to finalize: `error.InvalidState`.
     pub fn close(self: *WriterHandle) !void {
-        if (self.writer) |w| {
-            try w.close();
-        }
+        const w = self.writer orelse return error.InvalidState;
+        try w.close();
     }
 
     pub fn deinit(self: *WriterHandle) void {
@@ -614,7 +613,6 @@ pub const RowWriterHandle = struct {
     backend: WriterBackend,
     writer: DynamicWriter,
     err_ctx: ErrorContext = .{},
-    transport_failed: bool = false,
 
     pub fn openMemory() !*RowWriterHandle {
         const allocator = backing_allocator;
@@ -656,10 +654,11 @@ pub const RowWriterHandle = struct {
         const ft = try allocator.create(FileTarget);
         errdefer allocator.destroy(ft);
 
+        const handle = try allocator.create(RowWriterHandle);
+        errdefer allocator.destroy(handle);
+
         const file = std.Io.Dir.cwd().createFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
         ft.* = FileTarget.init(file, io);
-
-        const handle = try allocator.create(RowWriterHandle);
         handle.* = .{
             .allocator = allocator,
             .backend = .{ .file = ft },

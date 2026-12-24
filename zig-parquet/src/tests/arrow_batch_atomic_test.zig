@@ -211,8 +211,8 @@ test "a struct array needs every field, and hidden values under a null struct ar
         .is_struct = true,
         .optional = true,
         .struct_fields = &.{
-            .{ .name = "days", .type_ = .int32, .optional = true },
-            .{ .name = "amount", .type_ = .int32, .optional = true },
+            .{ .name = "days", .type_ = .int32, .optional = true, .logical_type = .date },
+            .{ .name = "amount", .type_ = .int32, .optional = true, .logical_type = .{ .decimal = .{ .precision = 9, .scale = 0 } } },
         },
     }};
     // The second row is null, and what lies under it does not fit INT32.
@@ -418,9 +418,16 @@ test "only the elements that a list addresses are read" {
     var buffers = [_]?*anyopaque{ &valid, &offsets };
     var lists = array(3, &buffers, &children);
     lists.offset = 1;
-    for ([_]ColumnDef{ flat, node }) |def| try testing.expectEqualStrings("[5,6,]null,[7,]", try written(a, def, lists, schema));
+    const amount: parquet.format.LogicalType = .{ .decimal = .{ .precision = 9, .scale = 0 } };
+    const amount_int: SchemaNode = .{ .int32 = .{ .logical = amount } };
+    const amount_list: SchemaNode = .{ .list = &amount_int };
+    const amount_optional: SchemaNode = .{ .optional = &amount_list };
+    var amount_flat = flat;
+    amount_flat.logical_type = amount;
+    const amounts = [_]ColumnDef{ amount_flat, ColumnDef.fromNode("l", &amount_optional) };
+    for (amounts) |def| try testing.expectEqualStrings("[5,6,]null,[7,]", try written(a, def, lists, schema));
     lists.length = 4;
-    for ([_]ColumnDef{ flat, node }) |def| try testing.expectError(error.IntegerOverflow, written(a, def, lists, schema));
+    for (amounts) |def| try testing.expectError(error.IntegerOverflow, written(a, def, lists, schema));
 
     // Elements that no list addresses need no buffers, and neither does an array without rows.
     var no_buffers = [_]?*anyopaque{ null, null };
@@ -522,4 +529,292 @@ test "the C writer takes a corrected batch" {
     batch.valid = 0b11;
     try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_write_row_group(handle, &root, &schema));
     try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_close(handle));
+}
+
+/// Writes an empty array of `fmt` to column `def`.
+fn writeEmpty(def: ColumnDef, fmt: [*:0]const u8, children: []*ArrowArray, schemas: []*ArrowSchema) !void {
+    var buffers = [_]?*anyopaque{ null, null, null };
+    var writer = try parquet.writeToBuffer(testing.allocator, &.{def});
+    defer writer.deinit();
+    try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array(0, &buffers, children)}, &.{schemaOf(fmt, "x", schemas)});
+}
+
+test "a batch column has a type whose values the column takes" {
+    const Def = ColumnDef;
+    const int8 = Def.int8("x", false);
+    const int16 = Def.int16("x", false);
+    const uint16 = Def.uint16("x", false);
+    const uint32 = Def.uint32("x", false);
+    const int32: Def = .{ .name = "x", .type_ = .int32 };
+    const int64: Def = .{ .name = "x", .type_ = .int64 };
+    const bytes: Def = .{ .name = "x", .type_ = .byte_array };
+    const string = Def.string("x", false);
+    const float16 = Def.float16("x", false);
+    const millis = Def.timestamp("x", .millis, false, false);
+    const utc_millis = Def.timestamp("x", .millis, true, false);
+    const converted_millis: Def = .{ .name = "x", .type_ = .int64, .converted_type = parquet.format.ConvertedType.TIMESTAMP_MILLIS };
+    const decimal = Def.decimal("x", 10, 2, false);
+    const cases = [_]struct { [*:0]const u8, Def, bool }{
+        // Integers of a range that the column holds, and unsigned ones by value.
+        .{ "c", int8, true },
+        .{ "c", int32, true },
+        .{ "s", int8, false },
+        .{ "i", int8, false },
+        .{ "i", int16, false },
+        .{ "i", int64, false },
+        .{ "l", int32, false },
+        .{ "C", int16, true },
+        .{ "C", int32, true },
+        .{ "C", int8, false },
+        .{ "S", uint16, true },
+        .{ "I", int32, true },
+        .{ "I", int64, true },
+        .{ "I", uint16, false },
+        .{ "L", int64, true },
+        .{ "L", uint32, false },
+        .{ "c", uint16, false },
+        .{ "i", uint32, false },
+        // Values that only share the storage.
+        .{ "i", Def.date("x", false), false },
+        .{ "tdD", int32, false },
+        .{ "tdD", Def.date("x", false), true },
+        .{ "tdm", Def.date("x", false), true },
+        .{ "tts", Def.time("x", .millis, false, false), true },
+        .{ "ttu", Def.time("x", .nanos, false, false), false },
+        .{ "tss:", millis, true },
+        .{ "tsm:", millis, true },
+        .{ "tsn:", millis, false },
+        .{ "tsu:", millis, false },
+        .{ "tsm:", utc_millis, false },
+        .{ "tsm:", int64, false },
+        .{ "tsm:Europe/Paris", utc_millis, true },
+        .{ "tsm:UTC", converted_millis, true },
+        .{ "tsu:UTC", converted_millis, false },
+        .{ "d:5,2", decimal, true },
+        .{ "d:10,2", decimal, true },
+        .{ "d:11,2", decimal, false },
+        .{ "d:5,4", decimal, false },
+        .{ "d:9,0", int32, false },
+        .{ "u", string, true },
+        .{ "U", string, true },
+        .{ "u", bytes, true },
+        .{ "z", bytes, true },
+        .{ "Z", bytes, true },
+        .{ "z", string, false },
+        .{ "u", Def.bson("x", false), false },
+        .{ "z", Def.bson("x", false), true },
+        .{ "e", float16, true },
+        .{ "w:2", float16, false },
+        .{ "w:16", Def.uuid("x", false), true },
+        .{ "w:8", Def.uuid("x", false), false },
+        .{ "w:12", Def.interval("x", false), true },
+        .{ "f", .{ .name = "x", .type_ = .int32 }, false },
+    };
+    for (cases) |case| {
+        const fmt, const def, const fits = case;
+        errdefer std.debug.print("{s} into {any}\n", .{ fmt, def });
+        const result = writeEmpty(def, fmt, &.{}, &.{});
+        if (fits) try result else try testing.expectError(error.TypeMismatch, result);
+    }
+}
+
+test "the leaves of nested columns have types whose values they take" {
+    const millis: SchemaNode = .{ .int64 = .{ .logical = .{ .timestamp = .{ .is_adjusted_to_utc = false, .unit = .millis } } } };
+    const int8: SchemaNode = .{ .int32 = .{ .logical = .{ .int = .{ .bit_width = 8, .is_signed = true } } } };
+    var buffers = [_]?*anyopaque{ null, null, null };
+    for ([_]struct { *const SchemaNode, [*:0]const u8, [*:0]const u8 }{
+        .{ &millis, "tsm:", "tsu:" },
+        .{ &int8, "c", "i" },
+    }) |case| {
+        const leaf, const fits, const other = case;
+        const list: SchemaNode = .{ .list = leaf };
+        const struct_: SchemaNode = .{ .struct_ = .{ .fields = &.{.{ .name = "a", .node = leaf }} } };
+        const map: SchemaNode = .{ .map = .{ .key = &int8, .value = leaf } };
+        for ([_][*:0]const u8{ fits, other }) |fmt| {
+            var value = array(0, &buffers, &.{});
+            var key = array(0, &buffers, &.{});
+            var one = [_]*ArrowArray{&value};
+            var pair = [_]*ArrowArray{ &key, &value };
+            var entries = array(0, &buffers, &pair);
+            var entry = [_]*ArrowArray{&entries};
+
+            var value_schema = schemaOf(fmt, "a", &.{});
+            var key_schema = schemaOf("c", "key", &.{});
+            var one_schema = [_]*ArrowSchema{&value_schema};
+            var pair_schemas = [_]*ArrowSchema{ &key_schema, &value_schema };
+            var entries_schema = schemaOf("+s", "entries", &pair_schemas);
+            var entry_schema = [_]*ArrowSchema{&entries_schema};
+
+            const results = [_]anyerror!void{
+                writeEmpty(ColumnDef.fromNode("x", &list), "+l", &one, &one_schema),
+                writeEmpty(ColumnDef.fromNode("x", &struct_), "+s", &one, &one_schema),
+                writeEmpty(ColumnDef.fromNode("x", &map), "+m", &entry, &entry_schema),
+            };
+            for (results) |result| {
+                if (fmt == fits) try result else try testing.expectError(error.TypeMismatch, result);
+            }
+        }
+        // The same for the flat columns of a list and a struct.
+        const logical = switch (leaf.*) {
+            .int32 => |p| p.logical,
+            .int64 => |p| p.logical,
+            else => unreachable,
+        };
+        const physical: parquet.format.PhysicalType = if (leaf.* == .int32) .int32 else .int64;
+        var value = array(0, &buffers, &.{});
+        var one = [_]*ArrowArray{&value};
+        var value_schema = schemaOf(other, "a", &.{});
+        var one_schema = [_]*ArrowSchema{&value_schema};
+        const flat_list: ColumnDef = .{ .name = "x", .type_ = physical, .logical_type = logical, .is_list = true };
+        const flat_struct: ColumnDef = .{ .name = "x", .type_ = .int32, .is_struct = true, .struct_fields = &.{.{ .name = "a", .type_ = physical, .logical_type = logical }} };
+        try testing.expectError(error.TypeMismatch, writeEmpty(flat_list, "+l", &one, &one_schema));
+        try testing.expectError(error.TypeMismatch, writeEmpty(flat_struct, "+s", &one, &one_schema));
+    }
+}
+
+test "a decimal in a list takes the storage of its column" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const Case = struct { from: [*:0]const u8, to: i32, node: SchemaNode };
+    for ([_]Case{
+        .{ .from = "d:5,0", .to = 12, .node = .{ .int64 = .{ .logical = .{ .decimal = .{ .precision = 12, .scale = 0 } } } } },
+        .{ .from = "d:25,0", .to = 30, .node = .{ .fixed_len_byte_array = .{ .len = 13, .logical = .{ .decimal = .{ .precision = 30, .scale = 0 } } } } },
+    }) |case| {
+        const list: SchemaNode = .{ .list = &case.node };
+        var values = [_]i128{-7};
+        var offsets = [_]i32{ 0, 1 };
+        var value_buffers = [_]?*anyopaque{ null, &values };
+        var list_buffers = [_]?*anyopaque{ null, &offsets };
+        var elements = array(1, &value_buffers, &.{});
+        var children = [_]*ArrowArray{&elements};
+        var element_schema = schemaOf(case.from, "element", &.{});
+        var schemas = [_]*ArrowSchema{&element_schema};
+
+        var writer = try parquet.writeToBuffer(testing.allocator, &.{ColumnDef.fromNode("l", &list)});
+        defer writer.deinit();
+        try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array(1, &list_buffers, &children)}, &.{schemaOf("+l", "l", &schemas)});
+        try writer.close();
+        const bytes = try writer.toOwnedSlice();
+        defer testing.allocator.free(bytes);
+        var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+        defer reader.deinit();
+        const rows = try reader.readAllRows(0);
+        defer {
+            for (rows) |row| row.deinit();
+            testing.allocator.free(rows);
+        }
+        const got = rows[0].values[0].list_val[0];
+        if (case.to == 12) {
+            try testing.expectEqual(-7, got.int64_val);
+        } else {
+            const want = @as([12]u8, @splat(0xff)) ++ [_]u8{0xf9};
+            try testing.expectEqualSlices(u8, &want, got.asBytes().?);
+        }
+    }
+}
+
+test "a dictionary-encoded array is refused, in the schema and in a batch" {
+    var dictionary_schema = schemaOf("u", "", &.{});
+    for (0..4) |place| {
+        var leaf = schemaOf("i", "element", &.{});
+        var key = schemaOf("i", "key", &.{});
+        var one = [_]*ArrowSchema{&leaf};
+        var pair = [_]*ArrowSchema{ &key, &leaf };
+        var entries = schemaOf("+s", "entries", &pair);
+        var entry = [_]*ArrowSchema{&entries};
+        var column = switch (place) {
+            0 => schemaOf("i", "x", &.{}),
+            1 => schemaOf("+l", "x", &one),
+            2 => schemaOf("+s", "x", &one),
+            else => schemaOf("+m", "x", &entry),
+        };
+        (if (place == 0) &column else &leaf).dictionary = &dictionary_schema;
+        var columns = [_]*ArrowSchema{&column};
+        const root = schemaOf("+s", "", &columns);
+        try testing.expectError(error.UnsupportedType, parquet.importSchemaFromArrow(testing.allocator, &root));
+    }
+
+    var batch: Batch = .{};
+    batch.link();
+    var writer = try parquet.writeToBuffer(testing.allocator, &Batch.columns);
+    defer writer.deinit();
+    batch.schemas[0].dictionary = &dictionary_schema;
+    try testing.expectError(error.UnsupportedType, batch.write(&writer));
+    batch.schemas[0].dictionary = null;
+    var indices = array(0, &batch.a_buffers, &.{});
+    batch.item.dictionary = &indices;
+    try testing.expectError(error.UnsupportedType, batch.write(&writer));
+    batch.item.dictionary = null;
+    try batch.write(&writer);
+}
+
+test "a batch is a struct array: its offset applies to its columns, and no row of it is null" {
+    var batch: Batch = .{};
+    batch.link();
+    var children = [_]*ArrowArray{ &batch.arrays[0], &batch.arrays[1], &batch.arrays[2] };
+    var schema_children = [_]*ArrowSchema{ &batch.schemas[0], &batch.schemas[1], &batch.schemas[2] };
+    const schema = schemaOf("+s", "", &schema_children);
+    var valid: u8 = 0b01;
+    var buffers = [_]?*anyopaque{&valid};
+
+    var handle: ?*anyopaque = null;
+    try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_open_memory(&handle));
+    defer c_writer.zp_writer_free(handle);
+    var batch_schema = schema;
+    try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_set_schema(handle, &batch_schema));
+
+    var rows = array(2, &buffers, &children);
+    try testing.expect(c_writer.zp_writer_write_row_group(handle, &rows, &schema) != err.ZP_OK);
+    try testing.expect(std.mem.indexOf(u8, std.mem.span(c_writer.zp_writer_error_message(handle)), "NullInRequiredColumn") != null);
+    valid = 0b11;
+
+    // A negative offset, which the offset of a column would make up for, and columns that
+    // are shorter than the struct's offset and length say.
+    batch.arrays[0].offset = 1;
+    batch.arrays[0].length = 1;
+    rows.length = 1;
+    for ([_]i64{ -1, 1 }) |offset| {
+        rows.offset = offset;
+        try testing.expectEqual(err.ZP_ERROR_INVALID_ARGUMENT, c_writer.zp_writer_write_row_group(handle, &rows, &schema));
+    }
+
+    // The second entry of each column.
+    batch.arrays[0].offset = 0;
+    batch.arrays[0].length = 2;
+    rows.offset = 1;
+    try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_write_row_group(handle, &rows, &schema));
+    try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_close(handle));
+    var data: [*]const u8 = undefined;
+    var len: usize = 0;
+    try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_get_buffer(handle, &data, &len));
+    var reader = try parquet.openBufferDynamic(testing.allocator, data[0..len], .{});
+    defer reader.deinit();
+    const read = try reader.readAllRows(0);
+    defer {
+        for (read) |row| row.deinit();
+        testing.allocator.free(read);
+    }
+    try testing.expectEqual(1, read.len);
+    try testing.expectEqual(2, read[0].values[0].int32_val);
+    try testing.expectEqual(5, read[0].values[1].list_val[0].int32_val);
+    try testing.expectEqual(7, read[0].values[2].int32_val);
+}
+
+test "a decimal scale is between 0 and the precision" {
+    for ([_][*:0]const u8{ "d:5,-2", "d:5,6" }) |fmt| {
+        var column = schemaOf(fmt, "x", &.{});
+        var columns = [_]*ArrowSchema{&column};
+        const root = schemaOf("+s", "", &columns);
+        try testing.expectError(error.InvalidSchema, parquet.importSchemaFromArrow(testing.allocator, &root));
+    }
+}
+
+test "an array whose offset and length pass the largest int64 is refused" {
+    var values = [_]i32{1};
+    var buffers = [_]?*anyopaque{ null, &values };
+    var huge = array(1, &buffers, &.{});
+    huge.offset = std.math.maxInt(i64);
+    var writer = try parquet.writeToBuffer(testing.allocator, &.{.{ .name = "a", .type_ = .int32 }});
+    defer writer.deinit();
+    try testing.expectError(error.TypeMismatch, parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{huge}, &.{schemaOf("i", "a", &.{})}));
 }

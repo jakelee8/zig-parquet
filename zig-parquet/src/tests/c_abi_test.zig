@@ -433,6 +433,65 @@ const CFailingWriter = struct {
     }
 };
 
+test "C ABI: a read_at that reports more bytes than its buffer holds fails the read" {
+    const allocator = std.testing.allocator;
+    const buf = try createTestParquetBuffer(allocator);
+    defer allocator.free(buf);
+
+    const Source = struct {
+        memory: CMemorySource,
+        over_report: bool = false,
+
+        fn readAt(ctx: ?*anyopaque, offset: u64, out: [*]u8, out_len: usize, bytes_read: *usize) callconv(.c) c_int {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const rc = CMemorySource.readAt(&self.memory, offset, out, out_len, bytes_read);
+            if (self.over_report) bytes_read.* = out_len + 1;
+            return rc;
+        }
+
+        fn size(ctx: ?*anyopaque) callconv(.c) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return CMemorySource.size(&self.memory);
+        }
+    };
+    var source: Source = .{ .memory = .{ .data = buf } };
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_open_callbacks(&source, Source.readAt, Source.size, &handle));
+    defer c_reader.zp_reader_close(handle);
+    var stream: ArrowArrayStream = undefined;
+    try std.testing.expectEqual(c_err.ZP_OK, c_reader.zp_reader_get_stream(handle, &stream));
+    defer stream.release.?(&stream);
+
+    source.over_report = true;
+    var batch: ArrowArray = undefined;
+    try std.testing.expectEqual(c_err.ZP_ERROR_IO, stream.get_next.?(&stream, &batch));
+}
+
+test "C ABI: a writer whose output refused a write takes no new schema" {
+    var child = ArrowSchema{ .format = "i", .name = "x", .metadata = null, .flags = 0, .n_children = 0, .children = null, .dictionary = null, .release = null, .private_data = null };
+    var children = [_]*ArrowSchema{&child};
+    var root = child;
+    root.format = "+s";
+    root.n_children = 1;
+    root.children = &children;
+
+    var failing = CFailingWriter{ .fail_after = 0 };
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_callbacks(&failing, CFailingWriter.write, CFailingWriter.close, &handle));
+    defer c_writer.zp_writer_free(handle);
+    try std.testing.expectEqual(c_err.ZP_ERROR_IO, c_writer.zp_writer_set_schema(handle, &root));
+    failing.fail_after = 100;
+    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_STATE, c_writer.zp_writer_set_schema(handle, &root));
+    try std.testing.expectEqual(1, failing.calls);
+}
+
+test "C ABI: a writer without a schema has no file to close" {
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(c_err.ZP_OK, c_writer.zp_writer_open_memory(&handle));
+    defer c_writer.zp_writer_free(handle);
+    try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_STATE, c_writer.zp_writer_close(handle));
+}
+
 test "C ABI: writer handle unusable after transport error" {
     const allocator = std.testing.allocator;
 
@@ -861,7 +920,7 @@ test "C ABI: a stream refuses columns above max_decoded_size" {
         defer stream.release.?(&stream);
         var batch: ArrowArray = undefined;
         const rc = stream.get_next.?(&stream, &batch);
-        try std.testing.expectEqual(limit == 19, rc != 0);
+        try std.testing.expectEqual(if (limit == 19) c_err.ZP_ERROR_OUT_OF_MEMORY else c_err.ZP_OK, rc);
         if (rc == 0) batch.doRelease();
     }
     const negative = streamOptions(.{ .max_decoded_size = -1 });
