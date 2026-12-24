@@ -437,10 +437,13 @@ int zp_writer_set_row_group_size(zp_writer_t handle,
  * Write a row group from a struct ArrowArray.
  *
  * @param handle  Writer handle.
- * @param batch   Struct ArrowArray whose children are column arrays.
- * @param schema  ArrowSchema describing the batch.
+ * @param batch   Struct ArrowArray whose children are column arrays, one for
+ *                each column of the schema set via zp_writer_set_schema().
+ * @param schema  ArrowSchema describing the batch. Its columns and struct
+ *                fields have the names of that schema, in the same order.
  *
- * Data errors are detected before writing (handle remains valid).
+ * After a data error the file holds nothing of the batch, and the call can be
+ * repeated. Bytes that were already written stay in the output, unused.
  * Transport errors may corrupt the output (handle becomes unusable).
  */
 int zp_writer_write_row_group(zp_writer_t handle,
@@ -1047,7 +1050,8 @@ int zp_row_writer_end_map_entry(zp_row_writer_t handle, int col_index);
 int zp_row_writer_end_map(zp_row_writer_t handle, int col_index);
 
 /**
- * Commit the current row to the buffer. Unset columns default to null.
+ * Commit the current row to the buffer. Unset columns default to null, which
+ * is an error for a nested column whose schema is not optional.
  * Must be called after begin().
  * An error means that the row was not added and stays current, so the call can
  * be repeated.

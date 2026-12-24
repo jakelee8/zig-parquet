@@ -660,9 +660,6 @@ export fn zp_writer_write_row_group(
     }
 
     const arr_children: [*]*ArrowArray = b.children orelse {
-        if (nc == 0) {
-            return ZP_OK;
-        }
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "null array children pointer");
         return handle.err_ctx.code;
     };

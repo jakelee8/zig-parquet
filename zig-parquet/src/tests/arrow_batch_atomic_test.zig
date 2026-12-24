@@ -1,0 +1,525 @@
+//! `writeRowGroupFromArrow` writes a batch whole or not at all, and refuses what the schema has
+//! no place for.
+
+const std = @import("std");
+const parquet = @import("../lib.zig");
+const c_writer = @import("../api/c/writer.zig");
+const err = @import("../api/c/error.zig");
+
+const ArrowArray = parquet.ArrowArray;
+const ArrowSchema = parquet.ArrowSchema;
+const ColumnDef = parquet.ColumnDef;
+const SchemaNode = parquet.SchemaNode;
+const Writer = parquet.Writer;
+const testing = std.testing;
+
+fn array(length: i64, buffers: []?*anyopaque, children: []*ArrowArray) ArrowArray {
+    return .{
+        .length = length,
+        .null_count = -1,
+        .offset = 0,
+        .n_buffers = @intCast(buffers.len),
+        .n_children = @intCast(children.len),
+        .buffers = buffers.ptr,
+        .children = children.ptr,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
+    };
+}
+
+fn schemaOf(fmt: [*:0]const u8, name: [*:0]const u8, children: []*ArrowSchema) ArrowSchema {
+    return .{
+        .format = fmt,
+        .name = name,
+        .metadata = null,
+        .flags = 0,
+        .n_children = @intCast(children.len),
+        .children = children.ptr,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
+    };
+}
+
+/// Prints integers, nulls and what contains them.
+fn printValue(out: *std.Io.Writer, value: parquet.Value) !void {
+    switch (value) {
+        .null_val => try out.writeAll("null,"),
+        .int32_val => |v| try out.print("{d},", .{v}),
+        .list_val => |items| {
+            try out.writeAll("[");
+            for (items) |item| try printValue(out, item);
+            try out.writeAll("]");
+        },
+        .struct_val => |fields| {
+            try out.writeAll("(");
+            for (fields) |field| try printValue(out, field.value);
+            try out.writeAll(")");
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+/// Closes `writer` and returns its rows, printed.
+fn rowsOf(arena: std.mem.Allocator, writer: *Writer) ![]const u8 {
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer {
+        for (rows) |row| row.deinit();
+        testing.allocator.free(rows);
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (rows) |row| for (row.values) |value| try printValue(&out.writer, value);
+    return out.toOwnedSlice();
+}
+
+/// A batch of the columns a: int32, l: list<int32> (a schema node) and b: int32, all required.
+const Batch = struct {
+    a: [2]i32 = .{ 1, 2 },
+    items: [3]i32 = .{ 3, 4, 5 },
+    offsets: [3]i32 = .{ 0, 2, 3 },
+    b: [2]i32 = .{ 6, 7 },
+    /// The validity of `b`.
+    valid: u8 = 0b11,
+    a_buffers: [2]?*anyopaque = undefined,
+    item_buffers: [2]?*anyopaque = undefined,
+    list_buffers: [2]?*anyopaque = undefined,
+    b_buffers: [2]?*anyopaque = undefined,
+    item: ArrowArray = undefined,
+    list_children: [1]*ArrowArray = undefined,
+    arrays: [3]ArrowArray = undefined,
+    item_schema: ArrowSchema = undefined,
+    list_schema_children: [1]*ArrowSchema = undefined,
+    schemas: [3]ArrowSchema = undefined,
+
+    const int_node: SchemaNode = .{ .int32 = .{} };
+    const list_node: SchemaNode = .{ .list = &int_node };
+    const columns = [_]ColumnDef{
+        .{ .name = "a", .type_ = .int32 },
+        ColumnDef.fromNode("l", &list_node),
+        .{ .name = "b", .type_ = .int32 },
+    };
+
+    fn link(self: *Batch) void {
+        self.a_buffers = .{ null, &self.a };
+        self.item_buffers = .{ null, &self.items };
+        self.list_buffers = .{ null, &self.offsets };
+        self.b_buffers = .{ &self.valid, &self.b };
+        self.item = array(3, &self.item_buffers, &.{});
+        self.list_children = .{&self.item};
+        self.arrays = .{
+            array(2, &self.a_buffers, &.{}),
+            array(2, &self.list_buffers, &self.list_children),
+            array(2, &self.b_buffers, &.{}),
+        };
+        self.item_schema = schemaOf("i", "element", &.{});
+        self.list_schema_children = .{&self.item_schema};
+        self.schemas = .{ schemaOf("i", "a", &.{}), schemaOf("+l", "l", &self.list_schema_children), schemaOf("i", "b", &.{}) };
+    }
+
+    fn write(self: *Batch, writer: *Writer) !void {
+        return parquet.writeRowGroupFromArrow(writer, testing.allocator, &self.arrays, &self.schemas);
+    }
+};
+
+test "a batch with an error in its last column can be corrected" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var batch: Batch = .{};
+    batch.link();
+
+    var clean = try parquet.writeToBuffer(testing.allocator, &Batch.columns);
+    defer clean.deinit();
+    try batch.write(&clean);
+    const want = try rowsOf(arena.allocator(), &clean);
+    try testing.expectEqualStrings("1,[3,4,]6,2,[5,]7,", want);
+
+    var writer = try parquet.writeToBuffer(testing.allocator, &Batch.columns);
+    defer writer.deinit();
+    writer.write_page_index = true;
+    batch.valid = 0b01;
+    try testing.expectError(error.NullInRequiredColumn, batch.write(&writer));
+    // Another row count, and another choice of the page index.
+    batch.valid = 0b11;
+    batch.arrays[2].length = 1;
+    writer.write_page_index = false;
+    try testing.expectError(error.RowCountMismatch, batch.write(&writer));
+    try testing.expectError(error.ColumnNotWritten, writer.close());
+    batch.arrays[2].length = 2;
+    try batch.write(&writer);
+    // The writer has one row group, which a refused batch leaves alone.
+    try testing.expectError(error.ColumnAlreadyWritten, batch.write(&writer));
+    try testing.expectEqualStrings(want, try rowsOf(arena.allocator(), &writer));
+    try testing.expectError(error.InvalidState, batch.write(&writer));
+}
+
+test "a batch needs every column, and only unwritten ones" {
+    var batch: Batch = .{};
+    batch.link();
+    var writer = try parquet.writeToBuffer(testing.allocator, &Batch.columns);
+    defer writer.deinit();
+    try testing.expectError(error.InvalidColumnIndex, parquet.writeRowGroupFromArrow(&writer, testing.allocator, batch.arrays[0..2], batch.schemas[0..2]));
+    // A column of another call stays.
+    try writer.writeColumn(i32, 2, &.{ 8, 9 });
+    try testing.expectError(error.ColumnAlreadyWritten, batch.write(&writer));
+    try testing.expectError(error.ColumnAlreadyWritten, writer.writeColumn(i32, 2, &.{ 8, 9 }));
+}
+
+test "a batch that an allocation failure ended can be written again" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var batch: Batch = .{};
+    batch.link();
+    var want: ?[]const u8 = null;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        var writer = try parquet.writeToBuffer(failing.allocator(), &Batch.columns);
+        defer writer.deinit();
+        failing.fail_index = failing.alloc_index + fail_index;
+        failing.resize_fail_index = failing.resize_index;
+        const result = parquet.writeRowGroupFromArrow(&writer, failing.allocator(), &batch.arrays, &batch.schemas);
+        const failed = failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (result) |_| {} else |e| {
+            if (writer.target_writer.failure != null) {
+                // The buffer behind the writer had no memory, which is a refused write.
+                try testing.expectError(error.WriteError, writer.close());
+                continue;
+            }
+            try testing.expectEqual(error.OutOfMemory, e);
+            try batch.write(&writer);
+        }
+        const rows = try rowsOf(arena.allocator(), &writer);
+        if (want) |w| try testing.expectEqualStrings(w, rows) else want = rows;
+        if (!failed) break;
+    }
+}
+
+test "a struct array needs every field, and hidden values under a null struct are not read" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const columns = [_]ColumnDef{.{
+        .name = "s",
+        .type_ = .int32,
+        .is_struct = true,
+        .optional = true,
+        .struct_fields = &.{
+            .{ .name = "days", .type_ = .int32, .optional = true },
+            .{ .name = "amount", .type_ = .int32, .optional = true },
+        },
+    }};
+    // The second row is null, and what lies under it does not fit INT32.
+    var days = [_]i64{ 86_400_000, std.math.maxInt(i64) };
+    var amounts = [_]i128{ 5, 1 << 100 };
+    var valid: u8 = 0b01;
+    var days_buffers = [_]?*anyopaque{ null, &days };
+    var amount_buffers = [_]?*anyopaque{ null, &amounts };
+    var days_array = array(2, &days_buffers, &.{});
+    var amount_array = array(2, &amount_buffers, &.{});
+    var children = [_]*ArrowArray{ &days_array, &amount_array };
+    var buffers = [_]?*anyopaque{&valid};
+    var days_schema = schemaOf("tdm", "days", &.{});
+    var amount_schema = schemaOf("d:9,0", "amount", &.{});
+    var schema_children = [_]*ArrowSchema{ &days_schema, &amount_schema };
+
+    var writer = try parquet.writeToBuffer(testing.allocator, &columns);
+    defer writer.deinit();
+    try testing.expectError(error.TypeMismatch, parquet.writeRowGroupFromArrow(
+        &writer,
+        testing.allocator,
+        &.{array(2, &buffers, children[0..1])},
+        &.{schemaOf("+s", "s", schema_children[0..1])},
+    ));
+    const whole = array(2, &buffers, &children);
+    const schema = schemaOf("+s", "s", &schema_children);
+    valid = 0b11;
+    try testing.expectError(error.IntegerOverflow, parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{whole}, &.{schema}));
+    valid = 0b01;
+    try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{whole}, &.{schema});
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer {
+        for (rows) |row| row.deinit();
+        testing.allocator.free(rows);
+    }
+    const fields = rows[0].values[0].struct_val;
+    try testing.expectEqual(1, fields[0].value.int32_val);
+    try testing.expectEqual(5, fields[1].value.int32_val);
+}
+
+/// Writes one array as the one column `def`, and returns its rows, printed.
+fn written(arena: std.mem.Allocator, def: ColumnDef, arr: ArrowArray, schema: ArrowSchema) ![]const u8 {
+    var writer = try parquet.writeToBuffer(testing.allocator, &.{def});
+    defer writer.deinit();
+    try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{arr}, &.{schema});
+    return rowsOf(arena, &writer);
+}
+
+test "the children of a struct have the names of its fields, in their order" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const int: SchemaNode = .{ .int32 = .{} };
+    const nullable: SchemaNode = .{ .optional = &int };
+    const node: SchemaNode = .{ .struct_ = .{ .fields = &.{ .{ .name = "a", .node = &nullable }, .{ .name = "b", .node = &nullable } } } };
+    const list: SchemaNode = .{ .list = &node };
+    const flat: ColumnDef = .{ .name = "s", .type_ = .int32, .is_struct = true, .struct_fields = &.{
+        .{ .name = "a", .type_ = .int32, .optional = true },
+        .{ .name = "b", .type_ = .int32, .optional = true },
+    } };
+
+    var first = [_]i32{ 1, 2 };
+    var second = [_]i32{ 7, 8 };
+    var first_buffers = [_]?*anyopaque{ null, &first };
+    var second_buffers = [_]?*anyopaque{ null, &second };
+    var first_array = array(2, &first_buffers, &.{});
+    var second_array = array(2, &second_buffers, &.{});
+    var no_validity = [_]?*anyopaque{null};
+    var a_schema = schemaOf("i", "a", &.{});
+    var b_schema = schemaOf("i", "b", &.{});
+    var c_schema = schemaOf("i", "c", &.{});
+    var children = [_]*ArrowArray{ &first_array, &second_array, &second_array };
+    var in_order = [_]*ArrowSchema{ &a_schema, &b_schema, &c_schema };
+    var swapped_arrays = [_]*ArrowArray{ &second_array, &first_array };
+    var swapped = [_]*ArrowSchema{ &b_schema, &a_schema };
+    var misnamed = [_]*ArrowSchema{ &a_schema, &c_schema };
+    var offsets = [_]i32{ 0, 1, 2 };
+    var list_buffers = [_]?*anyopaque{ null, &offsets };
+
+    for ([_]ColumnDef{ flat, ColumnDef.fromNode("s", &node), ColumnDef.fromNode("s", &list) }, 0..) |def, shape| {
+        const Case = struct { arrays: []*ArrowArray, schemas: []*ArrowSchema, fits: bool };
+        for ([_]Case{
+            .{ .arrays = children[0..2], .schemas = in_order[0..2], .fits = true },
+            .{ .arrays = &swapped_arrays, .schemas = &swapped, .fits = false },
+            .{ .arrays = children[0..2], .schemas = &misnamed, .fits = false },
+            .{ .arrays = children[0..1], .schemas = in_order[0..1], .fits = false },
+            .{ .arrays = &children, .schemas = &in_order, .fits = false },
+        }) |case| {
+            var struct_array = array(2, &no_validity, case.arrays);
+            var struct_schema = schemaOf("+s", "s", case.schemas);
+            var list_children = [_]*ArrowArray{&struct_array};
+            var list_schemas = [_]*ArrowSchema{&struct_schema};
+            const got = if (shape == 2)
+                written(a, def, array(2, &list_buffers, &list_children), schemaOf("+l", "s", &list_schemas))
+            else
+                written(a, def, struct_array, struct_schema);
+            if (!case.fits) {
+                try testing.expectError(error.TypeMismatch, got);
+            } else try testing.expectEqualStrings(if (shape == 2) "[(1,7,)][(2,8,)]" else "(1,7,)(2,8,)", try got);
+        }
+    }
+
+    // The schemas are compared, and not the rows: these have no struct.
+    var all_null: u8 = 0;
+    var null_buffers = [_]?*anyopaque{&all_null};
+    const optional_node: SchemaNode = .{ .optional = &node };
+    for ([_]i64{ 2, 0 }) |rows| {
+        try testing.expectError(error.TypeMismatch, written(a, ColumnDef.fromNode("s", &optional_node), array(rows, &null_buffers, children[0..2]), schemaOf("+s", "s", &misnamed)));
+    }
+
+    // The fields of a flat struct are addressed by their index, and may share a name.
+    const flat_twice: ColumnDef = .{ .name = "s", .type_ = .int32, .is_struct = true, .struct_fields = &.{
+        .{ .name = "a", .type_ = .int32, .optional = true },
+        .{ .name = "a", .type_ = .int32, .optional = true },
+    } };
+    var same_names = [_]*ArrowSchema{ &a_schema, &a_schema };
+    try testing.expectEqualStrings("(1,7,)(2,8,)", try written(a, flat_twice, array(2, &no_validity, children[0..2]), schemaOf("+s", "s", &same_names)));
+}
+
+test "a batch has the names of the columns, in their order" {
+    var batch: Batch = .{};
+    batch.link();
+    var writer = try parquet.writeToBuffer(testing.allocator, &Batch.columns);
+    defer writer.deinit();
+    std.mem.swap(ArrowArray, &batch.arrays[0], &batch.arrays[2]);
+    std.mem.swap(ArrowSchema, &batch.schemas[0], &batch.schemas[2]);
+    try testing.expectError(error.TypeMismatch, batch.write(&writer));
+    std.mem.swap(ArrowArray, &batch.arrays[0], &batch.arrays[2]);
+    std.mem.swap(ArrowSchema, &batch.schemas[0], &batch.schemas[2]);
+    try batch.write(&writer);
+}
+
+test "lists of fixed-length elements are written with their imported schema" {
+    // Two rows of one element each: 32 bytes hold the elements of every width.
+    var data: [32]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @intCast(i % 16);
+    var decimals = [_]i128{ 12345678901234567890, -7 };
+    var offsets = [_]i32{ 0, 1, 2 };
+    for ([_]struct { [*:0]const u8, *anyopaque, []const u8, []const u8 }{
+        .{ "w:16", &data, data[0..16], data[16..] },
+        .{ "e", &data, data[0..2], data[2..4] },
+        .{ "d:20,2", &decimals, &.{ 0, 0xab, 0x54, 0xa9, 0x8c, 0xeb, 0x1f, 0x0a, 0xd2 }, &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf9 } },
+    }) |case| {
+        const fmt, const values, const first, const second = case;
+        var element_buffers = [_]?*anyopaque{ null, values };
+        var elements = array(2, &element_buffers, &.{});
+        var children = [_]*ArrowArray{&elements};
+        var buffers = [_]?*anyopaque{ null, &offsets };
+        var element_schema = schemaOf(fmt, "element", &.{});
+        var schemas = [_]*ArrowSchema{&element_schema};
+        var schema = schemaOf("+l", "l", &schemas);
+        var roots = [_]*ArrowSchema{&schema};
+        const root = schemaOf("+s", "", &roots);
+        const defs = try parquet.importSchemaFromArrow(testing.allocator, &root);
+        defer parquet.freeImportedColumnDefs(testing.allocator, defs);
+
+        var writer = try parquet.writeToBuffer(testing.allocator, defs);
+        defer writer.deinit();
+        try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array(2, &buffers, &children)}, &.{schema});
+        try writer.close();
+        const bytes = try writer.toOwnedSlice();
+        defer testing.allocator.free(bytes);
+        var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+        defer reader.deinit();
+        const rows = try reader.readAllRows(0);
+        defer {
+            for (rows) |row| row.deinit();
+            testing.allocator.free(rows);
+        }
+        for (rows, [_][]const u8{ first, second }) |row, want| {
+            try testing.expectEqualSlices(u8, want, row.values[0].list_val[0].asBytes().?);
+        }
+    }
+}
+
+test "only the elements that a list addresses are read" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const int: SchemaNode = .{ .int32 = .{} };
+    const list: SchemaNode = .{ .list = &int };
+    const optional: SchemaNode = .{ .optional = &list };
+    const flat: ColumnDef = .{ .name = "l", .type_ = .int32, .optional = true, .is_list = true };
+    const node = ColumnDef.fromNode("l", &optional);
+
+    // Values that fit INT32 lie between ones that do not.
+    const big = 1 << 100;
+    var decimals = [_]i128{ big, 5, 6, big, 7, big };
+    var decimal_buffers = [_]?*anyopaque{ null, &decimals };
+    var elements = array(decimals.len, &decimal_buffers, &.{});
+    var children = [_]*ArrowArray{&elements};
+    var element_schema = schemaOf("d:9,0", "element", &.{});
+    var schemas = [_]*ArrowSchema{&element_schema};
+    const schema = schemaOf("+l", "l", &schemas);
+    // The lists [big], [5, 6], null over big, [7] and [big]; the slice holds the middle three.
+    var offsets = [_]i32{ 0, 1, 3, 4, 5, 6 };
+    var valid: u8 = 0b11011;
+    var buffers = [_]?*anyopaque{ &valid, &offsets };
+    var lists = array(3, &buffers, &children);
+    lists.offset = 1;
+    for ([_]ColumnDef{ flat, node }) |def| try testing.expectEqualStrings("[5,6,]null,[7,]", try written(a, def, lists, schema));
+    lists.length = 4;
+    for ([_]ColumnDef{ flat, node }) |def| try testing.expectError(error.IntegerOverflow, written(a, def, lists, schema));
+
+    // Elements that no list addresses need no buffers, and neither does an array without rows.
+    var no_buffers = [_]?*anyopaque{ null, null };
+    elements = array(3, &no_buffers, &.{});
+    var element_int = schemaOf("i", "element", &.{});
+    schemas[0] = &element_int;
+    var empty_offsets = [_]i32{ 3, 3, 3 };
+    buffers = .{ null, &empty_offsets };
+    lists = array(2, &buffers, &children);
+    for ([_]ColumnDef{ flat, node }) |def| {
+        try testing.expectEqualStrings("[][]", try written(a, def, lists, schema));
+        try testing.expectEqualStrings("", try written(a, def, array(0, &no_buffers, &children), schema));
+        // The same elements in use.
+        empty_offsets = .{ 0, 1, 3 };
+        try testing.expectError(error.TypeMismatch, written(a, def, lists, schema));
+        empty_offsets = .{ 3, 3, 3 };
+    }
+}
+
+test "an array of the null type is refused in every place" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const int: SchemaNode = .{ .int32 = .{} };
+    const nullable: SchemaNode = .{ .optional = &int };
+    const list: SchemaNode = .{ .list = &nullable };
+    const node: SchemaNode = .{ .struct_ = .{ .fields = &.{.{ .name = "a", .node = &list }} } };
+    var nulls = array(2, &.{}, &.{});
+    var null_schema = schemaOf("n", "a", &.{});
+    var children = [_]*ArrowArray{&nulls};
+    var schemas = [_]*ArrowSchema{&null_schema};
+    var no_validity = [_]?*anyopaque{null};
+    try testing.expectError(error.TypeMismatch, written(arena.allocator(), ColumnDef.fromNode("s", &node), array(2, &no_validity, &children), schemaOf("+s", "s", &schemas)));
+    try testing.expectError(error.TypeMismatch, written(arena.allocator(), .{ .name = "a", .type_ = .int32, .optional = true }, nulls, null_schema));
+}
+
+test "a map array has no null key" {
+    const columns = [_]ColumnDef{.{ .name = "m", .type_ = .int32, .is_map = true, .map_value_type = .boolean }};
+    var keys = [_]i32{ 1, 2 };
+    var values: u8 = 0b10;
+    var key_valid: u8 = 0b01;
+    var offsets = [_]i32{ 0, 2 };
+    var key_buffers = [_]?*anyopaque{ &key_valid, &keys };
+    var value_buffers = [_]?*anyopaque{ null, &values };
+    var key_array = array(2, &key_buffers, &.{});
+    var value_array = array(2, &value_buffers, &.{});
+    var entry_children = [_]*ArrowArray{ &key_array, &value_array };
+    var entry_buffers = [_]?*anyopaque{null};
+    var entries = array(2, &entry_buffers, &entry_children);
+    var children = [_]*ArrowArray{&entries};
+    var buffers = [_]?*anyopaque{ null, &offsets };
+    var key_schema = schemaOf("i", "key", &.{});
+    var value_schema = schemaOf("b", "value", &.{});
+    var entry_schemas = [_]*ArrowSchema{ &key_schema, &value_schema };
+    var entries_schema = schemaOf("+s", "entries", &entry_schemas);
+    var schema_children = [_]*ArrowSchema{&entries_schema};
+    const map = array(1, &buffers, &children);
+    const schema = schemaOf("+m", "m", &schema_children);
+
+    var writer = try parquet.writeToBuffer(testing.allocator, &columns);
+    defer writer.deinit();
+    try testing.expectError(error.NullInRequiredColumn, parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{map}, &.{schema}));
+    key_valid = 0b11;
+    try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{map}, &.{schema});
+    try writer.close();
+    const bytes = try writer.toOwnedSlice();
+    defer testing.allocator.free(bytes);
+    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+    defer reader.deinit();
+    const rows = try reader.readAllRows(0);
+    defer {
+        for (rows) |row| row.deinit();
+        testing.allocator.free(rows);
+    }
+    const got = rows[0].values[0].map_val;
+    try testing.expectEqual(2, got.len);
+    try testing.expect(!got[0].value.bool_val);
+    try testing.expect(got[1].value.bool_val);
+}
+
+test "the C writer takes a corrected batch" {
+    var batch: Batch = .{};
+    batch.link();
+    var children = [_]*ArrowArray{ &batch.arrays[0], &batch.arrays[1], &batch.arrays[2] };
+    var schema_children = [_]*ArrowSchema{ &batch.schemas[0], &batch.schemas[1], &batch.schemas[2] };
+    var buffers = [_]?*anyopaque{null};
+    const root = array(2, &buffers, &children);
+    const schema = schemaOf("+s", "", &schema_children);
+
+    var handle: ?*anyopaque = null;
+    try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_open_memory(&handle));
+    defer c_writer.zp_writer_free(handle);
+    try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_set_schema(handle, &schema));
+    var none = array(2, &buffers, &.{});
+    none.children = null;
+    const no_schema = schemaOf("+s", "", &.{});
+    try testing.expectEqual(err.ZP_ERROR_INVALID_ARGUMENT, c_writer.zp_writer_write_row_group(handle, &none, &no_schema));
+    batch.valid = 0b01;
+    try testing.expect(c_writer.zp_writer_write_row_group(handle, &root, &schema) != err.ZP_OK);
+    batch.valid = 0b11;
+    try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_write_row_group(handle, &root, &schema));
+    try testing.expectEqual(err.ZP_OK, c_writer.zp_writer_close(handle));
+}

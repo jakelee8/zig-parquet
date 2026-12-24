@@ -619,6 +619,8 @@ pub const Writer = struct {
     /// Finalize the file: write footer and close the target.
     pub fn close(self: *Self) WriterError!void {
         if (self.state == .closed) return error.InvalidState;
+        // Before the check for missing columns, of which a refused write is the cause.
+        if (self.target_writer.failure != null) return error.WriteError;
 
         try self.checkPageIndexUnchanged();
         // Callers set `schema_name` after init.
@@ -806,6 +808,17 @@ pub const Writer = struct {
         if (self.num_rows) |existing| if (existing != rows) return error.RowCountMismatch;
         try self.checkPageIndexUnchanged();
         return rows;
+    }
+
+    /// Takes every written column out of the file, whose bytes stay as unused ones, so that
+    /// the columns can be written again.
+    pub fn discardColumns(self: *Self) void {
+        for (self.slots) |*slot| {
+            if (slot.*) |*chunk| chunk.deinit(self.allocator);
+            slot.* = null;
+        }
+        self.num_rows = null;
+        self.page_index_on = null;
     }
 
     /// Makes the written chunks of `leaves` part of the file.
