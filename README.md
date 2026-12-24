@@ -481,10 +481,10 @@ Pure Zig, all five compression codecs, no C compiler required. Measured with `Re
 
 | Target | Size |
 |--------|------|
-| Static library (macOS arm64) | 1,296 KB |
-| WASM (brotli-compressed) | 203 KB |
+| Static library (macOS arm64) | 1,248 KB |
+| WASM (brotli-compressed) | 204 KB |
 
-The 1,296 KB figure includes all five Zig codecs. Per-codec cost on top of a 1,010 KB codec-less baseline ranges from 3 KB for lz4 to 170 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown.
+The 1,248 KB figure includes all five Zig codecs. Per-codec cost on top of a 946 KB codec-less baseline ranges from 4 KB for lz4 to 166 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown and the commands that give these sizes.
 
 ## Spec Coverage
 
