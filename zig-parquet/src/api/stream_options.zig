@@ -37,10 +37,10 @@ pub const StreamOptions = extern struct {
     /// Row groups decoded ahead of the batches; needs `threads` of 2 or more.
     read_ahead: c_int,
     /// Largest decompressed page accepted, in bytes; 0: the default (128 MiB). Larger pages
-    /// return ZP_ERROR_INVALID_DATA (AllocationLimitExceeded).
+    /// return ZP_ERROR_OUT_OF_MEMORY (AllocationLimitExceeded).
     max_page_size: i64,
     /// Largest decoded data held for one column, in bytes; 0: the default (4 GiB, or 1 GiB on
-    /// 32-bit targets). More returns ZP_ERROR_INVALID_DATA (AllocationLimitExceeded).
+    /// 32-bit targets). More returns ZP_ERROR_OUT_OF_MEMORY (AllocationLimitExceeded).
     max_decoded_size: i64,
 };
 

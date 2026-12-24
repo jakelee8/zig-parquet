@@ -64,9 +64,9 @@ export declare const ZP_TYPE_GEOGRAPHY = 32;
 export declare const ZP_CODEC_UNCOMPRESSED = 0;
 export declare const ZP_CODEC_SNAPPY = 1;
 export declare const ZP_CODEC_GZIP = 2;
-export declare const ZP_CODEC_LZ4_RAW = 4;
-export declare const ZP_CODEC_BROTLI = 6;
-export declare const ZP_CODEC_ZSTD = 7;
+export declare const ZP_CODEC_BROTLI = 4;
+export declare const ZP_CODEC_ZSTD = 6;
+export declare const ZP_CODEC_LZ4_RAW = 7;
 
 // ---------------------------------------------------------------------------
 // Module exports

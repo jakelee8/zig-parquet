@@ -86,7 +86,7 @@ pub export fn zp_writer_set_schema(
     const s = schema orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     handle.err_ctx.setOk();
 
-    if (handle.transport_failed) {
+    if (handle.outputRefused()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
         return handle.err_ctx.code;
     }
@@ -141,10 +141,8 @@ pub export fn zp_writer_set_column_codec(
     return ZP_OK;
 }
 
-/// Set the target row group size in bytes (advisory).
-///
-/// Must be called before writing any data.
-/// The library may write slightly larger row groups.
+/// Accepted for compatibility and without effect: each `zp_writer_write_row_group`
+/// writes one row group, and a writer takes one.
 pub export fn zp_writer_set_row_group_size(
     handle_ptr: ?*anyopaque,
     size_bytes: i64,
@@ -157,10 +155,6 @@ pub export fn zp_writer_set_row_group_size(
         return handle.err_ctx.code;
     }
 
-    handle.row_group_size = safe.castTo(usize, size_bytes) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "row group size out of range");
-        return handle.err_ctx.code;
-    };
     return ZP_OK;
 }
 
@@ -169,6 +163,7 @@ pub export fn zp_writer_set_row_group_size(
 /// The `batch` ArrowArray must be a struct array whose children are the
 /// column arrays, one for each column. `schema` describes the batch
 /// structure and must match the schema set via `zp_writer_set_schema`.
+/// See `arrow_batch.writeRowGroupFromBatch`.
 ///
 /// This is all-or-nothing: after a data error the file holds nothing of
 /// the batch, and the call can be repeated. Transport errors may leave the
@@ -183,75 +178,19 @@ pub export fn zp_writer_write_row_group(
     const s = schema orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     handle.err_ctx.setOk();
 
-    if (handle.transport_failed) {
+    if (handle.outputRefused()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
         return handle.err_ctx.code;
     }
 
-    const w = handle.writer orelse {
+    const w = handle.writer() orelse {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "schema not set");
         return handle.err_ctx.code;
     };
 
-    // Extract child arrays and schemas from the struct batch
-    const nc = safe.castTo(usize, b.n_children) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "invalid n_children");
-        return handle.err_ctx.code;
-    };
-    const snc = safe.castTo(usize, s.n_children) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "invalid schema n_children");
-        return handle.err_ctx.code;
-    };
-    if (nc != snc) {
-        handle.err_ctx.setErrorFmt(err.ZP_ERROR_INVALID_ARGUMENT, "array children ({d}) != schema children ({d})", .{ nc, snc });
-        return handle.err_ctx.code;
-    }
-
-    const arr_children: [*]*ArrowArray = b.children orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "null array children pointer");
-        return handle.err_ctx.code;
-    };
-    const sch_children: [*]*ArrowSchema = s.children orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "null schema children pointer");
-        return handle.err_ctx.code;
-    };
-
-    // Build slices of the dereferenced children
-    const arrays = handle.allocator.alloc(ArrowArray, nc) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_OUT_OF_MEMORY, "OutOfMemory");
-        return handle.err_ctx.code;
-    };
-    defer handle.allocator.free(arrays);
-
-    const schemas = handle.allocator.alloc(ArrowSchema, nc) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_OUT_OF_MEMORY, "OutOfMemory");
-        return handle.err_ctx.code;
-    };
-    defer handle.allocator.free(schemas);
-
-    // A struct's offset and length apply to its children.
-    for (0..nc) |i| {
-        arrays[i] = arr_children[i].*;
-        arrays[i].offset = std.math.add(i64, arrays[i].offset, b.offset) catch {
-            handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "invalid offset");
-            return handle.err_ctx.code;
-        };
-        // A struct's children must hold the entries its offset and length address.
-        const needed = std.math.add(i64, b.offset, b.length) catch std.math.maxInt(i64);
-        if (arr_children[i].length < needed) {
-            handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "a column is shorter than the batch");
-            return handle.err_ctx.code;
-        }
-        arrays[i].length = b.length;
-        schemas[i] = sch_children[i].*;
-    }
-
-    arrow_batch.writeRowGroupFromArrow(w, handle.allocator, arrays, schemas) catch |e| {
+    arrow_batch.writeRowGroupFromBatch(w, handle.allocator, b, s) catch |e| {
         const code = err.mapError(e);
-        handle.err_ctx.setErrorFmt(code, "writeRowGroupFromArrow failed: {s}", .{err.errorMessage(e)});
-        if (code == err.ZP_ERROR_IO) {
-            handle.transport_failed = true;
-        }
+        handle.err_ctx.setErrorFmt(code, "writing the row group failed: {s}", .{err.errorMessage(e)});
         return handle.err_ctx.code;
     };
     return ZP_OK;
@@ -306,7 +245,7 @@ pub export fn zp_writer_close(handle_ptr: ?*anyopaque) callconv(.c) c_int {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     handle.err_ctx.setOk();
 
-    if (handle.transport_failed) {
+    if (handle.outputRefused()) {
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_STATE, "handle invalidated by transport error");
         return handle.err_ctx.code;
     }
