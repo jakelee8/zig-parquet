@@ -1,12 +1,14 @@
 //! Brotli compression/decompression for Parquet (pure Zig)
 //!
 //! Implements RFC 7932 Brotli compressed data format.
-//! The compressor stores the data uncompressed, which every decoder reads; the decompressor
-//! handles all features.
+//! The decompressor handles all features. The compressor is in `brotli_encoder.zig`.
 //! Reference: https://www.rfc-editor.org/rfc/rfc7932
 
 const std = @import("std");
 const test_util = @import("../test_util.zig");
+const BitWriter = @import("huffman.zig").BitWriter; // the tests write streams with it
+
+pub const compress = @import("brotli_encoder.zig").compress;
 
 pub const Error = error{
     CompressionError,
@@ -15,47 +17,6 @@ pub const Error = error{
     InvalidSize,
 };
 
-
-// =========================================================================
-// Bit Writer (for encoder) — LSB-first
-// =========================================================================
-
-const BitWriter = struct {
-    buf: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    container: u64 = 0,
-    bit_pos: u6 = 0,
-
-    fn writeBits(self: *BitWriter, bits: u32, nbits: u5) !void {
-        if (nbits == 0) return;
-
-        self.container |= @as(u64, @intCast(bits)) << @intCast(self.bit_pos);
-        self.bit_pos += nbits;
-
-        while (self.bit_pos >= 8) {
-            const byte: u8 = @truncate(self.container);
-            try self.buf.append(self.allocator, byte);
-            self.container >>= 8;
-            self.bit_pos -= 8;
-        }
-    }
-
-    fn byteAlign(self: *BitWriter) !void {
-        if (self.bit_pos > 0) {
-            const pad: u5 = @intCast(@as(u6, 8) - self.bit_pos);
-            try self.writeBits(0, pad);
-        }
-    }
-
-    fn flush(self: *BitWriter) !void {
-        if (self.bit_pos > 0) {
-            const byte: u8 = @truncate(self.container);
-            try self.buf.append(self.allocator, byte);
-            self.container = 0;
-            self.bit_pos = 0;
-        }
-    }
-};
 
 // =========================================================================
 // Bit Reader (for decoder) — LSB-first
@@ -604,10 +565,10 @@ const CmdLutElement = struct {
     copy_len_offset: u16,
 };
 
-const kInsertLengthExtraBits = [24]u8{ 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24 };
-const kCopyLengthExtraBits = [24]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24 };
+pub const kInsertLengthExtraBits = [24]u8{ 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24 };
+pub const kCopyLengthExtraBits = [24]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24 };
 
-const kInsertLengthOffsets = blk: {
+pub const kInsertLengthOffsets = blk: {
     var offsets: [24]u16 = undefined;
     offsets[0] = 0;
     for (1..24) |i| {
@@ -616,7 +577,7 @@ const kInsertLengthOffsets = blk: {
     break :blk offsets;
 };
 
-const kCopyLengthOffsets = blk: {
+pub const kCopyLengthOffsets = blk: {
     var offsets: [24]u16 = undefined;
     offsets[0] = 2;
     for (1..24) |i| {
@@ -625,9 +586,9 @@ const kCopyLengthOffsets = blk: {
     break :blk offsets;
 };
 
-const kCellPos = [11]u8{ 0, 1, 0, 1, 8, 9, 2, 16, 10, 17, 18 };
+pub const kCellPos = [11]u8{ 0, 1, 0, 1, 8, 9, 2, 16, 10, 17, 18 };
 
-const kCmdLut: [704]CmdLutElement = blk: {
+pub const kCmdLut: [704]CmdLutElement = blk: {
     var lut: [704]CmdLutElement = undefined;
     for (0..704) |symbol| {
         const cell_idx = symbol >> 6;
@@ -982,7 +943,7 @@ fn inverseMoveToFront(context_map: []u8) void {
 // Huffman Code Reading
 // =========================================================================
 
-const kCodeLengthCodeOrder = [18]u8{ 1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+pub const kCodeLengthCodeOrder = [18]u8{ 1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
 
 fn readHuffmanCode(allocator: std.mem.Allocator, reader: *BitReader, alphabet_size: u16) Error!HuffmanTable {
     const simple = try reader.readBits(2);
@@ -1645,89 +1606,6 @@ fn readMetaBlockLength(reader: *BitReader) Error!MetaBlockLength {
 
     // The caller reads ISUNCOMPRESSED, which only a meta-block with ISLAST=0 has.
     return .{ .len = mlen, .is_metadata = false };
-}
-
-// =========================================================================
-// Encoder
-// =========================================================================
-
-/// Writes valid brotli that stores `data` uncompressed.
-/// TODO: compress: write literal, command and distance prefix codes and LZ77 matches.
-pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
-
-    var writer = BitWriter{ .buf = &buf, .allocator = allocator };
-
-    // Write window bits: bit 0 → WBITS=16
-    try writer.writeBits(0, 1);
-
-    if (data.len == 0) {
-        // ISLAST=1, ISEMPTY=1
-        try writer.writeBits(1, 1);
-        try writer.writeBits(1, 1);
-        try writer.flush();
-        return buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
-    }
-
-    // Emit data as uncompressed meta-blocks (max 65536 bytes each)
-    var pos: usize = 0;
-    while (pos < data.len) {
-        const remaining = data.len - pos;
-        const block_len = @min(remaining, 65536);
-        const block = data[pos..][0..block_len];
-        const is_final = (pos + block_len == data.len);
-
-        try emitUncompressedMetaBlock(&writer, block, is_final);
-
-        pos += block_len;
-    }
-
-    try writer.flush();
-    return buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
-}
-
-fn emitUncompressedMetaBlock(writer: *BitWriter, block: []const u8, is_last: bool) Error!void {
-    // Can't emit is_last + uncompressed directly (ISUNCOMPRESSED only for ISLAST=0)
-    // So emit as ISLAST=0 uncompressed, then add empty ISLAST=1 if needed
-    try writer.writeBits(0, 1); // ISLAST=0
-    try writeMetaBlockLength(writer, block.len);
-    try writer.writeBits(1, 1); // ISUNCOMPRESSED=1
-    try writer.byteAlign();
-    for (block) |byte| {
-        try writer.writeBits(byte, 8);
-    }
-    if (is_last) {
-        try writer.writeBits(1, 1); // ISLAST=1
-        try writer.writeBits(1, 1); // ISEMPTY=1
-        try writer.byteAlign();
-    }
-}
-
-fn writeMetaBlockLength(writer: *BitWriter, len: usize) !void {
-    const mlen = len - 1;
-    // Determine number of nibbles needed
-    if (mlen < 1 << 16) {
-        try writer.writeBits(0, 2); // MNIBBLES=4
-        for (0..4) |i| {
-            const nibble: u32 = @intCast((mlen >> @intCast(i * 4)) & 0xf);
-            try writer.writeBits(nibble, 4);
-        }
-    } else if (mlen < 1 << 20) {
-        try writer.writeBits(1, 2); // MNIBBLES=5
-        for (0..5) |i| {
-            const nibble: u32 = @intCast((mlen >> @intCast(i * 4)) & 0xf);
-            try writer.writeBits(nibble, 4);
-        }
-    } else if (mlen < 1 << 24) {
-        try writer.writeBits(2, 2); // MNIBBLES=6
-        for (0..6) |i| {
-            const nibble: u32 = @intCast((mlen >> @intCast(i * 4)) & 0xf);
-            try writer.writeBits(nibble, 4);
-        }
-    } else {
-        return error.CompressionError;
-    }
 }
 
 // =========================================================================

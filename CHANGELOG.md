@@ -83,7 +83,7 @@ All notable changes to this project will be documented in this file.
 - A nested schema with 128 or more definition levels, as 64 maps in each other give, panicked on write, and so did reading such a file.
 - `DynamicWriter.setPathProperties` ignored the compression of a flat column.
 - Arrow uint32 columns could not be written with a schema from `importSchemaFromArrow`, and uint64 values above 2^63 - 1 returned an error, also for unsigned columns. Columns that are not unsigned take the values as numbers, and one out of range is an error. Nested integers lost their width and sign.
-- The documents claimed compression ratios for the Zig brotli encoder, which stores data uncompressed. Two encoders that were never used and wrote invalid data are removed.
+- The Zig brotli encoder, the default for `.brotli`, stored the data uncompressed, while the documents claimed compression ratios for it. It compresses now. Two encoders that were never used and wrote invalid data are removed.
 - Closing a WASM reader or writer opened on callbacks leaked their context.
 - `TimestampInt96.fromMicros`, `fromMillis` and `fromSeconds` saturate; large values overflowed.
 - Reading files with thousands of columns, `pqi stats` and `pqi column` looked up each column by walking the whole schema.

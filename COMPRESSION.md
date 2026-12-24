@@ -10,27 +10,27 @@ zig-parquet supports all major Parquet compression codecs. Codecs are individual
 | gzip | Pure Zig | zlib 1.3.1 | Zig: level-9 deflate compressor + stdlib decompressor |
 | snappy | Pure Zig | snappy 1.2.2 (C++) | Full Snappy block format |
 | lz4 | Pure Zig | lz4 1.10.0 | Full LZ4 raw block format |
-| brotli | Pure Zig | brotli 1.2.0 | Zig: stores data uncompressed, full RFC 7932 decompressor; C: quality 11 |
+| brotli | Pure Zig | brotli 1.2.0 | Zig: LZ77 compressor + full RFC 7932 decompressor; C: quality 11 |
 
 ## Build Sizes
 
-Sizes of the `ReleaseSmall` builds with Zig 0.17.1 on 2026-12-23. 1 KB is 1,024 bytes. The static library (`libparquet.a`) is for macOS arm64: `zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSmall -Dcodecs=<spec>`, cross-compiled on x86_64 Linux.
+Sizes of the `ReleaseSmall` builds with Zig 0.17.1 on 2026-12-24. 1 KB is 1,024 bytes. The static library (`libparquet.a`) is for macOS arm64: `zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSmall -Dcodecs=<spec>`, cross-compiled on x86_64 Linux.
 
 | `-Dcodecs=` | ReleaseSmall | Delta vs none | C/C++ required |
 |-------------|-------------|---------------|----------------|
-| `none` | 946 KB | -- | No |
-| `lz4` | 950 KB | +4 KB | No |
-| `snappy` | 951 KB | +5 KB | No |
-| `gzip` | 994 KB | +48 KB | No |
-| `zstd` | 1,026 KB | +80 KB | No |
-| `brotli` | 1,112 KB | +166 KB | No |
-| `zig-only` | 1,248 KB | +302 KB | No |
-| `c-snappy` | 993 KB | +47 KB | C++ |
-| `c-lz4` | 1,011 KB | +65 KB | C |
-| `c-gzip` | 1,013 KB | +67 KB | C |
-| `c-zstd` | 1,435 KB | +489 KB | C |
-| `c-brotli` | 1,748 KB | +802 KB | C |
-| `all` (default) | 2,710 KB | +1,764 KB | C, C++ |
+| `none` | 986 KB | -- | No |
+| `lz4` | 989 KB | +3 KB | No |
+| `snappy` | 991 KB | +5 KB | No |
+| `gzip` | 1,038 KB | +52 KB | No |
+| `zstd` | 1,067 KB | +81 KB | No |
+| `brotli` | 1,193 KB | +207 KB | No |
+| `zig-only` | 1,316 KB | +330 KB | No |
+| `c-snappy` | 1,033 KB | +47 KB | C++ |
+| `c-lz4` | 1,051 KB | +65 KB | C |
+| `c-gzip` | 1,053 KB | +67 KB | C |
+| `c-zstd` | 1,475 KB | +489 KB | C |
+| `c-brotli` | 1,788 KB | +802 KB | C |
+| `all` (default) | 2,778 KB | +1,792 KB | C, C++ |
 
 ### WASM (wasm32-wasi, ReleaseSmall)
 
@@ -38,21 +38,21 @@ The module is `zig-out/bin/parquet_wasi.wasm` of `zig build -Dwasm_wasi -Doptimi
 
 | `-Dcodecs=` | Raw `.wasm` | Brotli compressed | Delta vs none (brotli) |
 |-------------|------------|-------------------|---------------|
-| `none` | 547 KB | 124 KB | -- |
-| `lz4` | 549 KB | 125 KB | +1 KB |
-| `snappy` | 551 KB | 126 KB | +2 KB |
-| `gzip` | 580 KB | 135 KB | +11 KB |
-| `zstd` | 632 KB | 149 KB | +25 KB |
-| `brotli` | 708 KB | 168 KB | +44 KB |
-| `zig-only` | 829 KB | 204 KB | +80 KB |
-| `c-snappy` | 582 KB | 137 KB | +13 KB |
-| `c-lz4` | 585 KB | 133 KB | +9 KB |
-| `c-gzip` | 593 KB | 141 KB | +17 KB |
-| `c-zstd` | 938 KB | 202 KB | +78 KB |
-| `c-brotli` | 1,255 KB | 331 KB | +207 KB |
-| `all` (default) | 1,289 KB | 301 KB | +177 KB |
+| `none` | 576 KB | 132 KB | -- |
+| `lz4` | 578 KB | 133 KB | +1 KB |
+| `snappy` | 581 KB | 134 KB | +2 KB |
+| `gzip` | 611 KB | 143 KB | +11 KB |
+| `zstd` | 661 KB | 157 KB | +25 KB |
+| `brotli` | 763 KB | 180 KB | +48 KB |
+| `zig-only` | 878 KB | 213 KB | +81 KB |
+| `c-snappy` | 612 KB | 145 KB | +13 KB |
+| `c-lz4` | 615 KB | 142 KB | +10 KB |
+| `c-gzip` | 623 KB | 150 KB | +18 KB |
+| `c-zstd` | 968 KB | 210 KB | +78 KB |
+| `c-brotli` | 1,285 KB | 345 KB | +213 KB |
+| `all` (default) | 1,339 KB | 311 KB | +179 KB |
 
-The `wasm32-freestanding` target disables all codecs: `zig build -Dwasm_freestanding -Doptimize=ReleaseSmall` produces a 548 KB `parquet_freestanding.wasm`, 124 KB brotli-compressed.
+The `wasm32-freestanding` target disables all codecs: `zig build -Dwasm_freestanding -Doptimize=ReleaseSmall` produces a 578 KB `parquet_freestanding.wasm`, 132 KB brotli-compressed.
 
 ## Build Options
 
@@ -173,11 +173,14 @@ Cross-implementation tests validate interoperability between C libLZ4 and the Zi
 
 Pure Zig implementation of Brotli (RFC 7932) with no C dependencies.
 
-**Compressor** -- stores the data uncompressed:
-- Meta-blocks of up to 64KB with ISUNCOMPRESSED set, which every decoder reads
-- The output is a few bytes larger than the input
+**Compressor** (`brotli_encoder.zig`):
+- LZ77 matching with hash chains of up to 16 candidates, and a search one byte later for a better match; it searches fewer positions in a long stretch without a match
+- Reuse of the last four distances
+- Prefix codes for literals, commands and distances, built for each meta-block of 256KB
+- Window of 64KB to 1MB, chosen by the size of the data
+- A meta-block that would not get smaller is stored uncompressed, which adds a few bytes per meta-block
 
-For smaller files, use the C backend (`-Dcodecs=c-brotli`), which compresses at quality 11, or another codec. `ROADMAP.md` lists a compressing encoder.
+It uses no static dictionary, no context modeling and no block types. The C backend (`-Dcodecs=c-brotli`) uses all of them at quality 11: it makes smaller files and takes much more time.
 
 **Decompressor** -- full RFC 7932 decoder handling all Brotli features:
 - All block types (uncompressed, compressed, metadata)
