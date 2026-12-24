@@ -167,11 +167,12 @@ pub export fn zp_writer_set_row_group_size(
 /// Write a row group from Arrow arrays.
 ///
 /// The `batch` ArrowArray must be a struct array whose children are the
-/// column arrays. `schema` describes the batch structure and must match
-/// the schema set via `zp_writer_set_schema`.
+/// column arrays, one for each column. `schema` describes the batch
+/// structure and must match the schema set via `zp_writer_set_schema`.
 ///
-/// This is all-or-nothing: data errors are detected before writing;
-/// transport errors may leave the output stream corrupted.
+/// This is all-or-nothing: after a data error the file holds nothing of
+/// the batch, and the call can be repeated. Transport errors may leave the
+/// output stream corrupted.
 pub export fn zp_writer_write_row_group(
     handle_ptr: ?*anyopaque,
     batch: ?*const ArrowArray,
@@ -207,9 +208,6 @@ pub export fn zp_writer_write_row_group(
     }
 
     const arr_children: [*]*ArrowArray = b.children orelse {
-        if (nc == 0) {
-            return ZP_OK;
-        }
         handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "null array children pointer");
         return handle.err_ctx.code;
     };

@@ -16,6 +16,8 @@ All notable changes to this project will be documented in this file.
 - `DynamicWriter.setKvMetadata` after `close` returns `error.InvalidState`, and so do the row calls before `begin` and after `close`.
 - `writeColumn` and the other column writes of the typed `Writer` return `error.TypeMismatch` for a column of another shape, such as `writeColumn` on a list or map column.
 - `writeNestedColumn` returns `error.TypeMismatch` for a value of another kind than the schema's, such as an integer for a list. Before, it wrote an empty list.
+- Nested columns refuse a null list, map or struct where the schema has no optional node: `DynamicWriter.addRow` returns `error.InvalidData`, `writeNestedColumn` and Arrow batches `error.TypeMismatch`. Before, a null list or map was written as empty, and a null struct as a struct of nulls. This includes a nested column and a struct field that are not set; make them optional or set them.
+- `writeRowGroupFromArrow` and `zp_writer_write_row_group` need one array for each column of the writer, with a child for each struct field, and no column that is already written. Before, a batch with fewer columns was accepted, and the file could not be finished.
 - A fixed-length column or leaf needs a length from 1 to 2147483647, and a nested schema is at most 64 levels deep and has a field in every struct: `Writer.initWithTarget` returns `error.InvalidSchema`, `DynamicWriter.addColumn` and `addColumnNested` return `error.InvalidArgument`. So do a struct column without fields and a map column without a value type in the typed `Writer`. `DynamicWriter.setBytes` returns `error.InvalidArgument` for more than 2147483647 bytes.
 - Pages are filtered only by bounds in files that declare `column_orders`. Files written by 0.3.0 do not, so `readRowsFiltered` reads all their pages.
 - Statistics of string columns and unsigned columns no longer set the deprecated `min` and `max` fields, only `min_value` and `max_value`.
@@ -36,6 +38,10 @@ All notable changes to this project will be documented in this file.
 - `pqi stats` and `pqi page-index` print unsigned values as unsigned.
 - A nested column with an optional node directly inside another one was written with more levels than its schema has, so that `[7, null]` read back as `[null, null]`.
 - A column write of the typed `Writer` that failed could be followed by one that succeeded and left wrong data: a retried column read back values of the failed write, and a column refused for its row count could not be written again. Every operation of both writers now takes effect whole or not at all, and can be repeated. After a write that the output refused, every later write returns `error.WriteError`.
+- `writeRowGroupFromArrow` and `zp_writer_write_row_group` write the batch whole or not at all. Before, a batch with an error in a later column kept the earlier ones, and the corrected batch was refused with `ColumnAlreadyWritten`.
+- Arrow batches with nested columns return `error.OutOfMemory` and `error.IntegerOverflow` for these causes; both were `error.TypeMismatch`.
+- In Arrow batches, a value under a null struct that is out of range no longer fails the write, and a null map key is refused; the bytes under it were written as the key.
+- `Writer.close` after a write that the output refused returns `error.WriteError`, not `error.ColumnNotWritten`.
 - An allocation failure could leave the `geo` metadata or the properties of a column path out of the file without an error.
 - A nested struct without fields was written to a file that could not be read; it is refused.
 - A nested schema with 128 or more definition levels, as 64 maps in each other give, panicked on write, and so did reading such a file.

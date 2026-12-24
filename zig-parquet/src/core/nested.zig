@@ -151,7 +151,8 @@ pub const SplitColumn = struct {
 
         /// Appends the entries of `value` to the leaves under `node`, and moves `next` past
         /// them. `def` is the definition level of an entry at this node, `rep` the repetition
-        /// level of the first entry, and `repeated` the number of repeated ancestors.
+        /// level of the first entry, and `repeated` the number of repeated ancestors. Only an
+        /// optional node takes a null.
         fn split(self: *Row, node: *const SchemaNode, value: Value, def: u32, rep: u32, repeated: u32) StageError!void {
             switch (node.*) {
                 .optional => |child| {
@@ -161,11 +162,7 @@ pub const SplitColumn = struct {
                     try self.split(child, value, def + @intFromBool(child.* != .optional), rep, repeated);
                 },
                 .list => |element| {
-                    const items: []const Value = switch (value) {
-                        .list_val => |items| items,
-                        .null_val => &.{},
-                        else => return error.TypeMismatch,
-                    };
+                    const items = if (value == .list_val) value.list_val else return error.TypeMismatch;
                     if (items.len == 0) return self.splitNull(element, def, rep);
                     const first = self.next;
                     for (items, 0..) |item, i| {
@@ -174,11 +171,7 @@ pub const SplitColumn = struct {
                     }
                 },
                 .map => |m| {
-                    const entries: []const Value.MapEntryValue = switch (value) {
-                        .map_val => |entries| entries,
-                        .null_val => &.{},
-                        else => return error.TypeMismatch,
-                    };
+                    const entries = if (value == .map_val) value.map_val else return error.TypeMismatch;
                     if (entries.len == 0) {
                         try self.splitNull(m.key, def, rep);
                         return self.splitNull(m.value, def, rep);
@@ -195,11 +188,7 @@ pub const SplitColumn = struct {
                     }
                 },
                 .struct_ => |s| {
-                    const fields: []const Value.FieldValue = switch (value) {
-                        .struct_val => |fields| fields,
-                        .null_val => &.{},
-                        else => return error.TypeMismatch,
-                    };
+                    const fields = if (value == .struct_val) value.struct_val else return error.TypeMismatch;
                     for (s.fields) |schema_field| {
                         const field_value: Value = for (fields) |f| {
                             if (std.mem.eql(u8, f.name, schema_field.name)) break f.value;
@@ -210,7 +199,6 @@ pub const SplitColumn = struct {
                 .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
                     const leaf = &self.leaves[self.next];
                     self.next += 1;
-                    if (value == .null_val) return self.appendNull(leaf, def, rep);
                     switch (leaf.entries) {
                         inline else => |*e, kind| {
                             const present: values_writer.Elem(kind) = switch (kind) {
@@ -230,7 +218,8 @@ pub const SplitColumn = struct {
             }
         }
 
-        /// Appends one entry without a value to every leaf under `node`.
+        /// Appends one entry without a value to every leaf under `node`, for a null or an empty
+        /// list or map above it. `def` is below the maximum level of these leaves.
         fn splitNull(self: *Row, node: *const SchemaNode, def: u32, rep: u32) StageError!void {
             switch (node.*) {
                 .optional, .list => |child| try self.splitNull(child, def, rep),
@@ -242,17 +231,10 @@ pub const SplitColumn = struct {
                 .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {
                     const leaf = &self.leaves[self.next];
                     self.next += 1;
-                    try self.appendNull(leaf, def, rep);
+                    switch (leaf.entries) {
+                        inline else => |*e| try e.append(self.allocator, def, rep, null),
+                    }
                 },
-            }
-        }
-
-        /// A null needs a level below the leaf's maximum: a required leaf has none where its
-        /// parent is present.
-        fn appendNull(self: *Row, leaf: *Leaf, def: u32, rep: u32) StageError!void {
-            if (def >= leaf.max_def) return error.TypeMismatch;
-            switch (leaf.entries) {
-                inline else => |*e| try e.append(self.allocator, def, rep, null),
             }
         }
     };
@@ -338,7 +320,7 @@ test "stage refuses a value that does not fit, and the next row replaces what it
     const refused = [_]Value{
         // A value of another type after one that fits.
         .{ .list_val = &.{ .{ .int32_val = 2 }, .{ .int64_val = 3 } } },
-        // No value at the maximum definition level.
+        // A null where no node is optional.
         .{ .list_val = &.{.null_val} },
         // Another container.
         .{ .int32_val = 7 },
@@ -378,6 +360,32 @@ test "stage checks containers and lengths at each place" {
     try std.testing.expectError(error.TypeMismatch, fields.stage(a, .{ .list_val = &.{} }));
     // A missing field is null, which a required field does not take.
     try std.testing.expectError(error.TypeMismatch, fields.stage(a, .{ .struct_val = &.{} }));
+}
+
+test "a null needs an optional node, also for a list, a map and a struct" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const int = SchemaNode{ .int32 = .{} };
+    const nullable = SchemaNode{ .optional = &int };
+    const list = SchemaNode{ .list = &nullable };
+    const map = SchemaNode{ .map = .{ .key = &int, .value = &nullable } };
+    const struct_ = SchemaNode{ .struct_ = .{ .fields = &.{.{ .name = "a", .node = &nullable }} } };
+    for ([_]*const SchemaNode{ &list, &map, &struct_ }) |node| {
+        var required = try testColumn(a, node);
+        try std.testing.expectError(error.TypeMismatch, required.stage(a, .null_val));
+        const wrapped = SchemaNode{ .optional = node };
+        var optional = try testColumn(a, &wrapped);
+        try optional.stage(a, .null_val);
+
+        // The same inside another container, and for a field that is missing.
+        const outer = SchemaNode{ .struct_ = .{ .fields = &.{.{ .name = "c", .node = node }} } };
+        var nested = try testColumn(a, &outer);
+        try std.testing.expectError(error.TypeMismatch, nested.stage(a, .{ .struct_val = &.{} }));
+        const elements = SchemaNode{ .list = node };
+        var repeated = try testColumn(a, &elements);
+        try std.testing.expectError(error.TypeMismatch, repeated.stage(a, .{ .list_val = &.{.null_val} }));
+    }
 }
 
 test "a failed allocation leaves the committed rows" {

@@ -297,7 +297,7 @@ test "every write call after a refused write returns the error, and nothing more
     try testing.expectError(error.WriteError, writer.writeColumn(i32, 0, &.{1}));
     try testing.expectError(error.WriteError, writer.writeColumn(i32, 0, &.{1}));
     try testing.expectError(error.WriteError, writer.writeColumn(i32, 1, &.{1}));
-    try testing.expectError(error.ColumnNotWritten, writer.close());
+    try testing.expectError(error.WriteError, writer.close());
     try testing.expectEqual(2, sink.writes);
 }
 
@@ -463,7 +463,7 @@ test "the builders refuse what has no place, and keep what is open" {
     const nullable = try writer.allocSchemaNode(.{ .optional = int });
     const map = try writer.allocSchemaNode(.{ .map = .{ .key = int, .value = nullable } });
     const list = try writer.allocSchemaNode(.{ .list = int });
-    try writer.addColumnNested("m", map, .{});
+    try writer.addColumnNested("m", try writer.allocSchemaNode(.{ .optional = map }), .{});
     try writer.addColumnNested("l", list, .{});
     try writer.begin();
 
@@ -511,6 +511,6 @@ test "the builders refuse what has no place, and keep what is open" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     for (rows) |row| for (row.values) |value| try printValue(&out.writer, value);
-    // The key 10 has no value. A null map that no optional node holds is empty.
-    try testing.expectEqualStrings("{10,void,20,21,30,31,40,41,}[5,]{}[7,]", out.written());
+    // The key 10 has no value.
+    try testing.expectEqualStrings("{10,void,20,21,30,31,40,41,}[5,]void,[7,]", out.written());
 }

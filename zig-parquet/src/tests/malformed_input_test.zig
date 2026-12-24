@@ -719,7 +719,7 @@ test "flush keeps the bytes of a row that is not added yet" {
     const element = try writer.allocSchemaNode(.{ .byte_array = .{} });
     const list = try writer.allocSchemaNode(.{ .list = element });
     try writer.addColumn("s", parquet.TypeInfo.string, .{});
-    try writer.addColumnNested("l", list, .{});
+    try writer.addColumnNested("l", try writer.allocSchemaNode(.{ .optional = list }), .{});
     try writer.begin();
     try writer.setBytes(0, "first");
     try writer.addRow();

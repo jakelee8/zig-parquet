@@ -214,8 +214,7 @@ test "unsigned Arrow values are stored as numbers in columns that are not unsign
             const schema = if (shape == 0) fixture.leaf_schema else fixture.list_schema;
             const result = arrow_batch.writeRowGroupFromArrow(&writer, allocator, &.{array}, &.{schema});
             if (!case.fits) {
-                // A nested column reports every value that does not convert as TypeMismatch.
-                try std.testing.expectError(if (shape == 2) error.TypeMismatch else error.IntegerOverflow, result);
+                try std.testing.expectError(error.IntegerOverflow, result);
                 continue;
             }
             try result;

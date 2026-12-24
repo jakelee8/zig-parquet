@@ -774,8 +774,7 @@ pub const DynamicWriter = struct {
     /// Adds the current row. A nested value that is being built returns `error.InvalidState`,
     /// a required column that is not set `error.InvalidArgument`, and a nested value that
     /// does not fit its column's schema `error.InvalidData`. A nested column that is not set
-    /// is null. A list or map without an optional node around it writes a null as empty, and
-    /// any other column that cannot be null returns `error.InvalidData`.
+    /// is null, and a null in any place without an optional node returns `error.InvalidData`.
     ///
     /// An error means that nothing was added and the row stays current, so the call can be
     /// repeated. When the row group reaches the limit of `setRowGroupSize`, the row group is

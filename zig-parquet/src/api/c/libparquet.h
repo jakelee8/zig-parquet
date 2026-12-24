@@ -437,10 +437,12 @@ int zp_writer_set_row_group_size(zp_writer_t handle,
  * Write a row group from a struct ArrowArray.
  *
  * @param handle  Writer handle.
- * @param batch   Struct ArrowArray whose children are column arrays.
+ * @param batch   Struct ArrowArray whose children are column arrays, one for
+ *                each column of the schema.
  * @param schema  ArrowSchema describing the batch.
  *
- * Data errors are detected before writing (handle remains valid).
+ * After a data error the file holds nothing of the batch, and the call can be
+ * repeated. Bytes that were already written stay in the output, unused.
  * Transport errors may corrupt the output (handle becomes unusable).
  */
 int zp_writer_write_row_group(zp_writer_t handle,

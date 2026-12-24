@@ -463,7 +463,7 @@ For the C ABI, callers need to know whether a handle is still usable after an er
 
 **Writer handles:**
 - Errors during `zp_writer_open_*` — handle is not created. No cleanup needed.
-- Errors during `zp_writer_write_row_group` — depends on error type. Data errors (`ZP_ERROR_INVALID_DATA`, `ZP_ERROR_INVALID_ARGUMENT`, `ZP_ERROR_SCHEMA`) are detected before writing; handle remains valid, caller can fix data and retry. Transport errors (`ZP_ERROR_IO`) may leave the output stream corrupted; handle should be closed (see Write Atomicity).
+- Errors during `zp_writer_write_row_group` — depends on error type. Data errors (`ZP_ERROR_INVALID_DATA`, `ZP_ERROR_INVALID_ARGUMENT`, `ZP_ERROR_SCHEMA`) leave nothing of the batch in the file; handle remains valid, caller can fix data and retry. Transport errors (`ZP_ERROR_IO`) may leave the output stream corrupted; handle should be closed (see Write Atomicity).
 - Errors during `zp_writer_close` — if footer writing fails, the output is incomplete. The handle is consumed regardless.
 
 The general rule: **reader handles survive all errors; writer handles survive data errors but not transport errors.**
@@ -786,7 +786,7 @@ Depends on Stage 3 (both 3A and 3B). Reader and writer entry points are independ
 - `zp_writer_open_callbacks(ctx, write_fn, close_fn, handle_out) → int`
 - `zp_writer_set_schema(handle, ArrowSchema*) → int`
 - `zp_writer_set_column_codec(handle, col_index, codec) → int`
-- `zp_writer_write_row_group(handle, ArrowArray*) → int` — all-or-nothing: data errors detected before writing to output stream
+- `zp_writer_write_row_group(handle, ArrowArray*) → int` — all-or-nothing: after a data error the file holds nothing of the batch
 - `zp_writer_get_buffer(handle, data_out, len_out) → int`
 - `zp_writer_close(handle) → int`
 

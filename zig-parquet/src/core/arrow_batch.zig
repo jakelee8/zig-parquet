@@ -2120,15 +2120,22 @@ fn buildVariableArray(
 const Writer = @import("writer.zig").Writer;
 const WriterError = types.WriterError;
 
-/// Write Arrow arrays as a Parquet row group.
-/// The Writer must be initialized with matching ColumnDefs (use importSchemaFromArrow).
+/// Write Arrow arrays as a Parquet row group, one array for each column of the writer.
+/// The Writer must be initialized with matching ColumnDefs (use importSchemaFromArrow), and
+/// none of its columns may be written yet.
+///
+/// The row group is written whole or not at all: after an error the writer has no columns, and
+/// the call can be repeated. What it had already written stays in the file as unused bytes.
 pub fn writeRowGroupFromArrow(
     writer: *Writer,
     allocator: Allocator,
     arrays: []const ArrowArray,
     schemas: []const ArrowSchema,
 ) WriterError!void {
-    if (arrays.len != schemas.len) return error.InvalidColumnIndex;
+    if (arrays.len != schemas.len or arrays.len != writer.columns.len) return error.InvalidColumnIndex;
+    if (writer.state == .closed) return error.InvalidState;
+    // Also keeps the columns of other calls out of the reach of `discardColumns`.
+    if (writer.num_rows != null) return error.ColumnAlreadyWritten;
 
     // The column writers index buffers from 0, so arrays with an offset (slices) are first
     // rewritten without one.
@@ -2141,6 +2148,7 @@ pub fn writeRowGroupFromArrow(
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
+    errdefer writer.discardColumns();
     for (arrays, schemas, 0..) |arr, sch, col_idx| {
         const flat = try withoutOffset(arena.allocator(), arr, &sch, 0, arr.length);
         try writeArrowColumnToParquet(writer, allocator, col_idx, flat, sch);
@@ -2387,8 +2395,8 @@ fn writeArrowColumnToParquet(
     arr: ArrowArray,
     sch: ArrowSchema,
 ) WriterError!void {
-    if (col_idx < writer.columns.len and writer.columns[col_idx].schema_node != null) {
-        return writeNestedColumnFromArrow(writer, allocator, col_idx, arr, sch);
+    if (writer.columns[col_idx].schema_node) |node| {
+        return writeNestedColumnFromArrow(writer, allocator, col_idx, node, arr, sch);
     }
 
     const fmt = std.mem.sliceTo(sch.format, 0);
@@ -2470,7 +2478,6 @@ fn writeArrowColumnToParquet(
 
     // Decimal: converted to the column's Parquet storage first.
     if (fmt.len >= 4 and fmt[0] == 'd' and fmt[1] == ':') {
-        if (col_idx >= writer.columns.len) return error.TypeMismatch;
         const col_def = &writer.columns[col_idx];
         var buffers: [2]?*anyopaque = undefined;
         const conv = try decimalToParquet(allocator, arr, fmt, col_def, &buffers);
@@ -2513,19 +2520,23 @@ fn writeNestedColumnFromArrow(
     writer: *Writer,
     allocator: Allocator,
     col_idx: usize,
+    node: *const SchemaNode,
     arr: ArrowArray,
     sch: ArrowSchema,
 ) WriterError!void {
     var arena = std.heap.ArenaAllocator.init(allocator);
-    defer _ = arena.reset(.free_all);
+    defer arena.deinit();
     const arena_alloc = arena.allocator();
 
     const n = safe.castTo(usize, arr.length) catch return error.IntegerOverflow;
     var values = arena_alloc.alloc(Value, n) catch return error.OutOfMemory;
 
-    const node = if (col_idx < writer.columns.len) writer.columns[col_idx].schema_node else null;
     for (0..n) |i| {
-        values[i] = arrowToValue(arena_alloc, arr, sch, node, i) catch return error.TypeMismatch;
+        values[i] = arrowToValue(arena_alloc, arr, sch, node, i) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.IntegerOverflow => error.IntegerOverflow,
+            error.InvalidSchema, error.UnsupportedType => error.TypeMismatch,
+        };
     }
 
     try writer.writeNestedColumn(col_idx, values);
@@ -3286,7 +3297,6 @@ fn writeListColumnDecimal(
     child_fmt: []const u8,
     n: usize,
 ) WriterError!void {
-    if (col_idx >= writer.columns.len) return error.TypeMismatch;
     const col_def = &writer.columns[col_idx];
     var buffers: [2]?*anyopaque = undefined;
     const conv = try decimalToParquet(allocator, child_arr, child_fmt, col_def, &buffers);
@@ -3308,6 +3318,8 @@ fn writeStructFromArrow(
 ) WriterError!void {
     const nc = safe.castTo(usize, arr.n_children) catch return error.IntegerOverflow;
     const n = safe.castTo(usize, arr.length) catch return error.IntegerOverflow;
+    const fields = writer.columns[col_idx].struct_fields orelse return error.TypeMismatch;
+    if (nc != fields.len) return error.TypeMismatch;
     const arr_children: [*]*ArrowArray = arr.children orelse return error.TypeMismatch;
     const sch_children: [*]*ArrowSchema = sch.children orelse return error.TypeMismatch;
 
@@ -3341,21 +3353,21 @@ fn writeStructFieldFromArrow(
     if (child_fmt.len == 1) {
         switch (child_fmt[0]) {
             'b' => try writeStructFieldBool(writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
-            'c' => try writeStructFieldWidened(i8, i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
-            'C' => try writeStructFieldWidened(u8, i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
-            's' => try writeStructFieldWidened(i16, i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
-            'S' => try writeStructFieldWidened(u16, i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
+            'c' => try writeStructFieldConverted(i8, i32, safeCast(i8, i32), writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
+            'C' => try writeStructFieldConverted(u8, i32, safeCast(u8, i32), writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
+            's' => try writeStructFieldConverted(i16, i32, safeCast(i16, i32), writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
+            'S' => try writeStructFieldConverted(u16, i32, safeCast(u16, i32), writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
             'i' => try writeStructFieldTyped(i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
             'I' => switch (IntTarget.ofField(writer, struct_col_idx, field_idx)) {
                 .unsigned32 => try writeStructFieldTyped(i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
-                .int32 => try writeStructFieldWidened(u32, i32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
-                .int64, .unsigned64 => try writeStructFieldWidened(u32, i64, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
+                .int32 => try writeStructFieldConverted(u32, i32, safeCast(u32, i32), writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
+                .int64, .unsigned64 => try writeStructFieldConverted(u32, i64, safeCast(u32, i64), writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
             },
             'l' => try writeStructFieldTyped(i64, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
             'L' => if (IntTarget.ofField(writer, struct_col_idx, field_idx) == .unsigned64)
                 try writeStructFieldTyped(i64, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls)
             else
-                try writeStructFieldWidened(u64, i64, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
+                try writeStructFieldConverted(u64, i64, safeCast(u64, i64), writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
             'e' => try writeStructFieldFixedByteArray(writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls, 2),
             'f' => try writeStructFieldTyped(f32, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
             'g' => try writeStructFieldTyped(f64, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls),
@@ -3372,7 +3384,7 @@ fn writeStructFieldFromArrow(
         return;
     }
     if (std.mem.eql(u8, child_fmt, "tdm")) {
-        try writeStructFieldDate64(writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls);
+        try writeStructFieldConverted(i64, i32, date64ToDays, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls);
         return;
     }
     if (std.mem.eql(u8, child_fmt, "ttm")) {
@@ -3380,7 +3392,7 @@ fn writeStructFieldFromArrow(
         return;
     }
     if (std.mem.eql(u8, child_fmt, "tts")) {
-        try writeStructFieldTime32Seconds(writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls);
+        try writeStructFieldConverted(i32, i32, secondsToMillis(i32), writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls);
         return;
     }
     if (std.mem.eql(u8, child_fmt, "ttu") or std.mem.eql(u8, child_fmt, "ttn")) {
@@ -3389,7 +3401,7 @@ fn writeStructFieldFromArrow(
     }
     if (child_fmt.len >= 4 and std.mem.eql(u8, child_fmt[0..2], "ts")) {
         if (child_fmt[2] == 's') {
-            try writeStructFieldTimestampSeconds(writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls);
+            try writeStructFieldConverted(i64, i64, secondsToMillis(i64), writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls);
         } else {
             try writeStructFieldTyped(i64, writer, allocator, struct_col_idx, field_idx, child_arr, n, parent_nulls);
         }
@@ -3504,9 +3516,38 @@ fn writeStructFieldBool(
     try writer.writeStructField(bool, struct_col_idx, field_idx, values, parent_nulls);
 }
 
-fn writeStructFieldWidened(
+/// Whether entry `idx` of `arr`, which has `len` entries, is not null.
+fn isValid(arr: ArrowArray, len: usize, idx: usize) bool {
+    const validity: [*]const u8 = @ptrCast(arr.buffers[0] orelse return true);
+    return arrow.getBit(validity[0 .. (len + 7) / 8], idx);
+}
+
+/// The conversions from an Arrow value to the Parquet value of a struct field. A value that the
+/// column's type cannot hold is an error.
+fn safeCast(comptime Src: type, comptime Dst: type) fn (Src) error{IntegerOverflow}!Dst {
+    return struct {
+        fn convert(value: Src) error{IntegerOverflow}!Dst {
+            return safe.castTo(Dst, value);
+        }
+    }.convert;
+}
+
+fn date64ToDays(millis: i64) error{IntegerOverflow}!i32 {
+    return safe.castTo(i32, @divTrunc(millis, 86_400_000));
+}
+
+fn secondsToMillis(comptime T: type) fn (T) error{IntegerOverflow}!T {
+    return struct {
+        fn convert(seconds: T) error{IntegerOverflow}!T {
+            return std.math.mul(T, seconds, 1000) catch error.IntegerOverflow;
+        }
+    }.convert;
+}
+
+fn writeStructFieldConverted(
     comptime Src: type,
     comptime Dst: type,
+    comptime convert: fn (Src) error{IntegerOverflow}!Dst,
     writer: *Writer,
     allocator: Allocator,
     struct_col_idx: usize,
@@ -3516,17 +3557,13 @@ fn writeStructFieldWidened(
     parent_nulls: []const bool,
 ) WriterError!void {
     const data: [*]align(1) const Src = @ptrCast(child_arr.buffers[1].?);
-    const validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
 
-    var values = allocator.alloc(?Dst, n) catch return error.OutOfMemory;
+    const values = allocator.alloc(?Dst, n) catch return error.OutOfMemory;
     defer allocator.free(values);
 
-    for (0..n) |i| {
-        if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-            values[i] = null;
-        } else {
-            values[i] = safe.castTo(Dst, data[i]) catch return error.IntegerOverflow;
-        }
+    for (values, parent_nulls, 0..) |*value, parent_null, i| {
+        // What the array holds under a null struct is not a value of the column.
+        value.* = if (parent_null or !isValid(child_arr, n, i)) null else try convert(data[i]);
     }
 
     try writer.writeStructField(Dst, struct_col_idx, field_idx, values, parent_nulls);
@@ -3559,86 +3596,6 @@ fn writeStructFieldFixedByteArray(
     try writer.writeStructField([]const u8, struct_col_idx, field_idx, values, parent_nulls);
 }
 
-fn writeStructFieldDate64(
-    writer: *Writer,
-    allocator: Allocator,
-    struct_col_idx: usize,
-    field_idx: usize,
-    child_arr: ArrowArray,
-    n: usize,
-    parent_nulls: []const bool,
-) WriterError!void {
-    const data: [*]align(1) const i64 = @ptrCast(child_arr.buffers[1].?);
-    const validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
-
-    var values = allocator.alloc(?i32, n) catch return error.OutOfMemory;
-    defer allocator.free(values);
-
-    const millis_per_day: i64 = 86_400_000;
-    for (0..n) |i| {
-        if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-            values[i] = null;
-        } else {
-            const days = @divTrunc(data[i], millis_per_day);
-            values[i] = safe.castTo(i32, days) catch return error.IntegerOverflow;
-        }
-    }
-
-    try writer.writeStructField(i32, struct_col_idx, field_idx, values, parent_nulls);
-}
-
-fn writeStructFieldTime32Seconds(
-    writer: *Writer,
-    allocator: Allocator,
-    struct_col_idx: usize,
-    field_idx: usize,
-    child_arr: ArrowArray,
-    n: usize,
-    parent_nulls: []const bool,
-) WriterError!void {
-    const data: [*]align(1) const i32 = @ptrCast(child_arr.buffers[1].?);
-    const validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
-
-    var values = allocator.alloc(?i32, n) catch return error.OutOfMemory;
-    defer allocator.free(values);
-
-    for (0..n) |i| {
-        if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-            values[i] = null;
-        } else {
-            values[i] = std.math.mul(i32, data[i], 1000) catch return error.IntegerOverflow;
-        }
-    }
-
-    try writer.writeStructField(i32, struct_col_idx, field_idx, values, parent_nulls);
-}
-
-fn writeStructFieldTimestampSeconds(
-    writer: *Writer,
-    allocator: Allocator,
-    struct_col_idx: usize,
-    field_idx: usize,
-    child_arr: ArrowArray,
-    n: usize,
-    parent_nulls: []const bool,
-) WriterError!void {
-    const data: [*]align(1) const i64 = @ptrCast(child_arr.buffers[1].?);
-    const validity: ?[*]const u8 = if (child_arr.buffers[0]) |b| @ptrCast(b) else null;
-
-    var values = allocator.alloc(?i64, n) catch return error.OutOfMemory;
-    defer allocator.free(values);
-
-    for (0..n) |i| {
-        if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-            values[i] = null;
-        } else {
-            values[i] = std.math.mul(i64, data[i], 1000) catch return error.IntegerOverflow;
-        }
-    }
-
-    try writer.writeStructField(i64, struct_col_idx, field_idx, values, parent_nulls);
-}
-
 fn writeStructFieldDecimal(
     writer: *Writer,
     allocator: Allocator,
@@ -3649,18 +3606,23 @@ fn writeStructFieldDecimal(
     n: usize,
     parent_nulls: []const bool,
 ) WriterError!void {
-    if (struct_col_idx >= writer.columns.len) return error.TypeMismatch;
-    const fields = writer.columns[struct_col_idx].struct_fields orelse return error.TypeMismatch;
-    if (field_idx >= fields.len) return error.TypeMismatch;
+    const width = arrowDecimalWidth(child_fmt) catch return error.TypeMismatch;
     // Flat struct decimal fields are INT32 or INT64; wider ones take the schema node path.
-    const field_def: ColumnDef = .{ .name = fields[field_idx].name, .type_ = fields[field_idx].type_ };
-    const col_def = &field_def;
-    var buffers: [2]?*anyopaque = undefined;
-    const conv = try decimalToParquet(allocator, child_arr, child_fmt, col_def, &buffers);
-    defer allocator.free(conv.data);
-    switch (col_def.type_) {
-        .int32 => try writeStructFieldTyped(i32, writer, allocator, struct_col_idx, field_idx, conv.array, n, parent_nulls),
-        .int64 => try writeStructFieldTyped(i64, writer, allocator, struct_col_idx, field_idx, conv.array, n, parent_nulls),
+    const type_ = writer.columns[struct_col_idx].struct_fields.?[field_idx].type_; // `writeStructFromArrow` has checked the fields
+    switch (type_) {
+        inline .int32, .int64 => |physical| {
+            const T = if (physical == .int32) i32 else i64;
+            const data: [*]const u8 = @ptrCast(child_arr.buffers[1].?);
+            const values = allocator.alloc(?T, n) catch return error.OutOfMemory;
+            defer allocator.free(values);
+            for (values, parent_nulls, 0..) |*value, parent_null, i| {
+                value.* = if (parent_null or !isValid(child_arr, n, i))
+                    null
+                else
+                    safe.castTo(T, arrowDecimalAt(data, width, i)) catch return error.IntegerOverflow;
+            }
+            try writer.writeStructField(T, struct_col_idx, field_idx, values, parent_nulls);
+        },
         else => return error.TypeMismatch,
     }
 }
@@ -3807,7 +3769,7 @@ fn dispatchMapValue(
 ) WriterError!void {
     if (val_fmt.len == 1) {
         switch (val_fmt[0]) {
-            'b' => try writeMapColumnBool(K, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
+            'b' => try writeMapColumnTyped(K, bool, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
             'i' => try writeMapColumnTyped(K, i32, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
             'l' => try writeMapColumnTyped(K, i64, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
             'f' => try writeMapColumnTyped(K, f32, writer, allocator, col_idx, parent_arr, key_arr, val_arr),
@@ -3855,8 +3817,11 @@ fn writeMapColumnTyped(
             errdefer allocator.free(entries);
             for (0..len) |j| {
                 entries[j] = .{
-                    .key = readArrowValue(K, key_arr, start + j) catch return error.IntegerOverflow,
-                    .value = readArrowNullableValue(V, val_arr, start + j) catch return error.IntegerOverflow,
+                    .key = switch (try readArrowValue(K, key_arr, start + j)) {
+                        .value => |key| key,
+                        .null_value => return error.NullInRequiredColumn,
+                    },
+                    .value = try readArrowValue(V, val_arr, start + j),
                 };
             }
             maps[i] = .{ .value = entries };
@@ -3866,79 +3831,23 @@ fn writeMapColumnTyped(
     try writer.writeMapColumn(K, V, col_idx, maps);
 }
 
-fn writeMapColumnBool(
-    comptime K: type,
-    writer: *Writer,
-    allocator: Allocator,
-    col_idx: usize,
-    parent_arr: ArrowArray,
-    key_arr: ArrowArray,
-    val_arr: ArrowArray,
-) WriterError!void {
-    const n = safe.castTo(usize, parent_arr.length) catch return error.IntegerOverflow;
-    const offsets: [*]align(1) const i32 = @ptrCast(parent_arr.buffers[1].?);
-    const parent_validity: ?[*]const u8 = if (parent_arr.buffers[0]) |b| @ptrCast(b) else null;
-    const val_bits: [*]const u8 = @ptrCast(val_arr.buffers[1].?);
-    const val_validity: ?[*]const u8 = if (val_arr.buffers[0]) |b| @ptrCast(b) else null;
-    const val_len = safe.castTo(usize, val_arr.length) catch return error.IntegerOverflow;
-
-    const maps = allocator.alloc(Optional([]const MapEntry(K, bool)), n) catch return error.OutOfMemory;
-    @memset(maps, .null_value); // freed by the defer, also when a later row fails
-    defer {
-        for (maps) |m| switch (m) {
-            .value => |entries| allocator.free(entries),
-            .null_value => {},
-        };
-        allocator.free(maps);
-    }
-
-    for (0..n) |i| {
-        if (parent_validity != null and !arrow.getBit(parent_validity.?[0 .. (n + 7) / 8], i)) {
-            maps[i] = .null_value;
-        } else {
-            const start = safe.castTo(usize, offsets[i]) catch return error.IntegerOverflow;
-            const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
-            const len = end - start;
-            var entries = allocator.alloc(MapEntry(K, bool), len) catch return error.OutOfMemory;
-            errdefer allocator.free(entries);
-            for (0..len) |j| {
-                const idx = start + j;
-                entries[j].key = readArrowValue(K, key_arr, idx) catch return error.IntegerOverflow;
-                if (val_validity) |vv| {
-                    if (!arrow.getBit(vv[0 .. (val_len + 7) / 8], idx)) {
-                        entries[j].value = .null_value;
-                        continue;
-                    }
-                }
-                entries[j].value = .{ .value = arrow.getBit(val_bits[0 .. (val_len + 7) / 8], idx) };
-            }
-            maps[i] = .{ .value = entries };
-        }
-    }
-
-    try writer.writeMapColumn(K, bool, col_idx, maps);
-}
-
-fn readArrowValue(comptime T: type, arr: ArrowArray, idx: usize) error{IntegerOverflow}!T {
-    if (T == []const u8) {
+/// Entry `idx` of `arr`, which `validateArrow` has checked.
+fn readArrowValue(comptime T: type, arr: ArrowArray, idx: usize) error{IntegerOverflow}!Optional(T) {
+    const len = try safe.cast(arr.length);
+    if (!isValid(arr, len, idx)) return .null_value;
+    if (T == bool) {
+        const bits: [*]const u8 = @ptrCast(arr.buffers[1].?);
+        return .{ .value = arrow.getBit(bits[0 .. (len + 7) / 8], idx) };
+    } else if (T == []const u8) {
         const str_offsets: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
         const str_data: [*]const u8 = if (arr.buffers[2]) |b| @ptrCast(b) else @as([*]const u8, &[_]u8{});
         const s: usize = try safe.cast(str_offsets[idx]);
         const e: usize = try safe.cast(str_offsets[idx + 1]);
-        return str_data[s..e];
+        return .{ .value = str_data[s..e] };
     } else {
         const data: [*]align(1) const T = @ptrCast(arr.buffers[1].?);
-        return data[idx];
+        return .{ .value = data[idx] };
     }
-}
-
-fn readArrowNullableValue(comptime T: type, arr: ArrowArray, idx: usize) error{IntegerOverflow}!Optional(T) {
-    const validity: ?[*]const u8 = if (arr.buffers[0]) |b| @ptrCast(b) else null;
-    const len = safe.castTo(usize, arr.length) catch return .null_value;
-    if (validity) |v| {
-        if (!arrow.getBit(v[0 .. (len + 7) / 8], idx)) return .null_value;
-    }
-    return .{ .value = try readArrowValue(T, arr, idx) };
 }
 
 fn writeTypedColumn(
@@ -3999,16 +3908,13 @@ const IntTarget = enum {
 
     /// The target of a flat column, or of the elements of a list column.
     fn ofColumn(writer: *const Writer, col_idx: usize) IntTarget {
-        if (col_idx >= writer.columns.len) return .int32; // the write returns the error
         const col = writer.columns[col_idx];
         return of(col.type_, col.logical_type, col.converted_type);
     }
 
     fn ofField(writer: *const Writer, col_idx: usize, field_idx: usize) IntTarget {
-        if (col_idx >= writer.columns.len) return .int32; // the write returns the error
-        const fields = writer.columns[col_idx].struct_fields orelse return .int32;
-        if (field_idx >= fields.len) return .int32;
-        return of(fields[field_idx].type_, fields[field_idx].logical_type, null);
+        const field = writer.columns[col_idx].struct_fields.?[field_idx]; // `writeStructFromArrow` has checked the fields
+        return of(field.type_, field.logical_type, null);
     }
 
     /// The target of a leaf of a nested column. Values without a leaf are not written.
