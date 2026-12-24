@@ -217,17 +217,19 @@ fn brotliC(stream: []const u8, out: []u8) ?[]u8 {
     return if (result == c_brotli.BROTLI_DECODER_RESULT_SUCCESS) out[0..size] else null;
 }
 
+/// The bits of a word's index in brotli's dictionary, by word length (RFC 7932 section 8).
+const dictionary_index_bits = [_]u5{ 0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5 };
+
 /// A meta-block of `size` bytes whose one command copies the dictionary word of `word_len`
 /// bytes at `index` through `transform`: a distance past the start of the output.
 fn dictionaryStream(size: usize, word_len: usize, index: usize, transform: usize) Bits {
-    const index_bits = [_]u5{ 0, 0, 0, 0, 10, 10, 11, 11, 10, 10, 10, 10, 10, 9, 9, 8, 7, 7, 8, 7, 7, 6, 6, 5, 5 };
     const copy_base = [_]usize{ 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30 };
     const copy_extra = [_]u5{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3 };
     var copy_code: usize = copy_base.len - 1;
     while (copy_base[copy_code] > word_len) copy_code -= 1;
 
     // Distance code `d` of the codes after the 16 that reuse earlier distances.
-    const distance = 1 + ((transform << index_bits[word_len]) | index);
+    const distance = 1 + ((transform << dictionary_index_bits[word_len]) | index);
     var d: usize = 0;
     var extra_bits: usize = 1;
     var base: usize = 0;
@@ -259,10 +261,10 @@ test "brotli transforms each dictionary word as the C decoder does" {
     for (0..121) |transform| {
         var compared: usize = 0;
         for (4..25) |word_len| for (0..8) |_| {
-            const index = random.uintLessThan(usize, 32);
+            const index = random.uintLessThan(usize, @as(usize, 1) << dictionary_index_bits[word_len]);
             // The word's transformed size is the smallest meta-block the C decoder accepts.
             for (1..48) |size| {
-                const bits = dictionaryStream(size, word_len, index * (if (word_len < 23) @as(usize, 31) else 1), transform);
+                const bits = dictionaryStream(size, word_len, index, transform);
                 var expected_buf: [64]u8 = undefined;
                 const expected = brotliC(bits.bytes(), &expected_buf) orelse continue;
                 const out = compress.zig_brotli.decompress(allocator, bits.bytes(), expected.len) catch |e| {
