@@ -3,21 +3,18 @@
 //! Tests for dictionary encoding, compression, and multiple row groups.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const build_options = @import("build_options");
+const read_helpers = @import("read_helpers.zig");
+const TestFile = read_helpers.TestFile;
+const freeRows = read_helpers.freeRows;
 
 test "read dictionary_low_cardinality.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/dictionary_low_cardinality.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/dictionary_low_cardinality.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata
     try std.testing.expectEqual(@as(i64, 3000), reader.metadata.num_rows);
@@ -25,10 +22,7 @@ test "read dictionary_low_cardinality.parquet" {
 
     // Read all rows
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3000), rows.len);
 
@@ -55,24 +49,16 @@ test "read dictionary_low_cardinality.parquet" {
 test "read dictionary_high_cardinality.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/dictionary_high_cardinality.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/dictionary_high_cardinality.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata
     try std.testing.expectEqual(@as(i64, 3000), reader.metadata.num_rows);
 
     // Read all rows
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     // uuid column (column 0) - "uuid-000000" through "uuid-002999"
     try std.testing.expectEqual(@as(usize, 3000), rows.len);
@@ -82,86 +68,42 @@ test "read dictionary_high_cardinality.parquet" {
     try std.testing.expectEqualStrings("uuid-002999", rows[2999].getColumn(0).?.asBytes().?);
 }
 
-test "read compression_zstd.parquet" {
-    if (!build_options.supports_zstd) return;
-    const allocator = std.testing.allocator;
+/// The file of each codec holds 10000 rows of the columns `repeated`, all "AAAAAAAAAA", and
+/// `sequence`, 0 to 9999.
+fn expectCompressionFile(path: []const u8) !void {
+    var test_file = try TestFile.open(path);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/compression/compression_zstd.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
-
-    // Verify metadata
     try std.testing.expectEqual(@as(i64, 10000), reader.metadata.num_rows);
 
-    // Read all rows
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
-
+    defer freeRows(std.testing.allocator, rows);
     try std.testing.expectEqual(@as(usize, 10000), rows.len);
 
-    // repeated column (column 0) - all "AAAAAAAAAA"
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[0].getColumn(0).?.asBytes().?);
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[5000].getColumn(0).?.asBytes().?);
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[9999].getColumn(0).?.asBytes().?);
+    for ([_]usize{ 0, 5000, 9999 }) |i| {
+        errdefer std.debug.print("row {d}\n", .{i});
+        try std.testing.expectEqualStrings("AAAAAAAAAA", rows[i].getColumn(0).?.asBytes().?);
+        try std.testing.expectEqual(@as(i64, @intCast(i)), rows[i].getColumn(1).?.asInt64().?);
+    }
+}
 
-    // sequence column (column 1) - 0 to 9999
-    try std.testing.expectEqual(@as(i64, 0), rows[0].getColumn(1).?.asInt64().?);
-    try std.testing.expectEqual(@as(i64, 5000), rows[5000].getColumn(1).?.asInt64().?);
-    try std.testing.expectEqual(@as(i64, 9999), rows[9999].getColumn(1).?.asInt64().?);
+test "read compression_zstd.parquet" {
+    if (!build_options.supports_zstd) return;
+    try expectCompressionFile("../test-files-arrow/compression/compression_zstd.parquet");
 }
 
 test "read compression_gzip.parquet" {
     if (!build_options.supports_gzip) return;
-    const allocator = std.testing.allocator;
-
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/compression/compression_gzip.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
-
-    // Verify metadata
-    try std.testing.expectEqual(@as(i64, 10000), reader.metadata.num_rows);
-
-    // Read all rows
-    const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
-
-    try std.testing.expectEqual(@as(usize, 10000), rows.len);
-
-    // repeated column (column 0) - all "AAAAAAAAAA"
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[0].getColumn(0).?.asBytes().?);
-
-    // sequence column (column 1) - 0 to 9999
-    try std.testing.expectEqual(@as(i64, 0), rows[0].getColumn(1).?.asInt64().?);
-    try std.testing.expectEqual(@as(i64, 9999), rows[9999].getColumn(1).?.asInt64().?);
+    try expectCompressionFile("../test-files-arrow/compression/compression_gzip.parquet");
 }
 
 test "read multiple_row_groups.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/structure/multiple_row_groups.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/structure/multiple_row_groups.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata
     try std.testing.expectEqual(@as(i64, 100000), reader.metadata.num_rows);
@@ -174,10 +116,7 @@ test "read multiple_row_groups.parquet" {
 
     // Read first row group
     const rows_rg0 = try reader.readAllRows(0);
-    defer {
-        for (rows_rg0) |row| row.deinit();
-        allocator.free(rows_rg0);
-    }
+    defer freeRows(allocator, rows_rg0);
 
     try std.testing.expectEqual(@as(usize, 10000), rows_rg0.len);
     // id column (column 0)
@@ -186,10 +125,7 @@ test "read multiple_row_groups.parquet" {
 
     // Read last row group (row group 9)
     const rows_rg9 = try reader.readAllRows(9);
-    defer {
-        for (rows_rg9) |row| row.deinit();
-        allocator.free(rows_rg9);
-    }
+    defer freeRows(allocator, rows_rg9);
 
     try std.testing.expectEqual(@as(usize, 10000), rows_rg9.len);
     // id column (column 0)
@@ -202,138 +138,22 @@ test "read multiple_row_groups.parquet" {
 }
 
 test "read compression_none.parquet" {
-    const allocator = std.testing.allocator;
-
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/compression/compression_none.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
-
-    // Verify metadata
-    try std.testing.expectEqual(@as(i64, 10000), reader.metadata.num_rows);
-
-    // Read all rows
-    const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
-
-    try std.testing.expectEqual(@as(usize, 10000), rows.len);
-
-    // repeated column (column 0) - all "AAAAAAAAAA"
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[0].getColumn(0).?.asBytes().?);
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[9999].getColumn(0).?.asBytes().?);
-
-    // sequence column (column 1) - 0 to 9999
-    try std.testing.expectEqual(@as(i64, 0), rows[0].getColumn(1).?.asInt64().?);
-    try std.testing.expectEqual(@as(i64, 9999), rows[9999].getColumn(1).?.asInt64().?);
+    try expectCompressionFile("../test-files-arrow/compression/compression_none.parquet");
 }
 
 test "read compression_snappy.parquet" {
     if (!build_options.supports_snappy) return;
-    const allocator = std.testing.allocator;
-
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/compression/compression_snappy.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
-
-    // Verify metadata
-    try std.testing.expectEqual(@as(i64, 10000), reader.metadata.num_rows);
-
-    // Read all rows
-    const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
-
-    try std.testing.expectEqual(@as(usize, 10000), rows.len);
-
-    // repeated column (column 0) - all "AAAAAAAAAA"
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[0].getColumn(0).?.asBytes().?);
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[9999].getColumn(0).?.asBytes().?);
-
-    // sequence column (column 1) - 0 to 9999
-    try std.testing.expectEqual(@as(i64, 0), rows[0].getColumn(1).?.asInt64().?);
-    try std.testing.expectEqual(@as(i64, 9999), rows[9999].getColumn(1).?.asInt64().?);
+    try expectCompressionFile("../test-files-arrow/compression/compression_snappy.parquet");
 }
 
 test "read compression_lz4.parquet" {
     if (!build_options.supports_lz4) return;
-    const allocator = std.testing.allocator;
-
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/compression/compression_lz4.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
-
-    // Verify metadata
-    try std.testing.expectEqual(@as(i64, 10000), reader.metadata.num_rows);
-
-    // Read all rows
-    const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
-
-    try std.testing.expectEqual(@as(usize, 10000), rows.len);
-
-    // repeated column (column 0) - all "AAAAAAAAAA"
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[0].getColumn(0).?.asBytes().?);
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[9999].getColumn(0).?.asBytes().?);
-
-    // sequence column (column 1) - 0 to 9999
-    try std.testing.expectEqual(@as(i64, 0), rows[0].getColumn(1).?.asInt64().?);
-    try std.testing.expectEqual(@as(i64, 9999), rows[9999].getColumn(1).?.asInt64().?);
+    try expectCompressionFile("../test-files-arrow/compression/compression_lz4.parquet");
 }
 
 test "read compression_brotli.parquet" {
     if (!build_options.supports_brotli) return;
-    const allocator = std.testing.allocator;
-
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/compression/compression_brotli.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
-
-    // Verify metadata
-    try std.testing.expectEqual(@as(i64, 10000), reader.metadata.num_rows);
-
-    // Read all rows
-    const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
-
-    try std.testing.expectEqual(@as(usize, 10000), rows.len);
-
-    // repeated column (column 0) - all "AAAAAAAAAA"
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[0].getColumn(0).?.asBytes().?);
-    try std.testing.expectEqualStrings("AAAAAAAAAA", rows[9999].getColumn(0).?.asBytes().?);
-
-    // sequence column (column 1) - 0 to 9999
-    try std.testing.expectEqual(@as(i64, 0), rows[0].getColumn(1).?.asInt64().?);
-    try std.testing.expectEqual(@as(i64, 9999), rows[9999].getColumn(1).?.asInt64().?);
+    try expectCompressionFile("../test-files-arrow/compression/compression_brotli.parquet");
 }
 
 // =============================================================================
@@ -343,22 +163,14 @@ test "read compression_brotli.parquet" {
 test "read delta_binary_packed_int32.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/delta_binary_packed_int32.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/delta_binary_packed_int32.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 1000), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1000), rows.len);
 
@@ -385,22 +197,14 @@ test "read delta_binary_packed_int32.parquet" {
 test "read delta_binary_packed_int64.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/delta_binary_packed_int64.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/delta_binary_packed_int64.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 1000), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1000), rows.len);
 
@@ -418,20 +222,12 @@ test "read delta_binary_packed_int64.parquet" {
 test "read delta_length_byte_array.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/delta_length_byte_array.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/delta_length_byte_array.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     // uniform (column 0): "x" * 10 repeated 500 times
     try std.testing.expectEqual(@as(usize, 500), rows.len);
@@ -454,20 +250,12 @@ test "read delta_length_byte_array.parquet" {
 test "read delta_byte_array.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/delta_byte_array.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/delta_byte_array.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 500), rows.len);
 
@@ -495,22 +283,14 @@ test "read delta_byte_array.parquet" {
 test "read delta_with_nulls_int.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/delta_with_nulls_int.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/delta_with_nulls_int.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 1000), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1000), rows.len);
 
@@ -527,22 +307,14 @@ test "read delta_with_nulls_int.parquet" {
 test "read delta_with_nulls_string.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/delta_with_nulls_string.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/delta_with_nulls_string.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 500), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 500), rows.len);
 
@@ -563,22 +335,14 @@ test "read delta_with_nulls_string.parquet" {
 test "read byte_stream_split_float.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/byte_stream_split_float.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/byte_stream_split_float.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 1000), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1000), rows.len);
 
@@ -597,22 +361,14 @@ test "read byte_stream_split_float.parquet" {
 test "read byte_stream_split_double.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/byte_stream_split_double.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/byte_stream_split_double.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 1000), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1000), rows.len);
 
@@ -629,22 +385,14 @@ test "read byte_stream_split_double.parquet" {
 test "read byte_stream_split_int32.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/byte_stream_split_int32.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/byte_stream_split_int32.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 1000), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1000), rows.len);
 
@@ -657,22 +405,14 @@ test "read byte_stream_split_int32.parquet" {
 test "read byte_stream_split_int64.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/byte_stream_split_int64.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/byte_stream_split_int64.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 1000), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1000), rows.len);
 
@@ -690,22 +430,14 @@ test "read byte_stream_split_int64.parquet" {
 test "read byte_stream_split_float16.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/byte_stream_split_float16.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/byte_stream_split_float16.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 200), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     // sequential (column 0): FLBA(2) values, read as raw bytes
     try std.testing.expectEqual(@as(usize, 200), rows.len);
@@ -715,22 +447,14 @@ test "read byte_stream_split_float16.parquet" {
 test "read byte_stream_split_flba.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/byte_stream_split_flba.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/byte_stream_split_flba.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 200), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     // fixed_bytes (column 0): FLBA(8), read as raw bytes
     try std.testing.expectEqual(@as(usize, 200), rows.len);
@@ -741,22 +465,14 @@ test "read byte_stream_split_flba.parquet" {
 test "read byte_stream_split_with_nulls.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/encodings/byte_stream_split_with_nulls.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/encodings/byte_stream_split_with_nulls.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 1000), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1000), rows.len);
 

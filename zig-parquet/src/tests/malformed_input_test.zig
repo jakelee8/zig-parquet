@@ -18,6 +18,9 @@ const dictionary = @import("../core/encoding/dictionary.zig");
 const delta_encoder = @import("../core/encoding/delta_binary_packed_encoder.zig");
 const delta_decoder = @import("../core/encoding/delta_binary_packed.zig");
 const wkb = @import("../core/geo/wkb.zig");
+const read_helpers = @import("read_helpers.zig");
+const Written = read_helpers.Written;
+const freeRows = read_helpers.freeRows;
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -37,8 +40,10 @@ fn smallAllocator(state: *LimitedAllocator) Allocator {
 const LimitedAllocator = struct {
     limit: usize,
     exceeded: bool = false,
+    largest: usize = 0,
 
     fn check(self: *LimitedAllocator, len: usize) bool {
+        self.largest = @max(self.largest, len);
         if (len > self.limit) self.exceeded = true;
         return len <= self.limit;
     }
@@ -90,11 +95,6 @@ fn twoColumnFile(rows: usize) ![]u8 {
     return writer.toOwnedSlice();
 }
 
-fn freeRows(allocator: Allocator, rows: []parquet.Row) void {
-    for (rows) |row| row.deinit();
-    allocator.free(rows);
-}
-
 // =============================================================================
 // Footers
 // =============================================================================
@@ -137,11 +137,11 @@ test "a footer row count that the columns do not hold is an error on every read 
     const bytes = try twoColumnFile(10);
     defer testing.allocator.free(bytes);
 
-    // The values of 60 million rows would take 2.9 GB. The decoder reserves room for at most
-    // 64 Mi entries of a column, 512 MiB, before it decodes.
+    // The values of a million rows would take 24 MB, above the allocator's limit. The decoder
+    // reserves room for the claimed entries of a column before it decodes, at most 8 MB here.
     comptime std.debug.assert(@sizeOf(Value) == 24);
-    for ([_]i64{ 4, 9, 11, 60_000_000, 1 << 40 }) |claimed| {
-        var limited: LimitedAllocator = .{ .limit = 1024 * 1024 * 1024 };
+    for ([_]i64{ 4, 9, 11, 1_000_000, 1 << 40 }) |claimed| {
+        var limited: LimitedAllocator = .{ .limit = 16 * 1024 * 1024 };
         const allocator = smallAllocator(&limited);
         var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
         defer reader.deinit();
@@ -153,8 +153,6 @@ test "a footer row count that the columns do not hold is an error on every read 
         try testing.expectError(too_many, reader.readAllRows(0));
         try testing.expectError(too_many, reader.readRowsProjected(0, &.{}));
 
-        try testing.expectError(error.InvalidRowCount, arrow_batch.readColumns(allocator, reader.getSource(), reader.metadata, 0, .{}));
-
         // One row per batch: a list of batches sized from the row count would be huge.
         var batches = try parquet.ArrowBatchReader.init(allocator, reader.getSource(), reader.metadata, .{
             .batch_rows = 1,
@@ -165,6 +163,17 @@ test "a footer row count that the columns do not hold is an error on every read 
         try testing.expectError(error.InvalidRowCount, batches.next());
 
         try testing.expect(!limited.exceeded);
+
+        const columns = arrow_batch.readColumns(allocator, reader.getSource(), reader.metadata, 0, .{});
+        if (claimed == 1 << 40) {
+            // The room that is reserved for the entries of a column is at most 256 MiB. The
+            // allocator refuses it, so the test does not take that memory.
+            try testing.expectError(error.OutOfMemory, columns);
+            try testing.expect(limited.largest <= 256 << 20);
+        } else {
+            try testing.expectError(error.InvalidRowCount, columns);
+            try testing.expect(!limited.exceeded);
+        }
     }
 }
 
@@ -878,14 +887,9 @@ test "nested large lists are read with 64-bit offsets" {
     var writer = try parquet.writeToBuffer(testing.allocator, columns);
     defer writer.deinit();
     try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{outer}, &.{outer_schema});
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
-    defer freeRows(testing.allocator, rows);
+    var file = try Written.close(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(2, rows.len);
     const first = rows[0].values[0].list_val;
     try testing.expectEqual(2, first.len);
@@ -915,14 +919,9 @@ test "a row rejected by addRow leaves nothing behind" {
     try writer.setInt32(0, 3);
     try writer.setInt32(1, 4);
     try writer.addRow();
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
-    defer freeRows(testing.allocator, rows);
+    var file = try Written.close(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(2, rows.len);
     for (rows, 0..) |row, r| for (row.values, 0..) |value, c| {
         try testing.expectEqual(@as(i32, @intCast(r * 2 + c + 1)), value.int32_val);
@@ -993,14 +992,9 @@ test "a list after a longer sibling list starts at its own row" {
         }
         try writer.addRow();
     }
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
-    defer freeRows(testing.allocator, rows);
+    var file = try Written.close(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(rows_written, rows.len);
     for (rows, 0..) |row, i| for (row.values) |column| {
         try testing.expectEqual(1, column.list_val.len);
@@ -1161,10 +1155,7 @@ test "dictionary strings that collide in an unkeyed hash are told apart in linea
     var reader = try parquet.openBufferDynamic(testing.allocator, file, .{});
     defer reader.deinit();
     const rows = try reader.readRowsProjected(0, &.{0});
-    defer {
-        for (rows) |row| row.deinit();
-        testing.allocator.free(rows);
-    }
+    defer freeRows(testing.allocator, rows);
     try testing.expectEqual(count, rows.len);
     try testing.expectEqualSlices(u8, &value, rows[count - 1].values[0].bytes_val);
 }
