@@ -493,6 +493,15 @@ fn hasNestedFormat(fmt: []const u8) bool {
     return fmt.len >= 2 and fmt[0] == '+';
 }
 
+/// Whether a list or a struct with a child of this format is written from a schema node: the
+/// writers of flat lists and flat struct fields take neither nested nor FIXED_LEN_BYTE_ARRAY
+/// children.
+fn needsSchemaNode(child_fmt: []const u8) bool {
+    if (hasNestedFormat(child_fmt)) return true;
+    const info = ArrowFormatInfo.parse(child_fmt) catch return false;
+    return info.physical_type == .fixed_len_byte_array;
+}
+
 /// Allocates the schema node tree of an Arrow schema; free it with `freeSchemaNode`.
 fn arrowSchemaToSchemaNode(allocator: Allocator, schema: *const ArrowSchema, nullable: bool, depth: usize) !*const SchemaNode {
     // The schema comes from the caller and recursion is per level, so the depth is bounded.
@@ -678,7 +687,7 @@ fn arrowListToColumnDef(allocator: Allocator, schema: *const ArrowSchema, name: 
     const elem_fmt = std.mem.sliceTo(element.format, 0);
     const elem_nullable = (element.flags & arrow.ARROW_FLAG_NULLABLE) != 0;
 
-    if (hasNestedFormat(elem_fmt)) {
+    if (needsSchemaNode(elem_fmt)) {
         const node = try arrowSchemaToSchemaNode(allocator, schema, nullable, 0);
         return ColumnDef.fromNode(name, node);
     }
@@ -703,26 +712,10 @@ fn arrowStructToColumnDef(allocator: Allocator, schema: *const ArrowSchema, name
     const nc = safe.castTo(usize, schema.n_children) catch return error.InvalidSchema;
     const children: [*]*ArrowSchema = schema.children orelse return error.InvalidSchema;
 
-    // Structs with nested or FIXED_LEN_BYTE_ARRAY fields are written from a schema node; the
-    // flat struct field writer handles neither.
-    var needs_node = false;
-    for (0..nc) |i| {
-        const child_fmt = std.mem.sliceTo(children[i].format, 0);
-        if (hasNestedFormat(child_fmt)) {
-            needs_node = true;
-            break;
-        }
-        const info = ArrowFormatInfo.parse(child_fmt) catch continue;
-        if (info.physical_type == .fixed_len_byte_array) {
-            needs_node = true;
-            break;
-        }
-    }
-
-    if (needs_node) {
+    for (children[0..nc]) |child| if (needsSchemaNode(std.mem.sliceTo(child.format, 0))) {
         const node = try arrowSchemaToSchemaNode(allocator, schema, nullable, 0);
         return ColumnDef.fromNode(name, node);
-    }
+    };
 
     const struct_fields = try allocator.alloc(StructField, nc);
     var built: usize = 0;
@@ -2122,7 +2115,9 @@ const WriterError = types.WriterError;
 
 /// Write Arrow arrays as a Parquet row group, one array for each column of the writer.
 /// The Writer must be initialized with matching ColumnDefs (use importSchemaFromArrow), and
-/// none of its columns may be written yet.
+/// none of its columns may be written yet. The arrays, and the children of a struct, have the
+/// names of the columns and fields, in their order; otherwise the call returns
+/// `error.TypeMismatch`.
 ///
 /// The row group is written whole or not at all: after an error the writer has no columns, and
 /// the call can be repeated. What it had already written stays in the file as unused bytes.
@@ -2140,7 +2135,8 @@ pub fn writeRowGroupFromArrow(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const checked = arena.allocator().alloc(ArrowArray, arrays.len) catch return error.OutOfMemory;
-    for (checked, arrays, schemas) |*out, *arr, *sch| {
+    for (checked, arrays, schemas, writer.columns) |*out, *arr, *sch, column| {
+        if (!hasName(sch, column.name)) return error.TypeMismatch;
         const len = safe.castTo(usize, arr.length) catch return error.TypeMismatch;
         out.* = try checkedArray(arena.allocator(), arr, sch, 0, len, 0);
     }
@@ -2679,8 +2675,8 @@ fn arrowListToValue(comptime Offset: type, allocator: Allocator, arr: ArrowArray
     return .{ .list_val = elems };
 }
 
-/// The fields of the schema node, each with the value of the child of its name. A field
-/// without a child and a child without a field return `error.InvalidSchema`.
+/// The fields of the schema node with the values of the children, which must have the names of
+/// the fields in their order.
 fn arrowStructToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, node: *const SchemaNode, idx: usize) ArrowValueError!Value {
     const nc = safe.castTo(usize, arr.n_children) catch return error.InvalidSchema;
     const child_arrs: [*]*ArrowArray = arr.children orelse return error.InvalidSchema;
@@ -2689,23 +2685,14 @@ fn arrowStructToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, n
     const node_fields = if (node.* == .struct_) node.struct_.fields else return error.InvalidSchema;
     if (nc != node_fields.len) return error.InvalidSchema;
     const fields = allocator.alloc(Value.FieldValue, nc) catch return error.OutOfMemory;
-    for (fields, node_fields, 0..) |*field, node_field, i| {
-        const child = childNamed(child_schs[0..nc], node_field.name, i) orelse return error.InvalidSchema;
+    for (fields, node_fields, child_arrs, child_schs) |*field, node_field, child_arr, child_sch| {
+        if (!hasName(child_sch, node_field.name)) return error.InvalidSchema;
         field.* = .{
             .name = node_field.name,
-            .value = try arrowToValue(allocator, child_arrs[child].*, child_schs[child].*, node_field.node, idx),
+            .value = try arrowToValue(allocator, child_arr.*, child_sch.*, node_field.node, idx),
         };
     }
     return .{ .struct_val = fields };
-}
-
-/// The child of a struct for its field `i`, which has the name `name`. Children are mostly in
-/// the order of the fields.
-fn childNamed(children: []const *ArrowSchema, name: []const u8, i: usize) ?usize {
-    if (hasName(children[i], name)) return i;
-    return for (children, 0..) |child, j| {
-        if (hasName(child, name)) break j;
-    } else null;
 }
 
 fn hasName(sch: *const ArrowSchema, name: []const u8) bool {
@@ -2970,11 +2957,10 @@ fn writeStructFromArrow(
     defer allocator.free(parent_nulls);
     for (parent_nulls, 0..) |*parent_null, i| parent_null.* = !isValid(arr, i);
 
-    for (fields, 0..) |field, field_idx| {
-        const child = childNamed(sch_children[0..nc], field.name, field_idx) orelse return error.TypeMismatch;
-        const values = arr_children[child].*;
-        const sink: FieldSink = .{ .writer = writer, .allocator = allocator, .col_idx = col_idx, .field_idx = field_idx, .values = values, .parent_nulls = parent_nulls };
-        try readLeaf(values, std.mem.sliceTo(sch_children[child].format, 0), field.type_, .of(field.type_, field.logical_type, null), sink);
+    for (fields, arr_children, sch_children, 0..) |field, child_arr, child_sch, field_idx| {
+        if (!hasName(child_sch, field.name)) return error.TypeMismatch;
+        const sink: FieldSink = .{ .writer = writer, .allocator = allocator, .col_idx = col_idx, .field_idx = field_idx, .values = child_arr.*, .parent_nulls = parent_nulls };
+        try readLeaf(child_arr.*, std.mem.sliceTo(child_sch.format, 0), field.type_, .of(field.type_, field.logical_type, null), sink);
     }
 }
 

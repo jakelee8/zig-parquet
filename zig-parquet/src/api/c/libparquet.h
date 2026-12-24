@@ -438,8 +438,9 @@ int zp_writer_set_row_group_size(zp_writer_t handle,
  *
  * @param handle  Writer handle.
  * @param batch   Struct ArrowArray whose children are column arrays, one for
- *                each column of the schema.
- * @param schema  ArrowSchema describing the batch.
+ *                each column of the schema set via zp_writer_set_schema().
+ * @param schema  ArrowSchema describing the batch. Its columns and struct
+ *                fields have the names of that schema, in the same order.
  *
  * After a data error the file holds nothing of the batch, and the call can be
  * repeated. Bytes that were already written stay in the output, unused.

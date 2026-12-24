@@ -189,8 +189,12 @@ pub const SplitColumn = struct {
                 },
                 .struct_ => |s| {
                     const fields = if (value == .struct_val) value.struct_val else return error.TypeMismatch;
-                    for (s.fields) |schema_field| {
-                        const field_value: Value = for (fields) |f| {
+                    for (s.fields, 0..) |schema_field, i| {
+                        // Values are mostly in the order of the fields, and must be where two
+                        // fields have the same name.
+                        const field_value: Value = if (i < fields.len and std.mem.eql(u8, fields[i].name, schema_field.name))
+                            fields[i].value
+                        else for (fields) |f| {
                             if (std.mem.eql(u8, f.name, schema_field.name)) break f.value;
                         } else .null_val;
                         try self.split(schema_field.node, field_value, def, rep, repeated);

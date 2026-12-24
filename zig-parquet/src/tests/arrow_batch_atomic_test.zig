@@ -42,7 +42,26 @@ fn schemaOf(fmt: [*:0]const u8, name: [*:0]const u8, children: []*ArrowSchema) A
     };
 }
 
-/// The rows of row group 0 of the closed `writer`, printed.
+/// Prints integers, nulls and what contains them.
+fn printValue(out: *std.Io.Writer, value: parquet.Value) !void {
+    switch (value) {
+        .null_val => try out.writeAll("null,"),
+        .int32_val => |v| try out.print("{d},", .{v}),
+        .list_val => |items| {
+            try out.writeAll("[");
+            for (items) |item| try printValue(out, item);
+            try out.writeAll("]");
+        },
+        .struct_val => |fields| {
+            try out.writeAll("(");
+            for (fields) |field| try printValue(out, field.value);
+            try out.writeAll(")");
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+/// Closes `writer` and returns its rows, printed.
 fn rowsOf(arena: std.mem.Allocator, writer: *Writer) ![]const u8 {
     try writer.close();
     const bytes = try writer.toOwnedSlice();
@@ -55,7 +74,7 @@ fn rowsOf(arena: std.mem.Allocator, writer: *Writer) ![]const u8 {
         testing.allocator.free(rows);
     }
     var out: std.Io.Writer.Allocating = .init(arena);
-    for (rows) |row| for (row.values) |value| try out.writer.print("{any};", .{value});
+    for (rows) |row| for (row.values) |value| try printValue(&out.writer, value);
     return out.toOwnedSlice();
 }
 
@@ -118,6 +137,7 @@ test "a batch with an error in its last column can be corrected" {
     defer clean.deinit();
     try batch.write(&clean);
     const want = try rowsOf(arena.allocator(), &clean);
+    try testing.expectEqualStrings("1,[3,4,]6,2,[5,]7,", want);
 
     var writer = try parquet.writeToBuffer(testing.allocator, &Batch.columns);
     defer writer.deinit();
@@ -246,7 +266,7 @@ fn written(arena: std.mem.Allocator, def: ColumnDef, arr: ArrowArray, schema: Ar
     return rowsOf(arena, &writer);
 }
 
-test "the children of a struct are matched to its fields by name, one for each" {
+test "the children of a struct have the names of its fields, in their order" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -279,10 +299,9 @@ test "the children of a struct are matched to its fields by name, one for each" 
 
     for ([_]ColumnDef{ flat, ColumnDef.fromNode("s", &node), ColumnDef.fromNode("s", &list) }, 0..) |def, shape| {
         const Case = struct { arrays: []*ArrowArray, schemas: []*ArrowSchema, fits: bool };
-        var want: ?[]const u8 = null;
         for ([_]Case{
             .{ .arrays = children[0..2], .schemas = in_order[0..2], .fits = true },
-            .{ .arrays = &swapped_arrays, .schemas = &swapped, .fits = true },
+            .{ .arrays = &swapped_arrays, .schemas = &swapped, .fits = false },
             .{ .arrays = children[0..2], .schemas = &misnamed, .fits = false },
             .{ .arrays = children[0..1], .schemas = in_order[0..1], .fits = false },
             .{ .arrays = &children, .schemas = &in_order, .fits = false },
@@ -297,9 +316,75 @@ test "the children of a struct are matched to its fields by name, one for each" 
                 written(a, def, struct_array, struct_schema);
             if (!case.fits) {
                 try testing.expectError(error.TypeMismatch, got);
-            } else if (want) |rows| {
-                try testing.expectEqualStrings(rows, try got);
-            } else want = try got;
+            } else try testing.expectEqualStrings(if (shape == 2) "[(1,7,)][(2,8,)]" else "(1,7,)(2,8,)", try got);
+        }
+    }
+
+    // Two fields of one name keep their own values.
+    const twice: SchemaNode = .{ .struct_ = .{ .fields = &.{ .{ .name = "a", .node = &nullable }, .{ .name = "a", .node = &nullable } } } };
+    const flat_twice: ColumnDef = .{ .name = "s", .type_ = .int32, .is_struct = true, .struct_fields = &.{
+        .{ .name = "a", .type_ = .int32, .optional = true },
+        .{ .name = "a", .type_ = .int32, .optional = true },
+    } };
+    var same_names = [_]*ArrowSchema{ &a_schema, &a_schema };
+    for ([_]ColumnDef{ flat_twice, ColumnDef.fromNode("s", &twice) }) |def| {
+        const rows = try written(a, def, array(2, &no_validity, children[0..2]), schemaOf("+s", "s", &same_names));
+        try testing.expectEqualStrings("(1,7,)(2,8,)", rows);
+    }
+}
+
+test "a batch has the names of the columns, in their order" {
+    var batch: Batch = .{};
+    batch.link();
+    var writer = try parquet.writeToBuffer(testing.allocator, &Batch.columns);
+    defer writer.deinit();
+    std.mem.swap(ArrowArray, &batch.arrays[0], &batch.arrays[2]);
+    std.mem.swap(ArrowSchema, &batch.schemas[0], &batch.schemas[2]);
+    try testing.expectError(error.TypeMismatch, batch.write(&writer));
+    std.mem.swap(ArrowArray, &batch.arrays[0], &batch.arrays[2]);
+    std.mem.swap(ArrowSchema, &batch.schemas[0], &batch.schemas[2]);
+    try batch.write(&writer);
+}
+
+test "lists of fixed-length elements are written with their imported schema" {
+    // Two rows of one element each: 32 bytes hold the elements of every width.
+    var data: [32]u8 = undefined;
+    for (&data, 0..) |*byte, i| byte.* = @intCast(i % 16);
+    var decimals = [_]i128{ 12345678901234567890, -7 };
+    var offsets = [_]i32{ 0, 1, 2 };
+    for ([_]struct { [*:0]const u8, *anyopaque, []const u8, []const u8 }{
+        .{ "w:16", &data, data[0..16], data[16..] },
+        .{ "e", &data, data[0..2], data[2..4] },
+        .{ "d:20,2", &decimals, &.{ 0, 0xab, 0x54, 0xa9, 0x8c, 0xeb, 0x1f, 0x0a, 0xd2 }, &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf9 } },
+    }) |case| {
+        const fmt, const values, const first, const second = case;
+        var element_buffers = [_]?*anyopaque{ null, values };
+        var elements = array(2, &element_buffers, &.{});
+        var children = [_]*ArrowArray{&elements};
+        var buffers = [_]?*anyopaque{ null, &offsets };
+        var element_schema = schemaOf(fmt, "element", &.{});
+        var schemas = [_]*ArrowSchema{&element_schema};
+        var schema = schemaOf("+l", "l", &schemas);
+        var roots = [_]*ArrowSchema{&schema};
+        const root = schemaOf("+s", "", &roots);
+        const defs = try parquet.importSchemaFromArrow(testing.allocator, &root);
+        defer parquet.freeImportedColumnDefs(testing.allocator, defs);
+
+        var writer = try parquet.writeToBuffer(testing.allocator, defs);
+        defer writer.deinit();
+        try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array(2, &buffers, &children)}, &.{schema});
+        try writer.close();
+        const bytes = try writer.toOwnedSlice();
+        defer testing.allocator.free(bytes);
+        var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
+        defer reader.deinit();
+        const rows = try reader.readAllRows(0);
+        defer {
+            for (rows) |row| row.deinit();
+            testing.allocator.free(rows);
+        }
+        for (rows, [_][]const u8{ first, second }) |row, want| {
+            try testing.expectEqualSlices(u8, want, row.values[0].list_val[0].asBytes().?);
         }
     }
 }
@@ -329,9 +414,7 @@ test "only the elements that a list addresses are read" {
     var buffers = [_]?*anyopaque{ &valid, &offsets };
     var lists = array(3, &buffers, &children);
     lists.offset = 1;
-    const want = try written(a, flat, lists, schema);
-    try testing.expectEqualStrings(want, try written(a, node, lists, schema));
-    try testing.expect(std.mem.indexOf(u8, want, "7") != null);
+    for ([_]ColumnDef{ flat, node }) |def| try testing.expectEqualStrings("[5,6,]null,[7,]", try written(a, def, lists, schema));
     lists.length = 4;
     for ([_]ColumnDef{ flat, node }) |def| try testing.expectError(error.IntegerOverflow, written(a, def, lists, schema));
 
@@ -343,9 +426,8 @@ test "only the elements that a list addresses are read" {
     var empty_offsets = [_]i32{ 3, 3, 3 };
     buffers = .{ null, &empty_offsets };
     lists = array(2, &buffers, &children);
-    const empty = try written(a, flat, lists, schema);
-    try testing.expectEqualStrings(empty, try written(a, node, lists, schema));
     for ([_]ColumnDef{ flat, node }) |def| {
+        try testing.expectEqualStrings("[][]", try written(a, def, lists, schema));
         try testing.expectEqualStrings("", try written(a, def, array(0, &no_buffers, &children), schema));
         // The same elements in use.
         empty_offsets = .{ 0, 1, 3 };
