@@ -12,19 +12,20 @@ Real-world Parquet files from various sources for compatibility testing.
 | Metric | Count | Percentage |
 |--------|-------|------------|
 | **Total files** | 229 | |
-| **Currently passing** | 216 | 94.3% |
-| **Currently failing** | 13 | 5.7% |
+| **Currently passing** | 215 | 93.9% |
+| **Currently failing** | 14 | 6.1% |
 
 ### Adjusted Pass Rates
 
 | Scope | Passing | Total | Rate |
 |-------|---------|-------|------|
-| **Supported features only** | 216 | 216 | **100%** |
+| **Supported features only** | 215 | 215 | **100%** |
 
 **Excluded from adjusted rates:**
 - 3 files: Hadoop LZ4 (deprecated, not planned)
 - 7 files: Intentionally malformed/invalid (expected failures)
 - 1 file: A page above the default page size limit
+- 1 file: A footer row count that differs from the row groups'
 - 2 files: Intentionally corrupt checksums (detected by CRC32 verification)
 
 ### Failure Breakdown
@@ -36,6 +37,7 @@ Real-world Parquet files from various sources for compatibility testing.
 | Malformed schema | 1 | Expected failure (PyArrow also fails) |
 | Corrupt checksums | 2 | Detected by CRC32 verification |
 | Above the page size limit | 1 | Expected failure (`AllocationLimits.max_page_size`) |
+| Wrong footer row count | 1 | Expected failure; `pqi` reads the row groups' rows |
 
 ---
 
@@ -43,19 +45,20 @@ Real-world Parquet files from various sources for compatibility testing.
 
 | File | Error Type | Root Cause | Status |
 |------|------------|------------|--------|
-| `hadoop_lz4_compressed.parquet` | UnsupportedCompression | Hadoop LZ4 (deprecated, different from LZ4_RAW) | Not planned |
-| `hadoop_lz4_compressed_larger.parquet` | UnsupportedCompression | Hadoop LZ4 format | Not planned |
-| `non_hadoop_lz4_compressed.parquet` | UnsupportedCompression | Non-standard LZ4 variant | Not planned |
+| `hadoop_lz4_compressed.parquet` | DecompressionError | Hadoop LZ4 (deprecated, different from LZ4_RAW) | Not planned |
+| `hadoop_lz4_compressed_larger.parquet` | DecompressionError | Hadoop LZ4 format | Not planned |
+| `non_hadoop_lz4_compressed.parquet` | DecompressionError | Non-standard LZ4 variant | Not planned |
 | `fixed_length_byte_array.parquet` | EndOfData | Malformed: REQUIRED column with RLE-encoded nulls | Expected failure |
 | `ARROW-GH-41321.parquet` | InvalidBitWidth | Intentionally malformed bit width | Expected failure |
 | `ARROW-RS-GH-6229-DICTHEADER.parquet` | InvalidPageSize | Invalid dictionary header | Expected failure |
 | `ARROW-RS-GH-6229-LEVELS.parquet` | InvalidRowCount | Too few repetition levels (PyArrow also fails) | Expected failure |
 | `ARROW-GH-45185.parquet` | InvalidPageData | Repetition level 1 at the start of a record (PyArrow also fails) | Expected failure |
-| `PARQUET-1481.parquet` | SchemaParseError | Intentionally malformed schema | Expected failure |
+| `PARQUET-1481.parquet` | InvalidPhysicalType | Intentionally malformed schema | Expected failure |
 | `nation.dict-malformed.parquet` | EndOfData | Intentionally corrupted dictionary | Expected failure |
+| `repeated_no_annotation.parquet` | Row count: FAILED | The footer's `num_rows` is 0 and the row group holds 6 rows. The format defines `num_rows` as the rows of the file; `pqi` and PyArrow read the 6 rows | Expected failure |
 | `datapage_v1-corrupt-checksum.parquet` | PageChecksumMismatch | Intentionally corrupt CRC32 | Expected failure |
 | `rle-dict-uncompressed-corrupt-checksum.parquet` | PageChecksumMismatch | Intentionally corrupt CRC32 | Expected failure |
-| `large_string_map.brotli.parquet` | AllocationLimitExceeded | A 3 KB file with a page of about 2 GiB, above the 128 MiB page limit | Expected failure |
+| `large_string_map.brotli.parquet` | NOT CHECKED | A 3 KB file with a page of about 2 GiB, above the 128 MiB page limit | Expected failure |
 
 ### Error Categories
 
@@ -75,7 +78,7 @@ Files from `bad_data/` designed to test error handling:
 - `nation.dict-malformed.parquet` - Corrupted dictionary
 
 #### 3. Corrupt Checksums (Expected Failures)
-Files with intentionally corrupt CRC32 page checksums. Detected because `pq validate` enables checksum verification by default. The library default is `validate_page_checksum: false`.
+Files with intentionally corrupt CRC32 page checksums. Detected because `pqi validate` enables checksum verification by default. The library default is `validate_page_checksum: false`.
 - `datapage_v1-corrupt-checksum.parquet` - Corrupt page CRC
 - `rle-dict-uncompressed-corrupt-checksum.parquet` - Corrupt page CRC
 
@@ -179,19 +182,19 @@ All shredded variant test cases pass validation.
 
 ```bash
 # Validate all files (shows failures only by default)
-cd pq && ./validate-wild.sh
+make validate-wild
 
 # Show all files including passes
-cd pq && ./validate-wild.sh --all
+make validate-wild-all
 
 # Verbose output with details
-cd pq && ./validate-wild.sh --verbose
+./cli/validate-wild.sh --verbose
 
 # Validate single file
-./pq/zig-out/bin/pq validate test-files-wild/file.parquet
+./cli/zig-out/bin/pqi validate test-files-wild/file.parquet
 
 # Get file stats
-./pq/zig-out/bin/pq stats test-files-wild/file.parquet
+./cli/zig-out/bin/pqi stats test-files-wild/file.parquet
 ```
 
 ## Sources

@@ -3,6 +3,9 @@
 //! Usage:
 //!   pqi column <file>                     -- all columns summary
 //!   pqi column <file> <col1> [col2...]    -- detailed view for named columns
+//!
+//! A nested column is named by its dotted path, such as `address.city`; its own name (`city`)
+//! serves when no other column has it.
 
 const std = @import("std");
 const parquet = @import("parquet");
@@ -31,45 +34,80 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
     };
     defer reader.deinit();
 
-    const leaves = try parquet.format.leafColumns(allocator, reader.getSchema());
-    defer allocator.free(leaves);
+    var leaves = try helpers.Leaves.init(allocator, reader.getSchema());
+    defer leaves.deinit();
 
     if (column_names.len == 0) {
-        try printAllColumnsSummary(stdout, &reader, leaves);
+        try printAllColumnsSummary(stdout, &reader, &leaves);
     } else {
-        for (column_names, 0..) |name, i| {
-            const leaf = for (leaves) |leaf| {
-                if (std.mem.eql(u8, leaf.element.name, name)) break leaf;
-            } else {
-                try stderr.print("Error: Column '{s}' not found\n", .{name});
-                try stderr.flush();
-                std.process.exit(1);
-            };
+        // Every name is selected before anything is printed: a bad one ends the command.
+        const selected = try allocator.alloc(usize, column_names.len);
+        defer allocator.free(selected);
+        for (selected, column_names) |*index, name| index.* = try selectLeaf(stderr, &leaves, name);
 
-            try printColumnDetail(stdout, &reader, leaf);
-
-            if (i + 1 < column_names.len) {
-                try stdout.writeAll("\n");
-            }
+        for (selected, 0..) |index, i| {
+            if (i > 0) try stdout.writeAll("\n");
+            try printColumnDetail(stdout, &reader, leaves.columns[index], leaves.path(index));
         }
     }
 
     try stdout.flush();
 }
 
+/// The column that `name` names: the one with that dotted path, or else the one whose own name
+/// it is. Exits with an error when no column or several have it.
+fn selectLeaf(stderr: *std.Io.Writer, leaves: *const helpers.Leaves, name: []const u8) !usize {
+    var matches: Matches = .{ .leaves = leaves, .name = name, .by_path = for (0..leaves.columns.len) |index| {
+        if (leaves.path(index).eql(name)) break true;
+    } else false };
+    if (matches.next()) |first| {
+        var other = matches.next() orelse return first;
+        try stderr.print("Error: Column name '{f}' is ambiguous. Columns with it:\n  {f}\n", .{ helpers.text(name), leaves.path(first) });
+        while (true) {
+            try stderr.print("  {f}\n", .{leaves.path(other)});
+            other = matches.next() orelse break;
+        }
+    } else {
+        try stderr.print("Error: Column '{f}' not found\n", .{helpers.text(name)});
+    }
+    try stderr.flush();
+    std.process.exit(1);
+}
+
+/// The indices of the columns whose dotted path, or else whose own name, is `name`.
+const Matches = struct {
+    leaves: *const helpers.Leaves,
+    name: []const u8,
+    by_path: bool,
+    index: usize = 0,
+
+    fn next(self: *Matches) ?usize {
+        while (self.index < self.leaves.columns.len) {
+            const index = self.index;
+            self.index += 1;
+            const matched = if (self.by_path)
+                self.leaves.path(index).eql(self.name)
+            else
+                std.mem.eql(u8, self.leaves.columns[index].element.name, self.name);
+            if (matched) return index;
+        }
+        return null;
+    }
+};
+
 fn printAllColumnsSummary(
     stdout: *std.Io.Writer,
     reader: *parquet.DynamicReader,
-    leaves: []const parquet.format.ColumnInfo,
+    leaves: *const helpers.Leaves,
 ) !void {
     var logical_type_buf: [64]u8 = undefined;
 
-    for (leaves, 0..) |leaf, col_idx| {
+    for (leaves.columns, 0..) |leaf, col_idx| {
         const elem = leaf.element;
 
         try stdout.print("{f}: {s}", .{
-            helpers.text(elem.name),
-            helpers.physicalTypeToString(elem.type_.?),
+            leaves.path(col_idx),
+            helpers.physicalTypeToString(leaf.physicalType()),
         });
 
         if (elem.logical_type) |lt| {
@@ -117,13 +155,14 @@ fn printColumnDetail(
     stdout: *std.Io.Writer,
     reader: *parquet.DynamicReader,
     leaf: parquet.format.ColumnInfo,
+    path: helpers.Leaves.Path,
 ) !void {
     const elem = leaf.element;
 
     var logical_type_buf: [64]u8 = undefined;
 
-    try stdout.print("Column: {f}\n", .{helpers.text(elem.name)});
-    try stdout.print("  Physical type: {s}\n", .{helpers.physicalTypeToString(elem.type_.?)});
+    try stdout.print("Column: {f}\n", .{path});
+    try stdout.print("  Physical type: {s}\n", .{helpers.physicalTypeToString(leaf.physicalType())});
     if (elem.logical_type) |lt| {
         try stdout.print("  Logical type:  {f}\n", .{helpers.text(lt.toDetailedString(&logical_type_buf))});
     }
@@ -169,12 +208,12 @@ fn printColumnDetail(
             }
             if (stats.getMinBytes() != null) {
                 try stdout.writeAll("    Min:          ");
-                try helpers.printStatValue(stdout, stats.getMinBytes(), elem);
+                try helpers.printStatValue(stdout, stats.getMinBytes(), leaf);
                 try stdout.writeAll("\n");
             }
             if (stats.getMaxBytes() != null) {
                 try stdout.writeAll("    Max:          ");
-                try helpers.printStatValue(stdout, stats.getMaxBytes(), elem);
+                try helpers.printStatValue(stdout, stats.getMaxBytes(), leaf);
                 try stdout.writeAll("\n");
             }
         }

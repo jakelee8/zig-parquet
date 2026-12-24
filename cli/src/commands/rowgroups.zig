@@ -4,7 +4,6 @@ const std = @import("std");
 const parquet = @import("parquet");
 const safe = parquet.safe;
 const helpers = @import("../helpers.zig");
-const cat = @import("cat.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !void {
     var stdout_buf: [8192]u8 = undefined;
@@ -29,10 +28,8 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     };
     defer reader.deinit();
 
-    const col_names = cat.getTopLevelColumnNames(allocator, reader.getSchema()) catch &.{};
-    defer allocator.free(col_names);
-    const leaves = try parquet.format.leafColumns(allocator, reader.getSchema());
-    defer allocator.free(leaves);
+    var leaves = try helpers.Leaves.init(allocator, reader.getSchema());
+    defer leaves.deinit();
 
     for (reader.metadata.row_groups, 0..) |rg, rg_idx| {
         try stdout.print("Row Group {}: {} rows\n", .{ rg_idx, rg.num_rows });
@@ -59,10 +56,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
         for (rg.columns, 0..) |col, col_idx| {
             const meta = col.meta_data orelse continue;
 
-            const col_name = if (col_idx < col_names.len) col_names[col_idx] else "?";
             try stdout.print("    [{:>2}] {f} ({s}, {s})\n", .{
                 col_idx,
-                helpers.text(col_name),
+                leaves.path(col_idx),
                 helpers.physicalTypeToString(meta.type_),
                 helpers.codecToString(meta.codec),
             });
@@ -92,12 +88,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
 
             // Min/max from statistics
             if (meta.statistics) |stats| {
-                const element = if (col_idx < leaves.len) leaves[col_idx].element else null;
+                const column = leaves.column(col_idx);
                 if (stats.getMinBytes() != null or stats.getMaxBytes() != null) {
                     try stdout.writeAll("         min: ");
-                    try helpers.printStatValue(stdout, stats.getMinBytes(), element);
+                    try helpers.printStatValue(stdout, stats.getMinBytes(), column);
                     try stdout.writeAll(", max: ");
-                    try helpers.printStatValue(stdout, stats.getMaxBytes(), element);
+                    try helpers.printStatValue(stdout, stats.getMaxBytes(), column);
                     try stdout.writeAll("\n");
                 }
             }

@@ -1,7 +1,9 @@
 # Freestanding WASM Example
 
-Build verification for `wasm32-freestanding` targets. This compiles the parquet
-library with `codecs=none` and exposes the freestanding WASM API.
+Build verification for `wasm32-freestanding` targets. It builds the library's freestanding
+WASM module (the `parquet_freestanding` artifact of the `parquet` dependency, which has no
+compression codecs) and runs it from a host script. A module that imports `parquet` gets
+none of the WASM exports, so a host loads this artifact.
 
 ## Build
 
@@ -9,7 +11,7 @@ library with `codecs=none` and exposes the freestanding WASM API.
 zig build
 ```
 
-The resulting `.wasm` file is at `zig-out/bin/parquet_freestanding_demo.wasm`.
+The resulting `.wasm` file is at `zig-out/bin/parquet_freestanding.wasm`.
 
 ## Host Requirements
 

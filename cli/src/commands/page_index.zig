@@ -6,7 +6,6 @@
 const std = @import("std");
 const parquet = @import("parquet");
 const helpers = @import("../helpers.zig");
-const cat = @import("cat.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !void {
     var stdout_buf: [8192]u8 = undefined;
@@ -31,34 +30,34 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     };
     defer reader.deinit();
 
-    const schema = reader.getSchema();
-    const col_names = cat.getTopLevelColumnNames(allocator, schema) catch &.{};
-    defer allocator.free(col_names);
-    const leaves = try parquet.format.leafColumns(allocator, schema);
-    defer allocator.free(leaves);
+    var leaves = try helpers.Leaves.init(allocator, reader.getSchema());
+    defer leaves.deinit();
 
     var pir = parquet.PageIndexReader.init(allocator, reader.getSource());
 
     var total_indexed: usize = 0;
     var total_pages: usize = 0;
+    var damaged = false;
 
     for (reader.metadata.row_groups, 0..) |rg, rg_idx| {
         for (rg.columns, 0..) |chunk, col_idx| {
-            const col_name = if (col_idx < col_names.len) col_names[col_idx] else "?";
+            const col_name = leaves.path(col_idx);
 
             const has_oi = chunk.offset_index_offset != null;
             const has_ci = chunk.column_index_offset != null;
             if (!has_oi and !has_ci) {
-                try stdout.print("rg={d} col={d} ({f}): no page index\n", .{ rg_idx, col_idx, helpers.text(col_name) });
+                try stdout.print("rg={d} col={d} ({f}): no page index\n", .{ rg_idx, col_idx, col_name });
                 continue;
             }
 
             const oi_opt = pir.readOffsetIndex(&chunk) catch |err| {
                 try stderr.print("Error reading offset index for rg={d} col={d}: {}\n", .{ rg_idx, col_idx, err });
+                damaged = true;
                 continue;
             };
             const ci_opt = pir.readColumnIndex(&chunk) catch |err| blk: {
-                try stderr.print("Warning: could not read column index for rg={d} col={d}: {}\n", .{ rg_idx, col_idx, err });
+                try stderr.print("Error reading column index for rg={d} col={d}: {}\n", .{ rg_idx, col_idx, err });
+                damaged = true;
                 break :blk null;
             };
             var oi = oi_opt orelse continue;
@@ -75,7 +74,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
             const boundary_str = if (ci_holder) |ci| boundaryOrderString(ci.boundary_order) else "n/a";
             try stdout.print(
                 "rg={d} col={d} ({f}): pages={d} boundary={s}\n",
-                .{ rg_idx, col_idx, helpers.text(col_name), oi.page_locations.len, boundary_str },
+                .{ rg_idx, col_idx, col_name, oi.page_locations.len, boundary_str },
             );
 
             for (oi.page_locations, 0..) |loc, i| {
@@ -94,10 +93,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
                         try stdout.writeAll(" min=<missing> max=<missing>");
                     } else {
                         try stdout.writeAll(" min=");
-                        const element = if (col_idx < leaves.len) leaves[col_idx].element else null;
-                        try helpers.printStatValue(stdout, ci.min_values[i], element);
+                        const column = leaves.column(col_idx);
+                        try helpers.printStatValue(stdout, ci.min_values[i], column);
                         try stdout.writeAll(" max=");
-                        try helpers.printStatValue(stdout, ci.max_values[i], element);
+                        try helpers.printStatValue(stdout, ci.max_values[i], column);
                     }
                     if (ci.null_counts) |ncs| {
                         if (i < ncs.len) try stdout.print(" nulls={d}", .{ncs[i]});
@@ -108,13 +107,17 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
         }
     }
 
-    if (total_indexed == 0) {
-        try stdout.writeAll("\nFile has no page indexes.\n");
-    } else {
+    if (total_indexed > 0) {
         try stdout.print("\nSummary: {d} indexed column chunks, {d} total pages.\n", .{ total_indexed, total_pages });
+    } else if (!damaged) {
+        try stdout.writeAll("\nFile has no page indexes.\n");
     }
 
     try stdout.flush();
+    if (damaged) {
+        try stderr.flush();
+        std.process.exit(1);
+    }
 }
 
 fn boundaryOrderString(o: parquet.format.BoundaryOrder) []const u8 {

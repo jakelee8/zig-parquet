@@ -412,14 +412,7 @@ pub const DecimalValue = struct {
     }
 
     /// Format decimal as a string (for debugging and std.fmt)
-    pub fn format(
-        self: DecimalValue,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+    pub fn format(self: DecimalValue, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("{d}", .{self.toF64()});
     }
 };
@@ -573,14 +566,7 @@ pub fn Decimal(comptime precision: comptime_int, comptime scale: comptime_int) t
         }
 
         /// Format decimal as a string (for debugging and std.fmt)
-        pub fn format(
-            self: Self,
-            comptime fmt: []const u8,
-            options: std.fmt.FormatOptions,
-            writer: anytype,
-        ) !void {
-            _ = fmt;
-            _ = options;
+        pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.print("{d}", .{self.toF64()});
         }
     };
@@ -675,14 +661,7 @@ pub const Interval = struct {
     }
 
     /// Format interval for display
-    pub fn format(
-        self: Interval,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+    pub fn format(self: Interval, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("P", .{});
         if (self.months > 0) {
             try writer.print("{}M", .{self.months});
@@ -794,12 +773,7 @@ pub fn Optional(comptime T: type) type {
         }
 
         /// Format for printing
-        pub fn format(
-            self: Self,
-            comptime _: []const u8,
-            _: std.fmt.FormatOptions,
-            writer: anytype,
-        ) !void {
+        pub fn format(self: Self, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             switch (self) {
                 .value => |v| {
                     if (T == []const u8) {
@@ -824,6 +798,18 @@ pub fn Optional(comptime T: type) type {
             }
         }
     };
+}
+
+test "values with a format function print with {f}" {
+    var buf: [128]u8 = undefined;
+    const printed = try std.fmt.bufPrint(&buf, "{f} {f} {f} {f} {f}", .{
+        try DecimalValue.fromBytes(&.{ 0x30, 0x39 }, 5, 2),
+        Decimal(9, 2).fromUnscaled(-150),
+        Interval.fromComponents(1, 2, 3_600_001),
+        Optional(f64){ .value = std.math.inf(f64) },
+        Optional([]const u8){ .null_value = {} },
+    });
+    try std.testing.expectEqualStrings("123.45 -1.5 P1M2DT1H0.001S inf null", printed);
 }
 
 /// Categorized error sets — see core/errors.zig for definitions.

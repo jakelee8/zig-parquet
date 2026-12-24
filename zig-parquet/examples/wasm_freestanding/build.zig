@@ -3,30 +3,12 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
+    // The WASM exports are compiled only into the package's own WASM artifacts.
     const parquet_dep = b.dependency("parquet", .{
-        .target = b.resolveTargetQuery(.{
-            .cpu_arch = .wasm32,
-            .os_tag = .freestanding,
-        }),
         .optimize = optimize,
         .codecs = "none",
+        .wasm_freestanding = true,
     });
 
-    const exe = b.addExecutable(.{
-        .name = "parquet_freestanding_demo",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = b.resolveTargetQuery(.{
-                .cpu_arch = .wasm32,
-                .os_tag = .freestanding,
-            }),
-            .optimize = optimize,
-        }),
-    });
-
-    exe.root_module.addImport("parquet", parquet_dep.module("parquet"));
-    exe.entry = .disabled;
-    exe.rdynamic = true;
-
-    b.installArtifact(exe);
+    b.installArtifact(parquet_dep.artifact("parquet_freestanding"));
 }

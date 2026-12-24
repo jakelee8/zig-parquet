@@ -31,7 +31,7 @@ If you need Parquet support inside a native application, zig-parquet is a straig
 - **Schema-Agnostic Reading** - Read any Parquet file without knowing the schema at compile time
 - **Column Statistics** - Min/max/null_count in column metadata
 - **Page Index** - Read and write OffsetIndex + ColumnIndex; `readRowsFiltered` skips pages whose min/max can't match a predicate, reading only needed byte ranges
-- **Page-Level CRC Checksums** - Written by default, validated on read
+- **Page-Level CRC Checksums** - Written by default; reads validate them when asked (`.checksum = .{ .validate_page_checksum = true }`), as `pqi validate` does
 - **Key-Value Metadata** - Read and write arbitrary file-level metadata
 - **DataPage V1 and V2** - Read both page formats; write uses V1
 - **Buffer and Callback Transports** - Read/write from memory, files, or custom I/O backends
@@ -419,7 +419,7 @@ try writer.addColumnNested("items", items, .{});
 ```
 
 Supports lists, structs, maps, and arbitrary nesting depth (e.g., `list<map<string, list<struct<...>>>>`).
-See `examples/basic/03_nested_types.zig` for a complete example.
+See `examples/basic/src/03_nested_types.zig` for a complete example.
 
 ## Compression
 
@@ -471,7 +471,7 @@ Global defaults apply to any column/leaf without an explicit override:
 
 ```zig
 writer.setUseDictionary(false);        // disable dictionary encoding globally
-writer.setIntEncoding(.delta_binary_packed);  // default for int columns
+try writer.setIntEncoding(.delta_binary_packed);  // default for int columns
 writer.setMaxPageSize(1_048_576);      // 1MB page size limit
 ```
 
@@ -481,10 +481,10 @@ Pure Zig, all five compression codecs, no C compiler required. Measured with `Re
 
 | Target | Size |
 |--------|------|
-| Static library (macOS arm64) | 1,296 KB |
-| WASM (brotli-compressed) | 203 KB |
+| Static library (macOS arm64) | 1,248 KB |
+| WASM (brotli-compressed) | 204 KB |
 
-The 1,296 KB figure includes all five Zig codecs. Per-codec cost on top of a 1,010 KB codec-less baseline ranges from 3 KB for lz4 to 170 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown.
+The 1,248 KB figure includes all five Zig codecs. Per-codec cost on top of a 946 KB codec-less baseline ranges from 4 KB for lz4 to 166 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown and the commands that give these sizes.
 
 ## Spec Coverage
 
@@ -606,8 +606,8 @@ pqi rowgroups data.parquet
 # File size breakdown
 pqi size data.parquet
 
-# Column detail across row groups
-pqi column data.parquet price quantity
+# Column detail across row groups; a nested column is named by its dotted path
+pqi column data.parquet price quantity address.city
 
 # Validate file integrity
 pqi validate data.parquet
