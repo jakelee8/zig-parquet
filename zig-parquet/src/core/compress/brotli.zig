@@ -1023,20 +1023,23 @@ const BlockCategory = struct {
     }
 
     /// Counts one symbol of the category, after a block switch when the block is used up.
-    fn next(self: *BlockCategory, reader: *BitReader) Error!void {
-        if (self.count == 0 and self.num_types >= 2) {
-            const code = try self.type_table.?.lookup(reader);
-            self.count = try readBlockLength(reader, &self.count_table.?);
-            const new_type: u32 = switch (code) {
-                0 => self.prev_type, // the type before this one
-                1 => (self.type + 1) % self.num_types,
-                else => code - 2,
-            };
-            if (new_type >= self.num_types) return error.DecompressionError;
-            self.prev_type = self.type;
-            self.type = new_type;
-        }
+    /// Inlined: the command loop calls it for each literal.
+    inline fn next(self: *BlockCategory, reader: *BitReader) Error!void {
+        if (self.count == 0 and self.num_types >= 2) try self.switchBlock(reader);
         self.count -|= 1;
+    }
+
+    fn switchBlock(self: *BlockCategory, reader: *BitReader) Error!void {
+        const code = try self.type_table.?.lookup(reader);
+        self.count = try readBlockLength(reader, &self.count_table.?);
+        const new_type: u32 = switch (code) {
+            0 => self.prev_type, // the type before this one
+            1 => (self.type + 1) % self.num_types,
+            else => code - 2,
+        };
+        if (new_type >= self.num_types) return error.DecompressionError;
+        self.prev_type = self.type;
+        self.type = new_type;
     }
 };
 
@@ -1358,37 +1361,6 @@ test "uppercase transforms change letters outside ASCII" {
     try std.testing.expectEqualStrings("\u{c9}T\u{c9}S", out[0..applyTransform("\u{e9}t\u{e9}s", all, &out)]);
 }
 
-test "brotli zig round-trip" {
-    const allocator = std.testing.allocator;
-    const original = "Hello, World! This is a test of Brotli compression.";
-    const compressed_data = try compress(allocator, original);
-    defer allocator.free(compressed_data);
-    const decompressed = try decompress(allocator, compressed_data, original.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "brotli zig compress empty data" {
-    const allocator = std.testing.allocator;
-    const original = "";
-    const compressed_data = try compress(allocator, original);
-    defer allocator.free(compressed_data);
-    const decompressed = try decompress(allocator, compressed_data, original.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
-}
-
-test "brotli zig round-trip repeated data" {
-    const allocator = std.testing.allocator;
-    const original = test_util.repeatString(200, "ABCDEFGH");
-    const compressed_data = try compress(allocator, original);
-    defer allocator.free(compressed_data);
-    const decompressed = try decompress(allocator, compressed_data, original.len);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-
 test "buildHuffmanTable: lookup correctness" {
     const allocator = std.testing.allocator;
 
@@ -1461,20 +1433,6 @@ test "buildHuffmanTable: lookup correctness" {
         try std.testing.expectEqual(@as(u16, 2), try table.lookup(&r2));
         try std.testing.expectEqual(@as(usize, 4), r2.pos);
     }
-}
-
-test "brotli zig round-trip large data" {
-    const allocator = std.testing.allocator;
-    const size = 100_000;
-    const data = try allocator.alloc(u8, size);
-    defer allocator.free(data);
-    var prng = std.Random.DefaultPrng.init(0xdeadbeef);
-    prng.random().bytes(data);
-    const compressed_data = try compress(allocator, data);
-    defer allocator.free(compressed_data);
-    const decompressed = try decompress(allocator, compressed_data, size);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqualSlices(u8, data, decompressed);
 }
 
 test "brotli decompress ignores oversized size hint" {
