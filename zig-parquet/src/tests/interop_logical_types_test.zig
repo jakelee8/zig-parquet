@@ -11,6 +11,13 @@ const read_helpers = @import("read_helpers.zig");
 const TestFile = read_helpers.TestFile;
 const freeRows = read_helpers.freeRows;
 
+/// The `tag` annotation of `element`, which must have one.
+fn annotation(element: format.SchemaElement, comptime tag: std.meta.Tag(format.LogicalType)) !@FieldType(format.LogicalType, @tagName(tag)) {
+    const logical_type = element.logical_type orelse return error.WrongLogicalType;
+    if (logical_type != tag) return error.WrongLogicalType;
+    return @field(logical_type, @tagName(tag));
+}
+
 test "read PyArrow STRING logical type" {
     const allocator = std.testing.allocator;
 
@@ -28,19 +35,11 @@ test "read PyArrow STRING logical type" {
     // str_col - STRING logical type
     const str_col_schema = schema[1];
     try std.testing.expectEqual(format.PhysicalType.byte_array, str_col_schema.type_.?);
-    try std.testing.expect(str_col_schema.logical_type != null);
-    switch (str_col_schema.logical_type.?) {
-        .string => {}, // Expected
-        else => return error.WrongLogicalType,
-    }
+    try annotation(str_col_schema, .string);
 
     // str_required - also STRING
     const str_req_schema = schema[2];
-    try std.testing.expect(str_req_schema.logical_type != null);
-    switch (str_req_schema.logical_type.?) {
-        .string => {}, // Expected
-        else => return error.WrongLogicalType,
-    }
+    try annotation(str_req_schema, .string);
 
     // Read and verify data
     const rows = try reader.readAllRows(0);
@@ -68,11 +67,7 @@ test "read PyArrow DATE logical type" {
     const date_col_schema = schema[1];
 
     try std.testing.expectEqual(format.PhysicalType.int32, date_col_schema.type_.?);
-    try std.testing.expect(date_col_schema.logical_type != null);
-    switch (date_col_schema.logical_type.?) {
-        .date => {}, // Expected
-        else => return error.WrongLogicalType,
-    }
+    try annotation(date_col_schema, .date);
 
     // Read and verify data (days since epoch)
     const rows = try reader.readAllRows(0);
@@ -103,61 +98,18 @@ test "read PyArrow TIMESTAMP logical type" {
 
     const schema = reader.getSchema();
 
-    // ts_millis_utc - TIMESTAMP(MILLIS, UTC)
-    {
-        const ts_schema = schema[1];
-        try std.testing.expectEqual(format.PhysicalType.int64, ts_schema.type_.?);
-        try std.testing.expect(ts_schema.logical_type != null);
-
-        switch (ts_schema.logical_type.?) {
-            .timestamp => |ts| {
-                try std.testing.expect(ts.is_adjusted_to_utc);
-                try std.testing.expectEqual(format.TimeUnit.millis, ts.unit);
-            },
-            else => return error.WrongLogicalType,
-        }
-    }
-
-    // ts_micros_utc - TIMESTAMP(MICROS, UTC)
-    {
-        const ts_schema = schema[2];
-        try std.testing.expect(ts_schema.logical_type != null);
-
-        switch (ts_schema.logical_type.?) {
-            .timestamp => |ts| {
-                try std.testing.expect(ts.is_adjusted_to_utc);
-                try std.testing.expectEqual(format.TimeUnit.micros, ts.unit);
-            },
-            else => return error.WrongLogicalType,
-        }
-    }
-
-    // ts_nanos_utc - TIMESTAMP(NANOS, UTC)
-    {
-        const ts_schema = schema[3];
-        try std.testing.expect(ts_schema.logical_type != null);
-
-        switch (ts_schema.logical_type.?) {
-            .timestamp => |ts| {
-                try std.testing.expect(ts.is_adjusted_to_utc);
-                try std.testing.expectEqual(format.TimeUnit.nanos, ts.unit);
-            },
-            else => return error.WrongLogicalType,
-        }
-    }
-
-    // ts_micros_local - TIMESTAMP(MICROS, LOCAL)
-    {
-        const ts_schema = schema[4];
-        try std.testing.expect(ts_schema.logical_type != null);
-
-        switch (ts_schema.logical_type.?) {
-            .timestamp => |ts| {
-                try std.testing.expect(!ts.is_adjusted_to_utc);
-                try std.testing.expectEqual(format.TimeUnit.micros, ts.unit);
-            },
-            else => return error.WrongLogicalType,
-        }
+    const timestamps = [_]struct { column: usize, utc: bool, unit: format.TimeUnit }{
+        .{ .column = 1, .utc = true, .unit = .millis },
+        .{ .column = 2, .utc = true, .unit = .micros },
+        .{ .column = 3, .utc = true, .unit = .nanos },
+        .{ .column = 4, .utc = false, .unit = .micros },
+    };
+    try std.testing.expectEqual(format.PhysicalType.int64, schema[1].type_.?);
+    for (timestamps) |want| {
+        errdefer std.debug.print("schema element {d}\n", .{want.column});
+        const timestamp = try annotation(schema[want.column], .timestamp);
+        try std.testing.expectEqual(want.utc, timestamp.is_adjusted_to_utc);
+        try std.testing.expectEqual(want.unit, timestamp.unit);
     }
 
     // Read millis column and verify data
@@ -182,46 +134,15 @@ test "read PyArrow TIME logical type" {
 
     const schema = reader.getSchema();
 
-    // time_millis - TIME(MILLIS) uses INT32
-    {
-        const time_schema = schema[1];
-        try std.testing.expectEqual(format.PhysicalType.int32, time_schema.type_.?);
-        try std.testing.expect(time_schema.logical_type != null);
-
-        switch (time_schema.logical_type.?) {
-            .time => |t| {
-                try std.testing.expectEqual(format.TimeUnit.millis, t.unit);
-            },
-            else => return error.WrongLogicalType,
-        }
-    }
-
-    // time_micros - TIME(MICROS) uses INT64
-    {
-        const time_schema = schema[2];
-        try std.testing.expectEqual(format.PhysicalType.int64, time_schema.type_.?);
-        try std.testing.expect(time_schema.logical_type != null);
-
-        switch (time_schema.logical_type.?) {
-            .time => |t| {
-                try std.testing.expectEqual(format.TimeUnit.micros, t.unit);
-            },
-            else => return error.WrongLogicalType,
-        }
-    }
-
-    // time_nanos - TIME(NANOS) uses INT64
-    {
-        const time_schema = schema[3];
-        try std.testing.expectEqual(format.PhysicalType.int64, time_schema.type_.?);
-        try std.testing.expect(time_schema.logical_type != null);
-
-        switch (time_schema.logical_type.?) {
-            .time => |t| {
-                try std.testing.expectEqual(format.TimeUnit.nanos, t.unit);
-            },
-            else => return error.WrongLogicalType,
-        }
+    const times = [_]struct { column: usize, physical: format.PhysicalType, unit: format.TimeUnit }{
+        .{ .column = 1, .physical = .int32, .unit = .millis },
+        .{ .column = 2, .physical = .int64, .unit = .micros },
+        .{ .column = 3, .physical = .int64, .unit = .nanos },
+    };
+    for (times) |want| {
+        errdefer std.debug.print("schema element {d}\n", .{want.column});
+        try std.testing.expectEqual(want.physical, schema[want.column].type_.?);
+        try std.testing.expectEqual(want.unit, (try annotation(schema[want.column], .time)).unit);
     }
 
     // Read all rows and verify millis column (col 0, INT32)
@@ -252,46 +173,16 @@ test "read PyArrow DECIMAL logical type" {
 
     const schema = reader.getSchema();
 
-    // decimal_9_2 - DECIMAL(9,2) should use INT32 or FIXED_LEN_BYTE_ARRAY
-    {
-        const dec_schema = schema[1];
-        try std.testing.expect(dec_schema.logical_type != null);
-
-        switch (dec_schema.logical_type.?) {
-            .decimal => |d| {
-                try std.testing.expectEqual(@as(i32, 9), d.precision);
-                try std.testing.expectEqual(@as(i32, 2), d.scale);
-            },
-            else => return error.WrongLogicalType,
-        }
-    }
-
-    // decimal_18_4 - DECIMAL(18,4) should use INT64 or FIXED_LEN_BYTE_ARRAY
-    {
-        const dec_schema = schema[2];
-        try std.testing.expect(dec_schema.logical_type != null);
-
-        switch (dec_schema.logical_type.?) {
-            .decimal => |d| {
-                try std.testing.expectEqual(@as(i32, 18), d.precision);
-                try std.testing.expectEqual(@as(i32, 4), d.scale);
-            },
-            else => return error.WrongLogicalType,
-        }
-    }
-
-    // decimal_38_10 - DECIMAL(38,10) requires FIXED_LEN_BYTE_ARRAY
-    {
-        const dec_schema = schema[3];
-        try std.testing.expect(dec_schema.logical_type != null);
-
-        switch (dec_schema.logical_type.?) {
-            .decimal => |d| {
-                try std.testing.expectEqual(@as(i32, 38), d.precision);
-                try std.testing.expectEqual(@as(i32, 10), d.scale);
-            },
-            else => return error.WrongLogicalType,
-        }
+    const decimals = [_]struct { column: usize, precision: i32, scale: i32 }{
+        .{ .column = 1, .precision = 9, .scale = 2 },
+        .{ .column = 2, .precision = 18, .scale = 4 },
+        .{ .column = 3, .precision = 38, .scale = 10 },
+    };
+    for (decimals) |want| {
+        errdefer std.debug.print("schema element {d}\n", .{want.column});
+        const decimal = try annotation(schema[want.column], .decimal);
+        try std.testing.expectEqual(want.precision, decimal.precision);
+        try std.testing.expectEqual(want.scale, decimal.scale);
     }
 }
 
@@ -306,49 +197,18 @@ test "read PyArrow INT types logical type" {
 
     const schema = reader.getSchema();
 
-    // int8_col - INT(8, signed)
-    {
-        const int_schema = schema[1];
-        try std.testing.expectEqual(format.PhysicalType.int32, int_schema.type_.?);
-        try std.testing.expect(int_schema.logical_type != null);
-
-        switch (int_schema.logical_type.?) {
-            .int => |i| {
-                try std.testing.expectEqual(@as(i8, 8), i.bit_width);
-                try std.testing.expect(i.is_signed);
-            },
-            else => return error.WrongLogicalType,
-        }
-    }
-
-    // uint8_col - INT(8, unsigned)
-    {
-        const int_schema = schema[5];
-        try std.testing.expectEqual(format.PhysicalType.int32, int_schema.type_.?);
-        try std.testing.expect(int_schema.logical_type != null);
-
-        switch (int_schema.logical_type.?) {
-            .int => |i| {
-                try std.testing.expectEqual(@as(i8, 8), i.bit_width);
-                try std.testing.expect(!i.is_signed);
-            },
-            else => return error.WrongLogicalType,
-        }
-    }
-
-    // uint64_col - INT(64, unsigned)
-    {
-        const int_schema = schema[8];
-        try std.testing.expectEqual(format.PhysicalType.int64, int_schema.type_.?);
-        try std.testing.expect(int_schema.logical_type != null);
-
-        switch (int_schema.logical_type.?) {
-            .int => |i| {
-                try std.testing.expectEqual(@as(i8, 64), i.bit_width);
-                try std.testing.expect(!i.is_signed);
-            },
-            else => return error.WrongLogicalType,
-        }
+    // int8_col, uint8_col and uint64_col
+    const integers = [_]struct { column: usize, physical: format.PhysicalType, bit_width: i8, signed: bool }{
+        .{ .column = 1, .physical = .int32, .bit_width = 8, .signed = true },
+        .{ .column = 5, .physical = .int32, .bit_width = 8, .signed = false },
+        .{ .column = 8, .physical = .int64, .bit_width = 64, .signed = false },
+    };
+    for (integers) |want| {
+        errdefer std.debug.print("schema element {d}\n", .{want.column});
+        try std.testing.expectEqual(want.physical, schema[want.column].type_.?);
+        const int = try annotation(schema[want.column], .int);
+        try std.testing.expectEqual(want.bit_width, int.bit_width);
+        try std.testing.expectEqual(want.signed, int.is_signed);
     }
 
     // Read int8 data and verify (col 0)
@@ -376,12 +236,7 @@ test "read PyArrow FLOAT16 logical type" {
     const f16_schema = schema[1];
     try std.testing.expectEqual(format.PhysicalType.fixed_len_byte_array, f16_schema.type_.?);
     try std.testing.expectEqual(@as(?i32, 2), f16_schema.type_length);
-    try std.testing.expect(f16_schema.logical_type != null);
-
-    switch (f16_schema.logical_type.?) {
-        .float16 => {}, // Expected
-        else => return error.WrongLogicalType,
-    }
+    try annotation(f16_schema, .float16);
 
     // Read data and verify it's 2-byte values
     const rows = try reader.readAllRows(0);

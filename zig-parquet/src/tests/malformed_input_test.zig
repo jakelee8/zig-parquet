@@ -19,6 +19,7 @@ const delta_encoder = @import("../core/encoding/delta_binary_packed_encoder.zig"
 const delta_decoder = @import("../core/encoding/delta_binary_packed.zig");
 const wkb = @import("../core/geo/wkb.zig");
 const read_helpers = @import("read_helpers.zig");
+const Written = read_helpers.Written;
 const freeRows = read_helpers.freeRows;
 
 const testing = std.testing;
@@ -891,14 +892,9 @@ test "nested large lists are read with 64-bit offsets" {
     var writer = try parquet.writeToBuffer(testing.allocator, columns);
     defer writer.deinit();
     try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{outer}, &.{outer_schema});
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
-    defer freeRows(testing.allocator, rows);
+    var file = try Written.close(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(2, rows.len);
     const first = rows[0].values[0].list_val;
     try testing.expectEqual(2, first.len);
@@ -928,14 +924,9 @@ test "a row rejected by addRow leaves nothing behind" {
     try writer.setInt32(0, 3);
     try writer.setInt32(1, 4);
     try writer.addRow();
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
-    defer freeRows(testing.allocator, rows);
+    var file = try Written.close(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(2, rows.len);
     for (rows, 0..) |row, r| for (row.values, 0..) |value, c| {
         try testing.expectEqual(@as(i32, @intCast(r * 2 + c + 1)), value.int32_val);
@@ -1006,14 +997,9 @@ test "a list after a longer sibling list starts at its own row" {
         }
         try writer.addRow();
     }
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
-    defer freeRows(testing.allocator, rows);
+    var file = try Written.close(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(rows_written, rows.len);
     for (rows, 0..) |row, i| for (row.values) |column| {
         try testing.expectEqual(1, column.list_val.len);

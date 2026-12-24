@@ -29,3 +29,26 @@ pub fn freeRows(allocator: std.mem.Allocator, rows: []parquet.Row) void {
     for (rows) |row| row.deinit();
     allocator.free(rows);
 }
+
+/// Closes a writer to a buffer of `std.testing.allocator`, and reads row group 0 of its file.
+pub const Written = struct {
+    bytes: []u8,
+    reader: parquet.DynamicReader,
+    rows: []parquet.Row,
+
+    pub fn close(writer: anytype) !Written {
+        const allocator = std.testing.allocator;
+        try writer.close();
+        const bytes = try writer.toOwnedSlice();
+        errdefer allocator.free(bytes);
+        var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
+        errdefer reader.deinit();
+        return .{ .bytes = bytes, .reader = reader, .rows = try reader.readAllRows(0) };
+    }
+
+    pub fn deinit(self: *Written) void {
+        freeRows(std.testing.allocator, self.rows);
+        self.reader.deinit();
+        std.testing.allocator.free(self.bytes);
+    }
+};

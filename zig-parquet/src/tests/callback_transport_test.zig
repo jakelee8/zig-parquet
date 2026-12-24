@@ -30,6 +30,10 @@ const MemorySource = struct {
         const self: *MemorySource = @ptrCast(@alignCast(ctx));
         return self.data.len;
     }
+
+    fn callbackReader(self: *MemorySource) CallbackReader {
+        return .{ .ctx = @ptrCast(self), .read_at_fn = readAt, .size_fn = size };
+    }
 };
 
 /// In-memory sink for testing CallbackWriter.
@@ -60,6 +64,10 @@ const MemorySink = struct {
     fn getWritten(self: *const MemorySink) []const u8 {
         return self.buffer.items;
     }
+
+    fn callbackWriter(self: *MemorySink) CallbackWriter {
+        return .{ .ctx = @ptrCast(self), .write_fn = write, .close_fn = close };
+    }
 };
 
 // =============================================================================
@@ -75,11 +83,7 @@ test "CallbackWriter basic write" {
     var sink = MemorySink.init(allocator);
     defer sink.deinit();
 
-    var cb = CallbackWriter{
-        .ctx = @ptrCast(&sink),
-        .write_fn = MemorySink.write,
-        .close_fn = MemorySink.close,
-    };
+    var cb = sink.callbackWriter();
     const target = cb.target();
 
     try target.write("Hello");
@@ -119,11 +123,7 @@ test "callback round-trip: Writer -> Reader" {
     var sink = MemorySink.init(allocator);
     defer sink.deinit();
 
-    var cb_writer = CallbackWriter{
-        .ctx = @ptrCast(&sink),
-        .write_fn = MemorySink.write,
-        .close_fn = MemorySink.close,
-    };
+    var cb_writer = sink.callbackWriter();
 
     var writer = try parquet.Writer.initWithTarget(allocator, cb_writer.target(), &.{
         .{ .name = "id", .type_ = .int32, .optional = false },
@@ -140,11 +140,7 @@ test "callback round-trip: Writer -> Reader" {
     // Read back via callbacks
     const written = sink.getWritten();
     var source = MemorySource{ .data = written };
-    var cb_reader = CallbackReader{
-        .ctx = @ptrCast(&source),
-        .read_at_fn = MemorySource.readAt,
-        .size_fn = MemorySource.size,
-    };
+    var cb_reader = source.callbackReader();
 
     var reader = try parquet.DynamicReader.initFromSeekable(allocator, cb_reader.reader(), .{});
     defer reader.deinit();
@@ -167,11 +163,7 @@ test "callback round-trip: DynamicWriter -> DynamicReader" {
     var sink = MemorySink.init(allocator);
     defer sink.deinit();
 
-    var cb_writer = CallbackWriter{
-        .ctx = @ptrCast(&sink),
-        .write_fn = MemorySink.write,
-        .close_fn = MemorySink.close,
-    };
+    var cb_writer = sink.callbackWriter();
 
     var writer = parquet.DynamicWriter.init(allocator, cb_writer.target());
     defer writer.deinit();
@@ -198,11 +190,7 @@ test "callback round-trip: DynamicWriter -> DynamicReader" {
     // Read back via callbacks using DynamicReader
     const written = sink.getWritten();
     var source = MemorySource{ .data = written };
-    var cb_reader = CallbackReader{
-        .ctx = @ptrCast(&source),
-        .read_at_fn = MemorySource.readAt,
-        .size_fn = MemorySource.size,
-    };
+    var cb_reader = source.callbackReader();
 
     var reader = try parquet.DynamicReader.initFromSeekable(allocator, cb_reader.reader(), .{});
     defer reader.deinit();
