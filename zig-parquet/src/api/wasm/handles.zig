@@ -1,44 +1,25 @@
-//! WASM handle types for the Parquet API.
+//! The WASM APIs' handles: the shared handle types (`api/shared/handles.zig`) and how the WASM
+//! APIs open them over their callbacks.
 //!
-//! Mirrors the C ABI handle infrastructure but uses io/ adapters directly
-//! (CallbackReader/CallbackWriter) instead of C-specific callback adapters
-//! that require callconv(.c). All function pointer types use the default
-//! calling convention, which is WASM-compatible.
+//! Uses io/ adapters directly (CallbackReader/CallbackWriter) instead of C-specific callback
+//! adapters that require callconv(.c). All function pointer types use the default calling
+//! convention, which is WASM-compatible.
 
-const std = @import("std");
-const ErrorContext = @import("../../api/c/error.zig").ErrorContext;
-
-const handle_helpers = @import("../handle_helpers.zig");
-const format = @import("../../core/format.zig");
-const arrow = @import("../../core/arrow.zig");
-const arrow_batch = @import("../../core/arrow_batch.zig");
-const seekable_reader = @import("../../core/seekable_reader.zig");
+const shared = @import("../shared/handles.zig");
 const parquet_reader = @import("../../core/parquet_reader.zig");
-const write_target = @import("../../core/write_target.zig");
-const core_writer = @import("../../core/writer.zig");
-const column_def_mod = @import("../../core/column_def.zig");
-const core_dynamic = @import("../../core/dynamic_reader.zig");
-const value_mod = @import("../../core/value.zig");
-const nested_mod = @import("../../core/nested.zig");
-const schema_mod = @import("../../core/schema.zig");
 
-const BufferReader = @import("../../io/buffer_reader.zig").BufferReader;
 const CallbackReader = @import("../../io/callback_reader.zig").CallbackReader;
-const BufferTarget = @import("../../io/buffer_target.zig").BufferTarget;
 const CallbackWriter = @import("../../io/callback_writer.zig").CallbackWriter;
 
-pub const SeekableReader = seekable_reader.SeekableReader;
-pub const WriteTarget = write_target.WriteTarget;
-pub const ArrowSchema = arrow.ArrowSchema;
-pub const ArrowArray = arrow.ArrowArray;
-pub const Writer = core_writer.Writer;
-pub const ColumnDef = column_def_mod.ColumnDef;
+const Source = shared.Source;
+const Backend = shared.Backend;
 
-pub const SchemaNode = schema_mod.SchemaNode;
+pub const ReaderHandle = shared.ReaderHandle;
+pub const WriterHandle = shared.WriterHandle;
+pub const RowReaderHandle = shared.RowReaderHandle;
+pub const RowWriterHandle = shared.RowWriterHandle;
 
-const Allocator = std.mem.Allocator;
-
-const backing_allocator = std.heap.page_allocator;
+const backing_allocator = shared.backing_allocator;
 
 // ============================================================================
 // Callback readers and writers with their context
@@ -60,7 +41,8 @@ const OwnedReader = struct {
         });
     }
 
-    fn destroy(self: *OwnedReader) void {
+    fn cleanup(ptr: *anyopaque, _: @import("std").mem.Allocator) void {
+        const self: *OwnedReader = @ptrCast(@alignCast(ptr));
         self.destroy_ctx(self.callback.ctx);
         backing_allocator.destroy(self);
     }
@@ -82,7 +64,8 @@ const OwnedWriter = struct {
         });
     }
 
-    fn destroy(self: *OwnedWriter) void {
+    fn cleanup(ptr: *anyopaque, _: @import("std").mem.Allocator) void {
+        const self: *OwnedWriter = @ptrCast(@alignCast(ptr));
         self.destroy_ctx(self.callback.ctx);
         backing_allocator.destroy(self);
     }
@@ -102,551 +85,51 @@ fn destroyFn(comptime T: type) *const fn (*anyopaque) void {
     }.destroy;
 }
 
-// ============================================================================
-// Reader Handle
-// ============================================================================
-
-const ReaderBackend = union(enum) {
-    buffer: *BufferReader,
-    callback: *OwnedReader,
-};
-
-pub const ReaderHandle = struct {
-    allocator: Allocator,
-    source: SeekableReader,
-    metadata: format.FileMetaData,
-    /// Holds the footer and `metadata` (`parquet_reader.FooterInfo.arena`).
-    footer_arena: std.heap.ArenaAllocator,
-    backend: ReaderBackend,
-    err_ctx: ErrorContext = .{},
-
-    /// Streams open on this reader. They hold a pointer to it, so `requestClose` with streams
-    /// open frees the handle when the last one is released instead of at once.
-    open_streams: usize = 0,
-    close_requested: bool = false,
-
-    /// Frees the handle now, or, while streams are open, when the last is released.
-    pub fn requestClose(self: *ReaderHandle) void {
-        if (self.open_streams > 0) {
-            self.close_requested = true;
-            return;
-        }
-        self.close();
-    }
-
-    pub fn streamOpened(self: *ReaderHandle) void {
-        self.open_streams += 1;
-    }
-
-    /// Called after a stream's own memory is freed; may free the handle.
-    pub fn streamReleased(self: *ReaderHandle) void {
-        self.open_streams -= 1;
-        if (self.open_streams == 0 and self.close_requested) self.close();
-    }
-
-    pub fn openMemory(data: [*]const u8, len: usize) !*ReaderHandle {
-        const allocator = backing_allocator;
-        const br = try allocator.create(BufferReader);
-        errdefer allocator.destroy(br);
-        br.* = BufferReader.init(data[0..len]);
-
-        const info = try parquet_reader.parseFooter(allocator, br.reader());
-        errdefer info.arena.deinit();
-
-        const handle = try allocator.create(ReaderHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .source = br.reader(),
-            .metadata = info.metadata,
-            .footer_arena = info.arena,
-            .backend = .{ .buffer = br },
-        };
-        return handle;
-    }
-
-    /// Reads through a copy of `ctx`, a struct with `readAt` and `size`.
-    pub fn openCallbacks(ctx: anytype) !*ReaderHandle {
-        const allocator = backing_allocator;
-        const owned = try OwnedReader.create(ctx);
-        errdefer owned.destroy();
-
-        const info = try parquet_reader.parseFooter(allocator, owned.callback.reader());
-        errdefer info.arena.deinit();
-
-        const handle = try allocator.create(ReaderHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .source = owned.callback.reader(),
-            .metadata = info.metadata,
-            .footer_arena = info.arena,
-            .backend = .{ .callback = owned },
-        };
-        return handle;
-    }
-
-    pub fn close(self: *ReaderHandle) void {
-        const allocator = self.allocator;
-        self.footer_arena.deinit();
-
-        switch (self.backend) {
-            .buffer => |br| allocator.destroy(br),
-            .callback => |owned| owned.destroy(),
-        }
-
-        allocator.destroy(self);
-    }
-};
-
-// ============================================================================
-// Writer Handle
-// ============================================================================
-
-const WriterBackend = union(enum) {
-    buffer: *BufferTarget,
-    callback: *OwnedWriter,
-};
-
-pub const WriterHandle = struct {
-    allocator: Allocator,
-    state: union(enum) {
-        no_schema,
-        /// The output refused the magic. Another Writer would count its offsets from 0, so the
-        /// handle takes none.
-        refused,
-        open: *Writer,
-    } = .no_schema,
-    backend: WriterBackend,
-    column_defs: ?[]ColumnDef = null,
-    err_ctx: ErrorContext = .{},
-
-    pub fn openMemory() !*WriterHandle {
-        const allocator = backing_allocator;
-        const bt = try allocator.create(BufferTarget);
-        errdefer allocator.destroy(bt);
-        bt.* = BufferTarget.init(allocator);
-
-        const handle = try allocator.create(WriterHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .buffer = bt },
-        };
-        return handle;
-    }
-
-    /// Writes through a copy of `ctx`, a struct with `write` and `close`.
-    pub fn openCallbackWriter(ctx: anytype) !*WriterHandle {
-        const allocator = backing_allocator;
-        const owned = try OwnedWriter.create(ctx);
-        errdefer owned.destroy();
-
-        const handle = try allocator.create(WriterHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .callback = owned },
-        };
-        return handle;
-    }
-
-    pub fn getTarget(self: *WriterHandle) WriteTarget {
-        return switch (self.backend) {
-            .buffer => |bt| bt.target(),
-            .callback => |owned| owned.callback.target(),
-        };
-    }
-
-    /// The Arrow writer, once a schema is set.
-    pub fn writer(self: *const WriterHandle) ?*Writer {
-        return switch (self.state) {
-            .open => |w| w,
-            .no_schema, .refused => null,
-        };
-    }
-
-    /// Whether the output refused a write, which ends the handle. The writer holds that
-    /// failure.
-    pub fn outputRefused(self: *const WriterHandle) bool {
-        return switch (self.state) {
-            .no_schema => false,
-            .refused => true,
-            .open => |w| w.target_writer.failure != null,
-        };
-    }
-
-    pub fn setSchema(self: *WriterHandle, schema: *const ArrowSchema) !void {
-        if (self.state != .no_schema) return error.InvalidState;
-
-        const allocator = self.allocator;
-        const col_defs = try arrow_batch.importSchemaFromArrow(allocator, schema);
-        errdefer arrow_batch.freeImportedColumnDefs(allocator, col_defs);
-        // importSchemaFromArrow copies the names, so `schema` can be released after this.
-
-        const w = try allocator.create(Writer);
-        errdefer allocator.destroy(w);
-        w.* = Writer.initWithTarget(allocator, self.getTarget(), col_defs) catch |e| {
-            // A callback refuses a write with this error only. A memory buffer that could not
-            // grow has taken nothing of the magic, so another Writer can start in it.
-            if (e == error.WriteError) self.state = .refused;
-            return e;
-        };
-
-        self.state = .{ .open = w };
-        self.column_defs = col_defs;
-    }
-
-    /// Without a schema there is no file to finalize: `error.InvalidState`.
-    pub fn close(self: *WriterHandle) !void {
-        const w = self.writer() orelse return error.InvalidState;
-        try w.close();
-    }
-
-    pub fn deinit(self: *WriterHandle) void {
-        const allocator = self.allocator;
-
-        if (self.writer()) |w| {
-            w.deinit();
-            allocator.destroy(w);
-        }
-
-        if (self.column_defs) |defs| arrow_batch.freeImportedColumnDefs(allocator, defs);
-
-        switch (self.backend) {
-            .buffer => |bt| {
-                bt.deinit();
-                allocator.destroy(bt);
-            },
-            .callback => |owned| owned.destroy(),
-        }
-
-        allocator.destroy(self);
-    }
-};
-
-// ============================================================================
-// Row Reader Handle (cursor-based, non-Arrow)
-// ============================================================================
-
-pub const Value = value_mod.Value;
-pub const Row = value_mod.Row;
-
-pub const RowReaderHandle = struct {
-    allocator: Allocator,
-    reader: core_dynamic.DynamicReader,
-    current_rows: ?[]value_mod.Row = null,
-    cursor: usize = 0,
-    col_names: [][:0]u8,
-    auto_rg_index: usize = 0,
-    err_ctx: ErrorContext = .{},
-
-    pub fn openMemory(data: [*]const u8, len: usize) !*RowReaderHandle {
-        const allocator = backing_allocator;
-        const br = try allocator.create(BufferReader);
-        br.* = BufferReader.init(data[0..len]);
-
-        var dr = core_dynamic.DynamicReader.initFromSeekable(allocator, br.reader(), .{}) catch |e| {
-            allocator.destroy(br);
-            return e;
-        };
-        dr._backend_cleanup = .{ .ptr = @ptrCast(br), .deinit_fn = &bufferCleanup };
-        return finishInit(allocator, dr);
-    }
-
-    /// Reads through a copy of `ctx`, a struct with `readAt` and `size`.
-    pub fn openCallbacks(ctx: anytype) !*RowReaderHandle {
-        const allocator = backing_allocator;
-        const owned = try OwnedReader.create(ctx);
-
-        var dr = core_dynamic.DynamicReader.initFromSeekable(allocator, owned.callback.reader(), .{}) catch |e| {
-            owned.destroy();
-            return e;
-        };
-        dr._backend_cleanup = .{ .ptr = @ptrCast(owned), .deinit_fn = &callbackCleanup };
-        return finishInit(allocator, dr);
-    }
-
-    fn finishInit(allocator: Allocator, reader: core_dynamic.DynamicReader) !*RowReaderHandle {
-        var owned = reader;
-        errdefer owned.deinit();
-        const col_names = try handle_helpers.columnNames(allocator, owned.metadata.schema);
-        errdefer handle_helpers.freeColumnNames(allocator, col_names);
-        const handle = try allocator.create(RowReaderHandle);
-        handle.* = .{ .allocator = allocator, .reader = owned, .col_names = col_names };
-        return handle;
-    }
-
-    pub fn freeCurrentRows(self: *RowReaderHandle) void {
-        if (self.current_rows) |rows| {
-            for (rows) |row| row.deinit();
-            self.allocator.free(rows);
-            self.current_rows = null;
-        }
-        self.cursor = 0;
-    }
-
-    pub fn readRowGroup(self: *RowReaderHandle, rg_index: usize) !void {
-        self.freeCurrentRows();
-        self.current_rows = try self.reader.readAllRows(rg_index);
-        self.cursor = 0;
-    }
-
-    pub fn readRowGroupProjected(self: *RowReaderHandle, rg_index: usize, col_indices: []const usize) !void {
-        self.freeCurrentRows();
-        self.current_rows = try self.reader.readRowsProjected(rg_index, col_indices);
-        self.cursor = 0;
-    }
-
-    pub fn next(self: *RowReaderHandle) bool {
-        const rows = self.current_rows orelse return false;
-        if (self.cursor >= rows.len) return false;
-        self.cursor += 1;
-        return true;
-    }
-
-    pub fn currentRow(self: *const RowReaderHandle) ?*const value_mod.Row {
-        const rows = self.current_rows orelse return null;
-        if (self.cursor == 0) return null;
-        const idx = self.cursor - 1;
-        if (idx >= rows.len) return null;
-        return &rows[idx];
-    }
-
-    pub fn nextAll(self: *RowReaderHandle) !bool {
-        if (self.next()) return true;
-
-        while (self.auto_rg_index < self.reader.metadata.row_groups.len) {
-            const rg = self.auto_rg_index;
-            self.auto_rg_index += 1;
-            try self.readRowGroup(rg);
-            if (self.next()) return true;
-        }
-        return false;
-    }
-
-    pub fn close(self: *RowReaderHandle) void {
-        self.freeCurrentRows();
-        handle_helpers.freeColumnNames(self.allocator, self.col_names);
-        self.reader.deinit();
-        self.allocator.destroy(self);
-    }
-
-    fn bufferCleanup(ptr: *anyopaque, allocator: Allocator) void {
-        const br: *BufferReader = @ptrCast(@alignCast(ptr));
-        allocator.destroy(br);
-    }
-
-    fn callbackCleanup(ptr: *anyopaque, _: Allocator) void {
-        const owned: *OwnedReader = @ptrCast(@alignCast(ptr));
-        owned.destroy();
-    }
-};
-
-// ============================================================================
-// Row Writer Handle (cursor-based, non-Arrow, multi-row-group)
-// ============================================================================
-
-const c_err = @import("../../api/c/error.zig");
-const dynamic_writer_mod = @import("../../core/dynamic_writer.zig");
-
-pub const DynamicWriter = dynamic_writer_mod.DynamicWriter;
-pub const ColumnType = dynamic_writer_mod.ColumnType;
-pub const TypeInfo = dynamic_writer_mod.TypeInfo;
-
-pub fn typeInfoFromZpType(t: c_int) ?TypeInfo {
-    return switch (t) {
-        c_err.ZP_TYPE_BOOL => TypeInfo.bool_,
-        c_err.ZP_TYPE_INT32 => TypeInfo.int32,
-        c_err.ZP_TYPE_INT64 => TypeInfo.int64,
-        c_err.ZP_TYPE_FLOAT => TypeInfo.float_,
-        c_err.ZP_TYPE_DOUBLE => TypeInfo.double_,
-        c_err.ZP_TYPE_BYTES => TypeInfo.bytes,
-        c_err.ZP_TYPE_STRING => TypeInfo.string,
-        c_err.ZP_TYPE_DATE => TypeInfo.date,
-        c_err.ZP_TYPE_TIMESTAMP_MILLIS => TypeInfo.timestamp_millis,
-        c_err.ZP_TYPE_TIMESTAMP_MICROS => TypeInfo.timestamp_micros,
-        c_err.ZP_TYPE_TIMESTAMP_NANOS => TypeInfo.timestamp_nanos,
-        c_err.ZP_TYPE_TIME_MILLIS => TypeInfo.time_millis,
-        c_err.ZP_TYPE_TIME_MICROS => TypeInfo.time_micros,
-        c_err.ZP_TYPE_TIME_NANOS => TypeInfo.time_nanos,
-        c_err.ZP_TYPE_INT8 => TypeInfo.int8,
-        c_err.ZP_TYPE_INT16 => TypeInfo.int16,
-        c_err.ZP_TYPE_UINT8 => TypeInfo.uint8,
-        c_err.ZP_TYPE_UINT16 => TypeInfo.uint16,
-        c_err.ZP_TYPE_UINT32 => TypeInfo.uint32,
-        c_err.ZP_TYPE_UINT64 => TypeInfo.uint64,
-        c_err.ZP_TYPE_UUID => TypeInfo.uuid,
-        c_err.ZP_TYPE_JSON => TypeInfo.json,
-        c_err.ZP_TYPE_ENUM => TypeInfo.enum_,
-        c_err.ZP_TYPE_FLOAT16 => TypeInfo.float16,
-        c_err.ZP_TYPE_BSON => TypeInfo.bson,
-        c_err.ZP_TYPE_INTERVAL => TypeInfo.interval,
-        c_err.ZP_TYPE_GEOMETRY => TypeInfo.geometry,
-        c_err.ZP_TYPE_GEOGRAPHY => TypeInfo.geography,
-        else => null,
-    };
+/// Reads through a copy of `ctx`, a struct with `readAt` and `size`.
+fn callbackSource(ctx: anytype) error{OutOfMemory}!Source {
+    const owned = try OwnedReader.create(ctx);
+    return .{ .reader = owned.callback.reader(), .cleanup = .{ .ptr = @ptrCast(owned), .deinit_fn = &OwnedReader.cleanup } };
 }
 
-pub const RowWriterHandle = struct {
-    allocator: Allocator,
-    backend: WriterBackend,
-    writer: DynamicWriter,
-    err_ctx: ErrorContext = .{},
+/// Writes through a copy of `ctx`, a struct with `write` and `close`.
+fn callbackBackend(ctx: anytype) error{OutOfMemory}!Backend {
+    const owned = try OwnedWriter.create(ctx);
+    return .{ .external = .{
+        .target = owned.callback.target(),
+        .cleanup = .{ .ptr = @ptrCast(owned), .deinit_fn = &OwnedWriter.cleanup },
+    } };
+}
 
-    pub fn openMemory() !*RowWriterHandle {
-        const allocator = backing_allocator;
-        const bt = try allocator.create(BufferTarget);
-        errdefer allocator.destroy(bt);
-        bt.* = BufferTarget.init(allocator);
+// ============================================================================
+// Open
+// ============================================================================
 
-        const handle = try allocator.create(RowWriterHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .buffer = bt },
-            .writer = DynamicWriter.init(allocator, bt.target()),
-        };
-        return handle;
-    }
+pub fn openMemoryReader(data: [*]const u8, len: usize) !*ReaderHandle {
+    return openReader(try shared.memorySource(data, len));
+}
 
-    /// Writes through a copy of `ctx`, a struct with `write` and `close`.
-    pub fn openCallbackWriter(ctx: anytype) !*RowWriterHandle {
-        const allocator = backing_allocator;
-        const owned = try OwnedWriter.create(ctx);
-        errdefer owned.destroy();
-        const handle = try allocator.create(RowWriterHandle);
-        handle.* = .{
-            .allocator = allocator,
-            .backend = .{ .callback = owned },
-            .writer = DynamicWriter.init(allocator, owned.callback.target()),
-        };
-        return handle;
-    }
+pub fn openCallbackReader(ctx: anytype) !*ReaderHandle {
+    return openReader(try callbackSource(ctx));
+}
 
-    pub fn addColumn(self: *RowWriterHandle, name: [*:0]const u8, info: TypeInfo) !void {
-        self.writer.addColumn(std.mem.sliceTo(name, 0), info, .{}) catch |e| return e;
-    }
+/// Takes `source`, and frees it on failure.
+fn openReader(source: Source) !*ReaderHandle {
+    errdefer source.deinit();
+    const info = try parquet_reader.parseFooter(backing_allocator, source.reader);
+    errdefer info.arena.deinit();
+    const handle = try backing_allocator.create(ReaderHandle);
+    handle.* = .init(source, info);
+    return handle;
+}
 
-    pub fn addColumnNested(self: *RowWriterHandle, name: [*:0]const u8, node: *const SchemaNode) !void {
-        self.writer.addColumnNested(std.mem.sliceTo(name, 0), node, .{}) catch |e| return e;
-    }
+pub fn openCallbackRowReader(ctx: anytype) !*RowReaderHandle {
+    return RowReaderHandle.open(try callbackSource(ctx));
+}
 
-    pub fn allocSchemaNode(self: *RowWriterHandle, node: SchemaNode) !*const SchemaNode {
-        return self.writer.allocSchemaNode(node) catch |e| return e;
-    }
+pub fn openCallbackWriter(ctx: anytype) !*WriterHandle {
+    return WriterHandle.create(try callbackBackend(ctx));
+}
 
-    pub fn allocSchemaFields(self: *RowWriterHandle, count: usize) ![]SchemaNode.Field {
-        return self.writer.allocSchemaFields(count) catch |e| return e;
-    }
-
-    pub fn dupeSchemaName(self: *RowWriterHandle, name: []const u8) ![]const u8 {
-        return self.writer.dupeSchemaName(name) catch |e| return e;
-    }
-
-    pub fn begin(self: *RowWriterHandle) !void {
-        self.writer.begin() catch |e| return e;
-    }
-
-    pub fn setNull(self: *RowWriterHandle, col: usize) !void {
-        self.writer.setNull(col) catch |e| return e;
-    }
-
-    pub fn setBool(self: *RowWriterHandle, col: usize, val: bool) !void {
-        self.writer.setBool(col, val) catch |e| return e;
-    }
-
-    pub fn setInt32(self: *RowWriterHandle, col: usize, val: i32) !void {
-        self.writer.setInt32(col, val) catch |e| return e;
-    }
-
-    pub fn setInt64(self: *RowWriterHandle, col: usize, val: i64) !void {
-        self.writer.setInt64(col, val) catch |e| return e;
-    }
-
-    pub fn setFloat(self: *RowWriterHandle, col: usize, val: f32) !void {
-        self.writer.setFloat(col, val) catch |e| return e;
-    }
-
-    pub fn setDouble(self: *RowWriterHandle, col: usize, val: f64) !void {
-        self.writer.setDouble(col, val) catch |e| return e;
-    }
-
-    pub fn setBytes(self: *RowWriterHandle, col: usize, data: [*]const u8, len: usize) !void {
-        self.writer.setBytes(col, data[0..len]) catch |e| return e;
-    }
-
-    pub fn beginList(self: *RowWriterHandle, col: usize) !void {
-        self.writer.beginList(col) catch |e| return e;
-    }
-
-    pub fn endList(self: *RowWriterHandle, col: usize) !void {
-        self.writer.endList(col) catch |e| return e;
-    }
-
-    pub fn beginStruct(self: *RowWriterHandle, col: usize) !void {
-        self.writer.beginStruct(col) catch |e| return e;
-    }
-
-    pub fn setStructField(self: *RowWriterHandle, col: usize, field_idx: usize, val: value_mod.Value) !void {
-        self.writer.setStructField(col, field_idx, val) catch |e| return e;
-    }
-
-    pub fn setStructFieldBytes(self: *RowWriterHandle, col: usize, field_idx: usize, data: [*]const u8, len: usize) !void {
-        self.writer.setStructFieldBytes(col, field_idx, data[0..len]) catch |e| return e;
-    }
-
-    pub fn endStruct(self: *RowWriterHandle, col: usize) !void {
-        self.writer.endStruct(col) catch |e| return e;
-    }
-
-    pub fn beginMap(self: *RowWriterHandle, col: usize) !void {
-        self.writer.beginMap(col) catch |e| return e;
-    }
-
-    pub fn beginMapEntry(self: *RowWriterHandle, col: usize) !void {
-        self.writer.beginMapEntry(col) catch |e| return e;
-    }
-
-    pub fn endMapEntry(self: *RowWriterHandle, col: usize) !void {
-        self.writer.endMapEntry(col) catch |e| return e;
-    }
-
-    pub fn endMap(self: *RowWriterHandle, col: usize) !void {
-        self.writer.endMap(col) catch |e| return e;
-    }
-
-    pub fn appendNestedValue(self: *RowWriterHandle, col: usize, val: value_mod.Value) !void {
-        self.writer.appendNestedValue(col, val) catch |e| return e;
-    }
-
-    pub fn appendNestedBytes(self: *RowWriterHandle, col: usize, data: [*]const u8, len: usize) !void {
-        self.writer.appendNestedBytes(col, data[0..len]) catch |e| return e;
-    }
-
-    pub fn addRow(self: *RowWriterHandle) !void {
-        self.writer.addRow() catch |e| return e;
-    }
-
-    pub fn flush(self: *RowWriterHandle) !void {
-        self.writer.flush() catch |e| return e;
-    }
-
-    pub fn setKvMetadata(self: *RowWriterHandle, key: []const u8, value: ?[]const u8) !void {
-        self.writer.setKvMetadata(key, value) catch |e| return e;
-    }
-
-    pub fn writerClose(self: *RowWriterHandle) !void {
-        self.writer.close() catch |e| return e;
-    }
-
-    pub fn deinit(self: *RowWriterHandle) void {
-        const allocator = self.allocator;
-        self.writer.deinit();
-
-        switch (self.backend) {
-            .buffer => |bt| {
-                bt.deinit();
-                allocator.destroy(bt);
-            },
-            .callback => |owned| owned.destroy(),
-        }
-
-        allocator.destroy(self);
-    }
-};
+pub fn openCallbackRowWriter(ctx: anytype) !*RowWriterHandle {
+    return RowWriterHandle.create(try callbackBackend(ctx));
+}
