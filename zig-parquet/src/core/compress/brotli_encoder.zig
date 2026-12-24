@@ -201,8 +201,10 @@ const MatchFinder = struct {
         var pos = start;
         while (pos < end) {
             var match = self.find(pos, end, last_distances) orelse {
-                // Search ever fewer positions of a long stretch without a match.
-                const next = @min(pos + 1 + ((pos - literals_start) >> 8), pos + 8, end);
+                // Search ever fewer positions of a long stretch without a match. A step of 8
+                // would search the same byte of each 8-byte value, where the values may differ;
+                // steps of 7 come to every byte.
+                const next = @min(pos + 1 + ((pos - literals_start) >> 8), pos + 7, end);
                 while (pos < next) : (pos += 1) self.insert(pos);
                 continue;
             };
@@ -514,6 +516,26 @@ test "brotli encoder makes repetitive and skewed data smaller" {
     var prng: std.Random.DefaultPrng = .init(7);
     for (data) |*byte| byte.* = 'a' + prng.random().uintLessThan(u8, 16);
     try expectRoundTrip(data, data.len * 60 / 100);
+}
+
+test "brotli encoder finds matches in 8-byte values after a stretch without any" {
+    const allocator = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(10);
+    const random = prng.random();
+    var endings: [200][5]u8 = undefined;
+    for (&endings) |*ending| random.bytes(ending);
+
+    const values = 1 << 15;
+    // The start decides which byte of the values the longest steps come to.
+    for (2000..2008) |start| {
+        const data = try allocator.alloc(u8, start + 8 * values);
+        defer allocator.free(data);
+        random.bytes(data);
+        for (0..values) |i| {
+            data[start + 8 * i + 3 ..][0..5].* = endings[random.uintLessThan(usize, endings.len)];
+        }
+        try expectRoundTrip(data, data.len * 63 / 100);
+    }
 }
 
 test "brotli encoder codes a distance by its place among the last four" {
