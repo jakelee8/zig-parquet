@@ -1402,7 +1402,7 @@ const ChunkDecoder = struct {
                         else
                             try self.swapToNative(data[0..len], w);
                     };
-                    try appendFixedDense(b, w, lv, n, dense);
+                    try appendFixedDense(b, lv, n, dense);
                 },
             },
             .rle => {
@@ -1445,7 +1445,7 @@ const ChunkDecoder = struct {
                 .fixed => |w| {
                     if (self.physical == .int96) return error.UnsupportedEncoding;
                     const dense = try self.byteStreamSplit(data, non_null, w);
-                    try appendFixedDense(b, w, lv, n, dense);
+                    try appendFixedDense(b, lv, n, dense);
                 },
                 else => return error.UnsupportedEncoding,
             },
@@ -1470,7 +1470,7 @@ const ChunkDecoder = struct {
                     if (v.len != w) return error.InvalidPageData;
                     @memcpy(dense[i * w ..][0..w], v);
                 }
-                try appendFixedDense(b, w, levels, n, dense);
+                try appendFixedDense(b, levels, n, dense);
             },
             .bits => return error.UnsupportedEncoding,
         }
@@ -1535,7 +1535,7 @@ const ChunkDecoder = struct {
             delta_binary_packed.decodeInt64(self.allocator, data, non_null)) catch |e| return mapEncodingError(e);
         defer self.allocator.free(decoded);
         if (decoded.len < non_null) return error.EndOfData;
-        try appendFixedDense(b, @sizeOf(T), levels, n, std.mem.sliceAsBytes(decoded[0..non_null]));
+        try appendFixedDense(b, levels, n, std.mem.sliceAsBytes(decoded[0..non_null]));
     }
 };
 
@@ -1549,7 +1549,8 @@ fn mapEncodingError(e: anyerror) error{ OutOfMemory, InvalidPageData } {
 
 /// Appends `n` fixed-width entries. `dense` holds the non-null entries back to back.
 /// `levels` is null when all entries are present.
-fn appendFixedDense(b: *Builder, w: usize, levels: ?[]const Level, n: usize, dense: []const u8) !void {
+fn appendFixedDense(b: *Builder, levels: ?[]const Level, n: usize, dense: []const u8) !void {
+    const w = b.kind.fixed;
     const lv = levels orelse {
         b.values.appendSliceAssumeCapacity(dense[0 .. n * w]);
         b.validRun(n);

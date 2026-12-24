@@ -476,6 +476,7 @@ pub const DictionarySet = struct {
             .float => try self.load(dictionary.Float32Dictionary, &self.float32_dict, dict_data, num_values),
             .double => try self.load(dictionary.Float64Dictionary, &self.float64_dict, dict_data, num_values),
             .int96 => {
+                // Unlike `load`, replaces a dictionary that is already set.
                 self.int96_dict = dictionary.Int96Dictionary.fromPlain(
                     self.allocator,
                     dict_data,
