@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
+const helpers = @import("write_helpers.zig");
 const format = parquet.format;
 const thrift = @import("../core/thrift/mod.zig");
 const MapEntry = @import("../core/map_encoder.zig").MapEntry;
@@ -65,11 +66,6 @@ fn failingAt(fail_index: usize) FailingAllocator {
     return .init(testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = fail_index });
 }
 
-fn freeRows(rows: []parquet.Row) void {
-    for (rows) |row| row.deinit();
-    testing.allocator.free(rows);
-}
-
 /// The rows of every row group, and the footer and page indexes with the offsets taken out.
 /// Two files that differ only in where their parts lie give equal strings.
 fn contents(arena: Allocator, bytes: []const u8) ![]const u8 {
@@ -81,7 +77,7 @@ fn contents(arena: Allocator, bytes: []const u8) ![]const u8 {
     const row_groups = try arena.dupe(format.RowGroup, reader.metadata.row_groups);
     for (row_groups, 0..) |*row_group, i| {
         const rows = try reader.readAllRows(i);
-        defer freeRows(rows);
+        defer helpers.freeRows(rows);
         for (rows) |row| for (row.values) |value| try printValue(&out.writer, value);
 
         row_group.file_offset = 0;
@@ -354,7 +350,7 @@ fn expectTenRows(bytes: []const u8) !void {
     var next: i32 = 0;
     for (0..reader.getNumRowGroups()) |i| {
         const rows = try reader.readAllRows(i);
-        defer freeRows(rows);
+        defer helpers.freeRows(rows);
         try testing.expectEqual(@as(usize, if (i < 3) 3 else 1), rows.len);
         for (rows) |row| {
             try testing.expectEqual(next, row.getColumn(0).?.asInt32().?);
@@ -411,19 +407,15 @@ test "a column whose write failed can be written again" {
     // A write that failed did not fix `write_page_index`.
     writer.write_page_index = false;
     try writer.writeColumnFixedByteArray(0, &.{ "xxxx", "yyyy", "zzzz" });
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
-    defer freeRows(rows);
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    const rows = try written.reader.readAllRows(0);
+    defer helpers.freeRows(rows);
     for (rows, [_][]const u8{ "xxxx", "yyyy", "zzzz" }) |row, want| {
         try testing.expectEqualStrings(want, row.getColumn(0).?.asBytes().?);
     }
     // The row group starts at its first page, after the pages of the failed write.
-    const row_group = reader.metadata.row_groups[0];
+    const row_group = written.reader.metadata.row_groups[0];
     try testing.expectEqual(row_group.columns[0].file_offset, row_group.file_offset.?);
     try testing.expect(row_group.file_offset.? > 4);
 }
@@ -437,14 +429,10 @@ test "a column with a refused row count can be written again" {
     try writer.writeColumn(i32, 0, &.{ 1, 2, 3 });
     try testing.expectError(error.RowCountMismatch, writer.writeColumn(i32, 1, &.{ 4, 5 }));
     try writer.writeColumn(i32, 1, &.{ 4, 5, 6 });
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    const rows = try reader.readAllRows(0);
-    defer freeRows(rows);
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    const rows = try written.reader.readAllRows(0);
+    defer helpers.freeRows(rows);
     try testing.expectEqual(3, rows.len);
     try testing.expectEqual(6, rows[2].getColumn(1).?.asInt32().?);
 }
@@ -504,7 +492,7 @@ test "a struct that is built has one value for each field of its own schema node
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer freeRows(rows);
+    defer helpers.freeRows(rows);
     for (rows[0].values[0].map_val, [_][2]?i32{ .{ 4, null }, .{ null, 4 } }) |entry, want| {
         for (entry.key.struct_val, [_]i32{ 1, 2 }) |field, number| try testing.expectEqual(number, field.value.asInt32());
         for (entry.value.struct_val, want) |field, number| try testing.expectEqual(number, field.value.asInt32());
@@ -631,7 +619,7 @@ test "the builders refuse what has no place, and keep what is open" {
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer freeRows(rows);
+    defer helpers.freeRows(rows);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     for (rows) |row| for (row.values) |value| try printValue(&out.writer, value);
@@ -733,7 +721,7 @@ test "a row holds no memory of the caller, and a copy that fails leaves it as it
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer freeRows(rows);
+    defer helpers.freeRows(rows);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     for (rows) |row| {
@@ -775,7 +763,7 @@ test "DynamicWriter reports a codec that it cannot write, and writes the rows wi
     var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer freeRows(rows);
+    defer helpers.freeRows(rows);
     try testing.expectEqual(1, rows.len);
     try testing.expectEqual(7, rows[0].values[0].int32_val);
     try testing.expectEqual(8, rows[0].values[1].list_val[0].int32_val);

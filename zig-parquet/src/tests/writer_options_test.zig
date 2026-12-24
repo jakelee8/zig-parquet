@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
+const helpers = @import("write_helpers.zig");
 const format = parquet.format;
 const Optional = parquet.Optional;
 const ColumnDef = parquet.ColumnDef;
@@ -95,10 +96,7 @@ test "writer options: page_index_columns indexes the named columns only" {
     defer oi.deinit(allocator);
     try std.testing.expect(oi.page_locations.len >= 2);
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer helpers.freeRows(rows);
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 }
 
@@ -329,10 +327,7 @@ test "writer options: a null in a required column is refused in every encoding, 
         var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
         defer reader.deinit();
         const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
+        defer helpers.freeRows(rows);
         try std.testing.expectEqual(3, rows.len);
         for (rows, [_]i32{ 1, 2, 1 }, [_][]const u8{ "a", "b", "a" }) |row, int, text| {
             try std.testing.expectEqual(int, row.values[0].asInt32().?);
