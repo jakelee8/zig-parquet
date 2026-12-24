@@ -83,7 +83,8 @@ pub fn main(init: std.process.Init) !void {
             if (j > 0) {
                 try stdout.writeAll(", ");
             }
-            if (if (row.getColumn(ch_idx)) |val| val.asInt32() else null) |v| {
+            const sample = if (row.getColumn(ch_idx)) |val| val.asInt32() else null;
+            if (sample) |v| {
                 try stdout.print("{}", .{v});
             } else {
                 try stdout.writeAll("null");

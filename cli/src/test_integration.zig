@@ -592,12 +592,12 @@ test "pqi shows its usage, and rejects a command line that it cannot run" {
 
 test "pq schema, stats and head describe a file of the primitive types" {
     try expectPrints(&.{ "schema", test_file_basic }, 0, &.{
-        "(8 columns)",           "bool_col: BOOLEAN", "int32_col: INT32",  "int64_col: INT64",
-        "float_col: FLOAT",      "double_col: DOUBLE", "string_col: BYTE_ARRAY",
-        "FIXED_LEN_BYTE_ARRAY", "[len=16]",
+        "(8 columns)",      "bool_col: BOOLEAN",  "int32_col: INT32",       "int64_col: INT64",
+        "float_col: FLOAT", "double_col: DOUBLE", "string_col: BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY",
+        "[len=16]",
     });
     try expectPrints(&.{ "stats", test_file_basic }, 0, &.{
-        "File: ",       "Size: ",       "Rows: 5\n",   "Row Groups: 1\n",
+        "File: ",       "Size: ",        "Rows: 5\n",    "Row Groups: 1\n",
         "Columns: 8\n", "Compression: ", "Created by: ", "Format version: ",
     });
     try expectPrints(&.{ "head", test_file_basic }, 0, &.{ "| bool_col ", "|---", "| true ", "| false ", "| null " });

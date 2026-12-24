@@ -138,7 +138,6 @@ pub fn main(init: std.process.Init) !void {
         }
 
         try writer.flush();
-
     }
 
     std.debug.print("  {} samples written ({d:.0} samples/sec)\n", .{ total_samples, @as(f64, @floatFromInt(total_samples)) / secondsSince(io, timer_start) });

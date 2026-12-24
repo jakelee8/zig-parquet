@@ -168,4 +168,3 @@ fn printVersion(io: std.Io) !void {
     try file_writer.interface.print("pqi {s}\n", .{version});
     try file_writer.interface.flush();
 }
-

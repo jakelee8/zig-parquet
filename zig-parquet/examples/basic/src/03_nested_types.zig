@@ -134,7 +134,8 @@ pub fn main(init: std.process.Init) !void {
             }
 
             // tags
-            if (if (row.getColumn(2)) |v| v.asList() else null) |tags| {
+            const tag_list = if (row.getColumn(2)) |v| v.asList() else null;
+            if (tag_list) |tags| {
                 std.debug.print("  Tags ({d}): ", .{tags.len});
                 for (tags) |t| std.debug.print("{s} ", .{t.asBytes() orelse "null"});
                 std.debug.print("\n", .{});
