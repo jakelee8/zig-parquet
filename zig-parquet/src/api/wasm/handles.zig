@@ -5,6 +5,7 @@
 //! adapters that require callconv(.c). All function pointer types use the default calling
 //! convention, which is WASM-compatible.
 
+const std = @import("std");
 const shared = @import("../shared/handles.zig");
 const parquet_reader = @import("../../core/parquet_reader.zig");
 
@@ -41,7 +42,7 @@ const OwnedReader = struct {
         });
     }
 
-    fn cleanup(ptr: *anyopaque, _: @import("std").mem.Allocator) void {
+    fn cleanup(ptr: *anyopaque, _: std.mem.Allocator) void {
         const self: *OwnedReader = @ptrCast(@alignCast(ptr));
         self.destroy_ctx(self.callback.ctx);
         backing_allocator.destroy(self);
@@ -64,7 +65,7 @@ const OwnedWriter = struct {
         });
     }
 
-    fn cleanup(ptr: *anyopaque, _: @import("std").mem.Allocator) void {
+    fn cleanup(ptr: *anyopaque, _: std.mem.Allocator) void {
         const self: *OwnedWriter = @ptrCast(@alignCast(ptr));
         self.destroy_ctx(self.callback.ctx);
         backing_allocator.destroy(self);
@@ -112,7 +113,8 @@ pub fn openCallbackReader(ctx: anytype) !*ReaderHandle {
     return openReader(try callbackSource(ctx));
 }
 
-/// Takes `source`, and frees it on failure.
+/// Takes `source`, and frees it on failure. The handle is allocated after the footer is read, so
+/// a bad footer is reported before a failed allocation of the handle.
 fn openReader(source: Source) !*ReaderHandle {
     errdefer source.deinit();
     const info = try parquet_reader.parseFooter(backing_allocator, source.reader);

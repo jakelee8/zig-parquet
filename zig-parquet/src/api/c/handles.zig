@@ -174,7 +174,8 @@ pub fn openCallbackReader(
     return openReader(try callbackSource(ctx, read_at_fn, size_fn));
 }
 
-/// Takes `source`, and frees it on failure.
+/// Takes `source`, and frees it on failure. The handle is allocated before the footer is read,
+/// so a failed allocation of the handle is reported before a bad footer.
 fn openReader(source: Source) !*ReaderHandle {
     errdefer source.deinit();
     const handle = try backing_allocator.create(ReaderHandle);

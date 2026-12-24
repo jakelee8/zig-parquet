@@ -7,7 +7,7 @@ const builtin = @import("builtin");
 const ErrorContext = @import("../c/error.zig").ErrorContext;
 const err = @import("../c/error.zig");
 
-const handle_helpers = @import("../handle_helpers.zig");
+const handle_helpers = @import("handle_helpers.zig");
 const safe = @import("../../core/safe.zig");
 const format = @import("../../core/format.zig");
 const arrow = @import("../../core/arrow.zig");
@@ -426,6 +426,8 @@ pub const RowWriterHandle = struct {
     }
 
     // -- Delegated methods --
+    // Only the tests of the C ABI use `setInt32`, `beginList`, `endList`, `beginStruct`,
+    // `setStructField`, `endStruct` and `appendNestedValue`: the entry points call `writer`.
 
     pub fn addColumn(self: *RowWriterHandle, name: [*:0]const u8, info: TypeInfo) !void {
         try self.writer.addColumn(std.mem.sliceTo(name, 0), info, .{});
@@ -441,10 +443,6 @@ pub const RowWriterHandle = struct {
 
     pub fn setInt32(self: *RowWriterHandle, col: usize, val: i32) !void {
         try self.writer.setInt32(col, val);
-    }
-
-    pub fn setInt64(self: *RowWriterHandle, col: usize, val: i64) !void {
-        try self.writer.setInt64(col, val);
     }
 
     pub fn beginList(self: *RowWriterHandle, col: usize) !void {

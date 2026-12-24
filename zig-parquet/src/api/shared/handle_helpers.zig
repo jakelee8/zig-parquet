@@ -1,9 +1,9 @@
 //! Helpers of the C, WASI and freestanding WASM handles.
 
 const std = @import("std");
-const arrow = @import("../core/arrow.zig");
-const format = @import("../core/format.zig");
-const safe = @import("../core/safe.zig");
+const arrow = @import("../../core/arrow.zig");
+const format = @import("../../core/format.zig");
+const safe = @import("../../core/safe.zig");
 
 const Allocator = std.mem.Allocator;
 const ArrowArray = arrow.ArrowArray;

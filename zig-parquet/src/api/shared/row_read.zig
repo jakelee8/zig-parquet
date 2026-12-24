@@ -163,7 +163,7 @@ fn annotatedType(reader: *const core_dynamic.DynamicReader, col_idx: usize) ?c_i
 pub fn currentType(handle: *RowReaderHandle, col_index: c_int) c_int {
     const val = handle.currentValue(col_index) orelse return err.ZP_TYPE_NULL;
     if (val.isNull()) return err.ZP_TYPE_NULL;
-    const idx = safe.castTo(usize, col_index) catch return value_ops.physicalType(val.*);
+    const idx = safe.castTo(usize, col_index) catch unreachable; // `currentValue` accepted it
     return annotatedType(&handle.reader, idx) orelse value_ops.physicalType(val.*);
 }
 
