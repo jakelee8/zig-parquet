@@ -24,7 +24,10 @@ pub const SeekableReader = struct {
 
     /// Read data starting at the given offset into the buffer.
     /// Returns the number of bytes read (may be less than buf.len at end of data).
+    /// An empty `buf` never reaches the source: its address is not one a read callback can use,
+    /// which on WebAssembly is outside the memory.
     pub fn readAt(self: SeekableReader, offset: u64, buf: []u8) Error!usize {
+        if (buf.len == 0) return 0;
         return self.vtable.readAt(self.ptr, offset, buf);
     }
 

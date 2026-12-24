@@ -653,11 +653,13 @@ const content_checksum_flag: u8 = 1 << 2;
 pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompressed_size: usize) Error![]u8 {
     if (compressed.len == 0) return error.DecompressionError;
 
-    // std's decoder asks for room for a whole block, however few bytes the block holds. With
-    // that room past the output, the writer never grows.
+    // std's decoder asks for room for a whole block, however few bytes the block holds, and
+    // can write more than that for a damaged block before it checks. The writer cannot grow
+    // past the room for one block after the declared size.
     const capacity = std.math.add(usize, uncompressed_size, BLOCK_SIZE_MAX) catch return error.OutOfMemory;
-    var out: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(allocator, capacity) catch return error.OutOfMemory;
-    errdefer out.deinit();
+    const buf = allocator.alloc(u8, capacity) catch return error.OutOfMemory;
+    errdefer allocator.free(buf);
+    var out: std.Io.Writer = .fixed(buf);
 
     var in: std.Io.Reader = .fixed(compressed);
     // The writer keeps all output, so each frame can use a window of any size.
@@ -667,29 +669,28 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     var has_checksum = false;
     while (true) {
         if (stream.state == .new_frame) {
-            frame_start = out.written().len;
+            frame_start = out.end;
             const frame = compressed[in.seek..];
             has_checksum = frame.len > descriptor_offset and
                 std.mem.readInt(u32, frame[0..4], .little) == ZSTD_MAGIC and
                 frame[descriptor_offset] & content_checksum_flag != 0;
         }
         // std's decoder writes whole blocks, whatever the limit, and `Reader.stream` asserts
-        // the limit. A block is at most BLOCK_SIZE_MAX bytes and the output is checked after
-        // each, so a damaged or hostile stream cannot grow it past one block more.
-        _ = stream.reader.stream(&out.writer, .unlimited) catch |e| switch (e) {
+        // the limit, so the buffer is the bound.
+        _ = stream.reader.stream(&out, .unlimited) catch |e| switch (e) {
             error.EndOfStream => break,
             else => return error.DecompressionError,
         };
-        if (out.written().len > uncompressed_size) return error.DecompressionError;
+        if (out.end > uncompressed_size) return error.DecompressionError;
         if (has_checksum and stream.state == .new_frame) {
             // std's decoder reads the checksum, the frame's last 4 bytes, without checking it.
             const expected = std.mem.readInt(u32, compressed[in.seek - 4 ..][0..4], .little);
-            const actual: u32 = @truncate(std.hash.XxHash64.hash(0, out.written()[frame_start..]));
+            const actual: u32 = @truncate(std.hash.XxHash64.hash(0, out.buffered()[frame_start..]));
             if (actual != expected) return error.DecompressionError;
         }
     }
     // `uncompressed_size` bounds the output; some files declare more than the data holds.
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    return allocator.realloc(buf, out.end);
 }
 
 // =========================================================================

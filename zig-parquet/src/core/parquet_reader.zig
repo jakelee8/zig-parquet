@@ -177,10 +177,8 @@ pub fn parseFooter(allocator: std.mem.Allocator, source: SeekableReader) ReaderE
     };
 }
 
-/// Fills `buf` from `offset` of `source`. An empty `buf` is not read: its address is not one a
-/// read callback can use, which on WebAssembly is outside the memory.
+/// Fills `buf` from `offset` of `source`.
 fn readExact(source: SeekableReader, offset: u64, buf: []u8) error{InputOutput}!void {
-    if (buf.len == 0) return;
     const n = source.readAt(offset, buf) catch return error.InputOutput;
     if (n != buf.len) return error.InputOutput;
 }

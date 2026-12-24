@@ -111,6 +111,21 @@ test "cross-impl: text in pages of many blocks, at random sizes" {
     }
 }
 
+test "cross-impl: a raw block leaves the repeat offset of the block before it" {
+    const allocator = std.testing.allocator;
+    const block = 128 * 1024;
+    const data = try allocator.alloc(u8, 3 * block);
+    defer allocator.free(data);
+    @memset(data[0..block], 'a');
+    var prng = std.Random.DefaultPrng.init(3);
+    prng.random().bytes(data[block..]);
+    // One short match at another distance in a block that does not shrink, so it is raw.
+    @memcpy(data[2 * block - 10 ..][0..5], data[2 * block - 1010 ..][0..5]);
+    // The first match of the next block has that distance.
+    @memcpy(data[2 * block + 2000 ..][0..900], data[2 * block + 1000 ..][0..900]);
+    try crossRoundTrip(allocator, data);
+}
+
 test "cross-impl: bidirectional round-trip (all 4 combinations)" {
     if (!both_enabled) return;
     const allocator = std.testing.allocator;

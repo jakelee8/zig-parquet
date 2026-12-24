@@ -85,6 +85,15 @@ test "decompress refuses data that holds more bytes than declared" {
     }
 }
 
+test "a zstd block of long literal runs does not grow the output past one block" {
+    if (!build_options.supports_zstd or !build_options.enable_zig_zstd) return;
+    // A compressed block whose literals section repeats one byte 2^20-1 times.
+    const frame = "\x28\xb5\x2f\xfd\x00\x38\x2d\x00\x00\xfd\xff\xff\x78\x00";
+    var counting = std.testing.FailingAllocator.init(allocator, .{});
+    try std.testing.expectError(error.DecompressionError, compress.decompress(counting.allocator(), frame, .zstd, 10));
+    try std.testing.expect(counting.allocated_bytes <= 10 + 128 * 1024);
+}
+
 test "gzip counts the data of every member against the declared size" {
     if (!build_options.supports_gzip) return;
     const data = "a page of two members";

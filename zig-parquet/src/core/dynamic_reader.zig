@@ -572,8 +572,8 @@ pub const DynamicReader = struct {
             return values;
         }
 
-        /// The block from the first value of output column `i` on. A read of no rows has an
-        /// empty block, shorter than its columns are many.
+        /// The block from the first value of output column `i` on. With no rows the block is
+        /// empty, and so is each column's part.
         fn column(self: *RowValues, reader: *Self, i: usize) std.mem.Allocator.Error![]Value {
             const values = try self.get(reader);
             return values[@min(i, values.len)..];

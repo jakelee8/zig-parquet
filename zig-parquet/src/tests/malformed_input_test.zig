@@ -509,6 +509,35 @@ test "an uncompressed page above max_page_size is refused" {
     try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, chunkMeta(.byte_array, 1000, page.len, &path), byte_column, .{ .limits = .{ .max_page_size = 2000 } }));
 }
 
+test "bytes of a V2 page are not values when its header declares no value bytes" {
+    var writer = thrift.CompactWriter.init(testing.allocator);
+    defer writer.deinit();
+    // `PageHeader.serialize` writes no V2 header. The page header: type, uncompressed and
+    // compressed size, then the V2 header of one value of a required column, no level bytes,
+    // compressed.
+    for ([_]struct { id: i16, value: i32 }{ .{ .id = 1, .value = 3 }, .{ .id = 2, .value = 0 }, .{ .id = 3, .value = 8 } }) |field| {
+        try writer.writeFieldHeader(field.id, .i32);
+        try writer.writeI32(field.value);
+    }
+    try writer.writeFieldHeader(8, .struct_);
+    const saved = writer.saveFieldId();
+    writer.resetFieldTracking();
+    for ([_]i32{ 1, 0, 1, 0, 0, 0 }, 1..) |value, id| {
+        try writer.writeFieldHeader(@intCast(id), .i32);
+        try writer.writeI32(value);
+    }
+    try writer.writeStructEnd();
+    writer.restoreFieldId(saved);
+    try writer.writeStructEnd();
+    const page = try std.mem.concat(testing.allocator, u8, &.{ writer.getWritten(), "8 bytes." });
+    defer testing.allocator.free(page);
+    var path = [_][]const u8{"i"};
+    var meta = chunkMeta(.int64, 1, page.len, &path);
+    meta.codec = .gzip;
+    const info: format.ColumnInfo = .{ .element = .{ .name = "i", .type_ = .int64 }, .max_def_level = 0, .max_rep_level = 0, .column_index = 0 };
+    try testing.expectError(error.EndOfData, leaf_decoder.decodeLeaf(testing.allocator, page, meta, info, .{}));
+}
+
 /// A source that, like a WebAssembly host, cannot take the address of an empty buffer.
 const NonEmptyReads = struct {
     inner: parquet.io.BufferReader,
