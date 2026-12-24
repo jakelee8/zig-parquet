@@ -2503,7 +2503,7 @@ const ArrowValueError = error{ InvalidSchema, IntegerOverflow, UnsupportedType, 
 /// the node returns `error.InvalidSchema`.
 fn arrowToValue(allocator: Allocator, arr: ArrowArray, sch: ArrowSchema, optional_node: *const SchemaNode, idx: usize) ArrowValueError!Value {
     const fmt = std.mem.sliceTo(sch.format, 0);
-    if (!isValid(arr, idx)) return .null_val;
+    if (!Validity.of(arr).has(idx)) return .null_val;
     const node = unwrapOptional(optional_node);
 
     if (std.mem.eql(u8, fmt, "+l")) return arrowListToValue(i32, allocator, arr, sch, node, idx);
@@ -2764,8 +2764,10 @@ const ListSink = struct {
         const elements = self.allocator.alloc(Optional(T), element_count) catch return error.OutOfMemory;
         defer self.allocator.free(elements);
 
+        const list_validity: Validity = .of(self.lists);
+        const validity: Validity = .of(self.elements);
         for (lists, 0..) |*list, i| {
-            if (!isValid(self.lists, i)) {
+            if (!list_validity.has(i)) {
                 // What the elements hold under a null list is not a value of the column.
                 list.* = .null_value;
                 continue;
@@ -2773,7 +2775,7 @@ const ListSink = struct {
             const start = safe.castTo(usize, offsets[i]) catch return error.IntegerOverflow;
             const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
             for (elements[start..end], start..) |*element, j| {
-                element.* = if (isValid(self.elements, j)) .{ .value = try reader.get(j) } else .null_value;
+                element.* = if (validity.has(j)) .{ .value = try reader.get(j) } else .null_value;
             }
             list.* = .{ .value = elements[start..end] };
         }
@@ -2781,11 +2783,20 @@ const ListSink = struct {
     }
 };
 
-/// Whether entry `idx` of `arr` is not null.
-fn isValid(arr: ArrowArray, idx: usize) bool {
-    const validity: [*]const u8 = @ptrCast(arr.buffers[0] orelse return true);
-    return arrow.getBit(validity[0 .. idx / 8 + 1], idx);
-}
+/// Which entries of an array are not null.
+const Validity = struct {
+    /// Null when every entry is valid.
+    bits: ?[*]const u8,
+
+    fn of(arr: ArrowArray) Validity {
+        return .{ .bits = @ptrCast(arr.buffers[0]) };
+    }
+
+    fn has(self: Validity, idx: usize) bool {
+        const bits = self.bits orelse return true;
+        return bits[idx / 8] >> @truncate(idx) & 1 == 1; // the low 3 bits of `idx`
+    }
+};
 
 /// Calls `sink.write` with the reader of `arr`, an array of `checkedArray` with the leaf format
 /// `fmt`. A reader's `get` returns the Parquet value of an entry that is not null, or
@@ -2955,7 +2966,8 @@ fn writeStructFromArrow(
 
     const parent_nulls = allocator.alloc(bool, n) catch return error.OutOfMemory;
     defer allocator.free(parent_nulls);
-    for (parent_nulls, 0..) |*parent_null, i| parent_null.* = !isValid(arr, i);
+    const validity: Validity = .of(arr);
+    for (parent_nulls, 0..) |*parent_null, i| parent_null.* = !validity.has(i);
 
     for (fields, arr_children, sch_children, 0..) |field, child_arr, child_sch, field_idx| {
         if (!hasName(child_sch, field.name)) return error.TypeMismatch;
@@ -2977,9 +2989,11 @@ const FieldSink = struct {
         const T = @TypeOf(reader).Value;
         const values = self.allocator.alloc(?T, self.parent_nulls.len) catch return error.OutOfMemory;
         defer self.allocator.free(values);
+        const validity: Validity = .of(self.values);
         for (values, self.parent_nulls, 0..) |*value, parent_null, i| {
-            // What the array holds under a null struct is not a value of the column.
-            value.* = if (parent_null or !isValid(self.values, i)) null else try reader.get(i);
+            // `writeStructField` does not read a value under a null struct, so one that the
+            // column cannot hold is no error.
+            value.* = if (!validity.has(i)) null else reader.get(i) catch |e| if (parent_null) null else return e;
         }
         try self.writer.writeStructField(T, self.col_idx, self.field_idx, values, self.parent_nulls);
     }
@@ -3159,18 +3173,21 @@ fn writeMapColumnTyped(
     const entries = allocator.alloc(MapEntry(K, V), entry_count) catch return error.OutOfMemory;
     defer allocator.free(entries);
 
+    const map_validity: Validity = .of(parent_arr);
+    const key_validity: Validity = .of(key_arr);
+    const value_validity: Validity = .of(val_arr);
     for (maps, 0..) |*map, i| {
-        if (!isValid(parent_arr, i)) {
+        if (!map_validity.has(i)) {
             map.* = .null_value;
             continue;
         }
         const start = safe.castTo(usize, offsets[i]) catch return error.IntegerOverflow;
         const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
         for (entries[start..end], start..) |*entry, j| {
-            if (!isValid(key_arr, j)) return error.NullInRequiredColumn;
+            if (!key_validity.has(j)) return error.NullInRequiredColumn;
             entry.* = .{
                 .key = try readArrowValue(K, key_arr, j),
-                .value = if (isValid(val_arr, j)) .{ .value = try readArrowValue(V, val_arr, j) } else .null_value,
+                .value = if (value_validity.has(j)) .{ .value = try readArrowValue(V, val_arr, j) } else .null_value,
             };
         }
         map.* = .{ .value = entries[start..end] };
