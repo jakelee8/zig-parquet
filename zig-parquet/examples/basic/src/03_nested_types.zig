@@ -39,14 +39,8 @@ pub fn main(init: std.process.Init) !void {
         const opt_tag_list = try writer.allocSchemaNode(.{ .optional = tag_list });
         try writer.addColumnNested("tags", opt_tag_list, .{});
 
-        // history: list<struct { lat: f64, lon: f64, city: ?string }>
-        // Reuse same field layout as location
-        var hist_fields = try writer.allocSchemaFields(3);
-        hist_fields[0] = .{ .name = try writer.dupeSchemaName("lat"), .node = lat_leaf };
-        hist_fields[1] = .{ .name = try writer.dupeSchemaName("lon"), .node = lon_leaf };
-        hist_fields[2] = .{ .name = try writer.dupeSchemaName("city"), .node = opt_city };
-        const hist_struct = try writer.allocSchemaNode(.{ .struct_ = .{ .fields = hist_fields } });
-        const hist_list = try writer.allocSchemaNode(.{ .list = hist_struct });
+        // history: list<struct { lat: f64, lon: f64, city: ?string }>, the struct of location
+        const hist_list = try writer.allocSchemaNode(.{ .list = loc_node });
         try writer.addColumnNested("history", hist_list, .{});
 
         try writer.begin();
@@ -134,30 +128,17 @@ pub fn main(init: std.process.Init) !void {
                 if (loc.asStruct()) |fields| {
                     const lat = fields[0].value.asDouble() orelse 0;
                     const lon = fields[1].value.asDouble() orelse 0;
-                    const city = fields[2].value.asBytes();
-                    if (city) |c| {
-                        std.debug.print("  Location: {d:.4}, {d:.4} (City: {s})\n", .{ lat, lon, c });
-                    } else {
-                        std.debug.print("  Location: {d:.4}, {d:.4} (City: null)\n", .{ lat, lon });
-                    }
+                    const city = fields[2].value.asBytes() orelse "null";
+                    std.debug.print("  Location: {d:.4}, {d:.4} (City: {s})\n", .{ lat, lon, city });
                 }
             }
 
             // tags
-            if (row.getColumn(2)) |tags_val| {
-                if (tags_val.asList()) |tags| {
-                    std.debug.print("  Tags ({d}): ", .{tags.len});
-                    for (tags) |t| {
-                        if (t.asBytes()) |s| {
-                            std.debug.print("{s} ", .{s});
-                        } else {
-                            std.debug.print("null ", .{});
-                        }
-                    }
-                    std.debug.print("\n", .{});
-                } else {
-                    std.debug.print("  Tags: (none)\n", .{});
-                }
+            const tag_list = if (row.getColumn(2)) |v| v.asList() else null;
+            if (tag_list) |tags| {
+                std.debug.print("  Tags ({d}): ", .{tags.len});
+                for (tags) |t| std.debug.print("{s} ", .{t.asBytes() orelse "null"});
+                std.debug.print("\n", .{});
             } else {
                 std.debug.print("  Tags: (none)\n", .{});
             }
@@ -170,12 +151,8 @@ pub fn main(init: std.process.Init) !void {
                         if (h.asStruct()) |fields| {
                             const lat = fields[0].value.asDouble() orelse 0;
                             const lon = fields[1].value.asDouble() orelse 0;
-                            const city = fields[2].value.asBytes();
-                            if (city) |c| {
-                                std.debug.print("    [{d}] {d:.1}, {d:.1} ({s})\n", .{ i, lat, lon, c });
-                            } else {
-                                std.debug.print("    [{d}] {d:.1}, {d:.1} (null)\n", .{ i, lat, lon });
-                            }
+                            const city = fields[2].value.asBytes() orelse "null";
+                            std.debug.print("    [{d}] {d:.1}, {d:.1} ({s})\n", .{ i, lat, lon, city });
                         }
                     }
                 }

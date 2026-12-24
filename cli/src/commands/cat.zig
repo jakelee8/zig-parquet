@@ -14,24 +14,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
-    var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
-    const stderr = &stderr_writer.interface;
-
-    // Open the file
-    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err| {
-        try stderr.print("Error: Cannot open file '{s}': {}\n", .{ file_path, err });
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    const file = try helpers.openFile(io, file_path);
     defer file.close(io);
 
-    // Create dynamic reader — handles all types including INT96 and nested
-    var reader = parquet.openFileDynamic(allocator, file, io, .{ .limits = .{ .max_row_values = max_values } }) catch |err| {
-        try stderr.print("Error: Cannot read parquet file: {}\n", .{err});
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    var reader = try helpers.openReader(allocator, io, file, .{ .limits = .{ .max_row_values = max_values } });
     defer reader.deinit();
 
     var columns = try Columns.init(allocator, &reader);
@@ -46,9 +32,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
     }
     const values = most_rows *| columns.names.len;
     if (values > max_values) {
-        try stderr.print("Error: {} values (rows times columns) would be held at once, more than the limit of {}. Raise it with --max-values.\n", .{ values, max_values });
-        try stderr.flush();
-        std.process.exit(1);
+        try helpers.fail(io, "Error: {} values (rows times columns) would be held at once, more than the limit of {}. Raise it with --max-values.\n", .{ values, max_values });
     }
 
     const printed = if (json_mode)
@@ -58,7 +42,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
     printed catch |err| switch (err) {
         error.AllocationLimitExceeded => {
             try stdout.flush();
-            try helpers.exitAtLimit(stderr);
+            try helpers.exitAtLimit(io);
         },
         else => return err,
     };
@@ -341,11 +325,7 @@ fn writeJsonString(writer: *std.Io.Writer, s: []const u8) !void {
 }
 
 fn writeJsonHex(writer: *std.Io.Writer, data: []const u8) !void {
-    try writer.writeAll("\"");
-    for (data) |b| {
-        try writer.print("{x:0>2}", .{b});
-    }
-    try writer.writeAll("\"");
+    try writer.print("\"{x}\"", .{data});
 }
 
 // ============================================================================
@@ -381,21 +361,9 @@ fn formatFloat(allocator: std.mem.Allocator, comptime T: type, v: T) ![]const u8
 
 fn formatStringForTable(allocator: std.mem.Allocator, data: []const u8) ![]const u8 {
     if (!isPrintable(data)) {
-        if (data.len > 16) {
-            var buf = try allocator.alloc(u8, 16 * 2 + 3);
-            for (0..16) |i| {
-                _ = std.fmt.bufPrint(buf[i * 2 ..][0..2], "{x:0>2}", .{data[i]}) catch unreachable;
-            }
-            buf[32] = '.';
-            buf[33] = '.';
-            buf[34] = '.';
-            return buf;
-        }
-        var buf = try allocator.alloc(u8, data.len * 2);
-        for (data, 0..) |b, i| {
-            _ = std.fmt.bufPrint(buf[i * 2 ..][0..2], "{x:0>2}", .{b}) catch unreachable;
-        }
-        return buf;
+        // The first 16 bytes in hex.
+        const cut: []const u8 = if (data.len > 16) "..." else "";
+        return try std.fmt.allocPrint(allocator, "{x}{s}", .{ data[0..@min(data.len, 16)], cut });
     }
 
     if (data.len > 50) {

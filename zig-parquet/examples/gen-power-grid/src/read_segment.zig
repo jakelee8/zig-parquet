@@ -83,14 +83,9 @@ pub fn main(init: std.process.Init) !void {
             if (j > 0) {
                 try stdout.writeAll(", ");
             }
-            if (row.getColumn(ch_idx)) |val| {
-                if (val.asInt32()) |v| {
-                    var buf: [16]u8 = undefined;
-                    const num_str = std.fmt.bufPrint(&buf, "{}", .{v}) catch "?";
-                    try stdout.writeAll(num_str);
-                } else {
-                    try stdout.writeAll("null");
-                }
+            const sample = if (row.getColumn(ch_idx)) |val| val.asInt32() else null;
+            if (sample) |v| {
+                try stdout.print("{}", .{v});
             } else {
                 try stdout.writeAll("null");
             }
@@ -100,7 +95,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try stdout.writeAll("\n]\n");
-    try stdout_stream.interface.flush();
+    try stdout.flush();
 
-    std.debug.print("\nOutput: 8 channels x {} samples = {} values\n", .{ rows.len, 8 * rows.len });
+    std.debug.print("\nOutput: 8 channels x {} samples = {} values\n", .{ rows.len, channel_indices.len * rows.len });
 }
