@@ -1,7 +1,7 @@
 //! Cross-implementation gzip tests
 //!
 //! Validates interoperability between C gzip and pure Zig gzip implementations.
-//! Cross-impl tests run when both are compiled in: -Dcodecs=gzip,zig-gzip
+//! Cross-impl tests run when both are compiled in: -Dcodecs=c-gzip,gzip
 //! Edge-case tests always run (Zig-only round-trips) with cross-validation when available.
 
 const std = @import("std");

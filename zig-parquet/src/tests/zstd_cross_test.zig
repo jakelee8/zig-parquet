@@ -1,7 +1,7 @@
 //! Cross-implementation zstd tests
 //!
 //! Validates interoperability between C libzstd and pure Zig zstd implementations.
-//! Cross-impl tests run when both are compiled in: -Dcodecs=zstd,zig-zstd
+//! Cross-impl tests run when both are compiled in: -Dcodecs=c-zstd,zstd
 //! Edge-case tests always run (Zig-only round-trips) with cross-validation when available.
 
 const std = @import("std");

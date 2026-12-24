@@ -5792,7 +5792,7 @@ fn compareFileWithReference(allocator: Allocator, path: []const u8, reference: s
             const expected = (reference.get(key) orelse continue).string;
             const chunks = md.row_groups[rg].columns[node.physical_start..][0..node.physical_count];
             const readable = for (chunks) |chunk| {
-                if (!test_util.codecBuilt(chunk.meta_data.?.codec)) break false;
+                if (!compress.isSupported(chunk.meta_data.?.codec)) break false;
             } else true;
             if (!readable) continue;
             totals.columns += 1;

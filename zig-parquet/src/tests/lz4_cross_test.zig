@@ -1,7 +1,7 @@
 //! Cross-implementation LZ4 tests
 //!
 //! Validates interoperability between C libLZ4 and pure Zig LZ4 implementations.
-//! Cross-impl tests run when both are compiled in: -Dcodecs=lz4,zig-lz4
+//! Cross-impl tests run when both are compiled in: -Dcodecs=c-lz4,lz4
 //! Edge-case tests always run (Zig-only round-trips) with cross-validation when available.
 
 const std = @import("std");

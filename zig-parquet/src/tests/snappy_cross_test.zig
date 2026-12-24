@@ -1,7 +1,7 @@
 //! Cross-implementation snappy tests
 //!
 //! Validates interoperability between C++ snappy and pure Zig snappy implementations.
-//! Cross-impl tests run when both are compiled in: -Dcodecs=snappy,zig-snappy
+//! Cross-impl tests run when both are compiled in: -Dcodecs=c-snappy,snappy
 //! Edge-case tests always run (Zig-only round-trips) with cross-validation when available.
 
 const std = @import("std");

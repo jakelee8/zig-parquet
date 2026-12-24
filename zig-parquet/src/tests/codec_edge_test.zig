@@ -40,7 +40,7 @@ test "codecs round-trip symbol counts that grow like the Fibonacci numbers" {
     }
     var prng = std.Random.DefaultPrng.init(1);
     prng.random().shuffle(u8, data.items);
-    for (codecs) |codec| if (test_util.codecBuilt(codec)) try expectRoundTrip(codec, data.items);
+    for (codecs) |codec| if (compress.isSupported(codec)) try expectRoundTrip(codec, data.items);
 }
 
 test "codecs round-trip skewed random data" {
@@ -52,7 +52,7 @@ test "codecs round-trip skewed random data" {
         const data = buf[0..random.uintLessThan(usize, buf.len)];
         const skew = random.uintLessThan(u4, 9);
         for (data) |*byte| byte.* = random.int(u8) >> @intCast(@min(7, random.uintAtMost(u4, skew)));
-        for (codecs) |codec| if (test_util.codecBuilt(codec)) try expectRoundTrip(codec, data);
+        for (codecs) |codec| if (compress.isSupported(codec)) try expectRoundTrip(codec, data);
     }
 }
 
@@ -60,14 +60,14 @@ test "codecs round-trip a page larger than 8 MiB" {
     const data = try allocator.alloc(u8, 9 * 1024 * 1024);
     defer allocator.free(data);
     for (data, 0..) |*byte, i| byte.* = @truncate(i / 1000);
-    for (codecs) |codec| if (test_util.codecBuilt(codec)) try expectRoundTrip(codec, data);
+    for (codecs) |codec| if (compress.isSupported(codec)) try expectRoundTrip(codec, data);
 }
 
 test "codecs round-trip a page of zeros" {
     const data = try allocator.alloc(u8, 16 * 1024 * 1024);
     defer allocator.free(data);
     @memset(data, 0);
-    for (codecs) |codec| if (test_util.codecBuilt(codec)) try expectRoundTrip(codec, data);
+    for (codecs) |codec| if (compress.isSupported(codec)) try expectRoundTrip(codec, data);
 }
 
 test "decompress refuses data that holds more bytes than declared" {
@@ -75,7 +75,7 @@ test "decompress refuses data that holds more bytes than declared" {
     // Text that compresses, in one block and in several, and too short to compress.
     for ([_][]const u8{ sentence, test_util.repeatString(100, sentence), test_util.repeatString(8000, sentence) }) |data| {
         for (codecs) |codec| {
-            if (!test_util.codecBuilt(codec)) continue;
+            if (!compress.isSupported(codec)) continue;
             const packed_data = try compress.compress(allocator, data, codec);
             defer allocator.free(packed_data);
             for ([_]usize{ data.len - 1, data.len - 2, data.len - 8, data.len / 2, 0 }) |declared| {
@@ -125,7 +125,7 @@ fn roundTripOnce(a: std.mem.Allocator, codec: format.CompressionCodec, data: []c
 test "an allocation failure in a codec leaks nothing" {
     const data = test_util.repeatString(200, "columns of one page, again and again; ");
     for (codecs) |codec| {
-        if (!test_util.codecBuilt(codec)) continue;
+        if (!compress.isSupported(codec)) continue;
         try std.testing.checkAllAllocationFailures(allocator, roundTripOnce, .{ codec, data });
     }
 }
