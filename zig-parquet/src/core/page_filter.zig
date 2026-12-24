@@ -135,16 +135,9 @@ fn evaluateTyped(
 
         if (!keep) continue;
 
-        const start: u64 = blk: {
-            const v = oi.page_locations[i].first_row_index;
-            if (v < 0) return error.InvalidPageIndex;
-            break :blk @intCast(v);
-        };
-        const end: u64 = if (i + 1 < num_pages) blk: {
-            const v = oi.page_locations[i + 1].first_row_index;
-            if (v < 0) return error.InvalidPageIndex;
-            break :blk @intCast(v);
-        } else rg_num_rows;
+        // The loop above checked that no start row is negative.
+        const start: u64 = @intCast(oi.page_locations[i].first_row_index);
+        const end: u64 = if (i + 1 < num_pages) @intCast(oi.page_locations[i + 1].first_row_index) else rg_num_rows;
 
         if (start < end) {
             try kept.append(allocator, .{ .first = start, .last = end });

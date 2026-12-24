@@ -31,14 +31,11 @@ pub fn Error(comptime task: anytype) type {
 pub fn forEach(io: ?std.Io, allocator: Allocator, n: usize, context: anytype, comptime task: anytype) Error(task)!void {
     const E = ErrorOf(task);
     const Context = @TypeOf(context);
-    const the_io = io orelse {
+    // One task needs no `Io`.
+    const the_io = (if (n < 2) null else io) orelse {
         for (0..n) |i| try task(context, i);
         return;
     };
-    if (n < 2) {
-        for (0..n) |i| try task(context, i);
-        return;
-    }
 
     const errors = try allocator.alloc(?E, n);
     defer allocator.free(errors);

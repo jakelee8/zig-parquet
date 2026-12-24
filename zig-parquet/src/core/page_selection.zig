@@ -115,23 +115,17 @@ pub fn selectPages(
     // at the dictionary page instead, so bytes from `data_page_offset` to the first data page
     // are read as well. A `dictionary_page_offset` of 0 means no dictionary (0 is before the
     // PAR1 magic bytes).
-    var dictionary: ?Span = null;
     const chunk_first_data = locations[0].offset;
-    const declared_dict: ?i64 = if (meta.dictionary_page_offset) |d| (if (d > 0) d else null) else null;
-    if (declared_dict) |d| {
-        if (chunk_first_data <= d) return error.InvalidPageIndex;
-    }
-    const dict_off = declared_dict orelse meta.data_page_offset;
-    if (dict_off >= 0 and dict_off < chunk_first_data) {
-        dictionary = .{
-            .start = @intCast(dict_off), // checked >= 0 above
-            .size = @intCast(chunk_first_data - dict_off), // dict_off < chunk_first_data
-        };
-    }
+    const declared_dict = meta.dictionary_page_offset orelse 0;
+    if (declared_dict > 0 and chunk_first_data <= declared_dict) return error.InvalidPageIndex;
+    const dict_off = if (declared_dict > 0) declared_dict else meta.data_page_offset;
 
     var spans: std.ArrayList(Span) = .empty;
     errdefer spans.deinit(allocator);
-    if (dictionary) |d| try spans.append(allocator, d);
+    if (dict_off >= 0 and dict_off < chunk_first_data) try spans.append(allocator, .{
+        .start = @intCast(dict_off), // checked >= 0 above
+        .size = @intCast(chunk_first_data - dict_off), // dict_off < chunk_first_data
+    });
     for (page_spans.items) |span| {
         if (spans.items.len > 0) {
             const last = &spans.items[spans.items.len - 1];

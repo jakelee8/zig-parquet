@@ -18,9 +18,7 @@ pub fn castTo(comptime Target: type, val: anytype) error{IntegerOverflow}!Target
 
 /// Safe slice with bounds checking.
 pub fn slice(data: []const u8, offset: usize, len: usize) error{EndOfData}![]const u8 {
-    if (offset > data.len) return error.EndOfData;
-    if (len > data.len - offset) return error.EndOfData;
-    return data[offset..][0..len];
+    return sliceOf(u8, data, offset, len);
 }
 
 /// Generic safe slice for any element type.
@@ -39,9 +37,7 @@ pub fn sliceMutOf(comptime T: type, data: []T, offset: usize, len: usize) error{
 
 /// Safe mutable slice with bounds checking.
 pub fn sliceMut(data: []u8, offset: usize, len: usize) error{EndOfData}![]u8 {
-    if (offset > data.len) return error.EndOfData;
-    if (len > data.len - offset) return error.EndOfData;
-    return data[offset..][0..len];
+    return sliceMutOf(u8, data, offset, len);
 }
 
 /// Safe array indexing.

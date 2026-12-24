@@ -96,7 +96,7 @@ pub const Buffers = struct {
     }
 
     pub fn isValid(self: *const Buffers, i: usize) bool {
-        return (self.validity[i / 8] >> @intCast(i % 8)) & 1 == 1;
+        return getBit(self.validity, i);
     }
 
     /// Bytes of BYTE_ARRAY entry `i`.
@@ -106,11 +106,7 @@ pub const Buffers = struct {
 
     /// BYTE_ARRAY offset `i` (0 to `length`).
     pub fn offsetAt(self: *const Buffers, i: usize) usize {
-        const o = self.offsets.?;
-        return if (self.large_offsets)
-            @intCast(std.mem.bytesToValue(i64, o[i * 8 ..][0..8]))
-        else
-            @intCast(std.mem.bytesToValue(i32, o[i * 4 ..][0..4]));
+        return readOffset(self.offsets.?, self.large_offsets, i);
     }
 
     /// Copies the entries `i` with `levels[i] >= min_level`, in order and at most `limit` of
@@ -141,7 +137,7 @@ pub const Buffers = struct {
                     if (taken == count) break;
                     taken += 1;
                     if (self.layout == .bits) {
-                        b.pushBit((self.values[i / 8] >> @intCast(i % 8)) & 1 == 1);
+                        b.pushBit(getBit(self.values, i));
                     } else {
                         b.values.appendSliceAssumeCapacity(self.bytesAt(i));
                         try b.pushOffset();
@@ -162,11 +158,7 @@ pub const Buffers = struct {
             if (lv < min_level) continue;
             if (taken == count) break;
             taken += 1;
-            if (comptime_width != 0) {
-                b.values.addManyAsArrayAssumeCapacity(comptime_width).* = self.values[i * w ..][0..comptime_width].*;
-            } else {
-                b.values.appendSliceAssumeCapacity(self.values[i * w ..][0..w]);
-            }
+            b.values.appendSliceAssumeCapacity(self.values[i * w ..][0..w]);
             b.pushValidity(self.isValid(i));
         }
     }
@@ -174,17 +166,12 @@ pub const Buffers = struct {
     /// Like `select`, but when every entry is selected, moves the buffers out of `self`
     /// (leaving it empty) instead of copying them.
     pub fn take(self: *Buffers, allocator: Allocator, levels: []const Level, min_level: u32, limit: usize) !Buffers {
-        var all = levels.len == self.length and self.length <= limit;
-        if (all) {
+        if (levels.len == self.length and self.length <= limit) {
             for (levels) |lv| {
-                if (lv < min_level) {
-                    all = false;
-                    break;
-                }
-            }
+                if (lv < min_level) break;
+            } else return self.takeAll();
         }
-        if (!all) return self.select(allocator, levels, min_level, limit);
-        return self.takeAll();
+        return self.select(allocator, levels, min_level, limit);
     }
 
     /// Copies the entries in `ranges` into new buffers with offsets of the same width. The
@@ -290,7 +277,7 @@ pub fn concatLeaves(allocator: Allocator, pieces: []const Leaf) !Leaf {
     var b = Builder{ .allocator = allocator, .kind = first.layout, .large_offsets = first.large_offsets };
     errdefer b.deinit();
     try b.init(total);
-    for (pieces) |*p| try b.appendBuffers(&p.buffers);
+    for (pieces) |*p| try b.appendRange(&p.buffers, 0, p.buffers.length);
     var buffers = try b.finish();
     errdefer buffers.deinit(allocator);
     // Each piece's levels: as many as its entries, at least as many as its buffer entries.
@@ -301,19 +288,20 @@ pub fn concatLeaves(allocator: Allocator, pieces: []const Leaf) !Leaf {
         const entries = def_len orelse rep_len orelse p.buffers.length;
         if (entries < p.buffers.length) return error.InvalidPageData;
     }
-    const def_levels = if (pieces[0].def_levels != null) try concatLevels(allocator, pieces, .def) else null;
+    const def_levels = if (pieces[0].def_levels != null) try concatLevels(allocator, pieces, "def_levels") else null;
     errdefer if (def_levels) |l| allocator.free(l);
-    const rep_levels = if (pieces[0].rep_levels != null) try concatLevels(allocator, pieces, .rep) else null;
+    const rep_levels = if (pieces[0].rep_levels != null) try concatLevels(allocator, pieces, "rep_levels") else null;
     return .{ .buffers = buffers, .def_levels = def_levels, .rep_levels = rep_levels };
 }
 
-fn concatLevels(allocator: Allocator, pieces: []const Leaf, comptime which: enum { def, rep }) ![]Level {
+/// The `field` levels of all pieces, joined.
+fn concatLevels(allocator: Allocator, pieces: []const Leaf, comptime field: []const u8) ![]Level {
     var total: usize = 0;
-    for (pieces) |*p| total += (if (which == .def) p.def_levels else p.rep_levels).?.len;
+    for (pieces) |*p| total += @field(p, field).?.len;
     const out = try allocator.alloc(Level, total);
     var at: usize = 0;
     for (pieces) |*p| {
-        const levels = (if (which == .def) p.def_levels else p.rep_levels).?;
+        const levels = @field(p, field).?;
         @memcpy(out[at..][0..levels.len], levels);
         at += levels.len;
     }
@@ -623,7 +611,7 @@ pub const ColumnCursor = struct {
                 const uncompressed = try pageSize(&pages, header, meta.codec);
                 try options.limits.checkPageSize(uncompressed);
                 const body = try pages.body();
-                try checkCrc(options.checksum, header, body);
+                try parquet_reader.checkPageCrc(options.checksum, header.crc, body);
                 const count = safe.cast(dph.num_values) catch return error.InvalidPageSize;
                 try dec.dict_set.initFromPageWithLimits(body, count, physical, info.element.type_length, meta.codec, uncompressed, options.limits);
                 try dec.buildDictView();
@@ -730,10 +718,9 @@ pub const ColumnCursor = struct {
         }
 
         var head = try self.builder.copyRange(self.slot_start, slots);
-        var buffers = head.finish() catch |e| {
-            head.deinit();
-            return e;
-        };
+        // `finish` leaves `head` empty.
+        defer head.deinit();
+        var buffers = try head.finish();
         errdefer buffers.deinit(allocator);
         const def_levels = if (keep_def) try allocator.dupe(Level, dec.out_def.items[self.start..end]) else null;
         errdefer if (def_levels) |l| allocator.free(l);
@@ -760,12 +747,6 @@ pub const ColumnCursor = struct {
     fn pendingEntries(self: *const ColumnCursor) usize {
         if (self.dec.slot_level > 0) return self.dec.out_def.items.len - self.start;
         return self.builder.length - self.start;
-    }
-
-    fn countAtLeast(levels: []const Level, min: u32) usize {
-        var count: usize = 0;
-        for (levels) |lv| count += @intFromBool(lv >= min);
-        return count;
     }
 
     /// A list with `list.items[from..]`, or an empty list when `keep` is false.
@@ -796,7 +777,7 @@ pub const ColumnCursor = struct {
         }
         try self.dec.limits.checkPageSize(try pageSize(&self.pages, header, self.dec.codec));
         const body = try self.pages.body();
-        try checkCrc(self.checksum, header, body);
+        try parquet_reader.checkPageCrc(self.checksum, header.crc, body);
 
         if (header.data_page_header) |dph| {
             try self.dec.decodeV1Page(&self.builder, body, dph, header);
@@ -822,16 +803,6 @@ fn pageSize(pages: *const PageReader, header: format.PageHeader, codec: format.C
     return if (stored) @max(declared, pages.body_size) else declared;
 }
 
-fn checkCrc(options: parquet_reader.ChecksumOptions, header: format.PageHeader, body: []const u8) !void {
-    if (!options.validate_page_checksum) return;
-    if (header.crc) |expected| {
-        const actual: i32 = @bitCast(std.hash.Crc32.hash(body));
-        if (actual != expected) return error.PageChecksumMismatch;
-    } else if (options.strict_checksum) {
-        return error.MissingPageChecksum;
-    }
-}
-
 fn fixedLength(element: format.SchemaElement) !usize {
     const tl = element.type_length orelse return error.InvalidSchema;
     return safe.cast(tl) catch return error.InvalidTypeLength;
@@ -846,15 +817,33 @@ fn bitBytes(n: usize) usize {
     return n / 8 + @intFromBool(n % 8 != 0);
 }
 
+/// Bit `i` of `bits`, LSB first.
+inline fn getBit(bits: []const u8, i: usize) bool {
+    return (bits[i / 8] >> @intCast(i % 8)) & 1 == 1;
+}
+
+/// Byte-array offset `i` of the offsets buffer `o`, which holds i64 when `large` and i32
+/// otherwise.
+inline fn readOffset(o: []const u8, large: bool, i: usize) usize {
+    return if (large)
+        @intCast(std.mem.bytesToValue(i64, o[i * 8 ..][0..8]))
+    else
+        @intCast(std.mem.bytesToValue(i32, o[i * 4 ..][0..4]));
+}
+
+fn countAtLeast(levels: []const Level, min: u32) usize {
+    var count: usize = 0;
+    for (levels) |lv| count += @intFromBool(lv >= min);
+    return count;
+}
+
 // =============================================================================
 // Output buffers
 // =============================================================================
 
-const Kind = Layout;
-
 const Builder = struct {
     allocator: Allocator,
-    kind: Kind,
+    kind: Layout,
     large_offsets: bool = false,
     /// `AllocationLimits.max_decoded_size`; see `checkSize`.
     max_bytes: usize = std.math.maxInt(usize),
@@ -992,11 +981,6 @@ const Builder = struct {
         return tail;
     }
 
-    /// Appends the entries of `src`, which has this builder's layout and offset width.
-    fn appendBuffers(self: *Builder, src: *const Buffers) !void {
-        try self.appendRange(src, 0, src.length);
-    }
-
     /// Appends entries `start..start + n` of `src`, which has this builder's layout and
     /// offset width.
     fn appendRange(self: *Builder, src: *const Buffers, start: usize, n: usize) !void {
@@ -1006,7 +990,7 @@ const Builder = struct {
             .bits => {
                 // `pushBit` and `pushValidity` of an entry go together.
                 for (start..end) |i| {
-                    self.pushBit((src.values[i / 8] >> @intCast(i % 8)) & 1 == 1);
+                    self.pushBit(getBit(src.values, i));
                     self.pushValidity(src.isValid(i));
                 }
                 return;
@@ -1028,11 +1012,7 @@ const Builder = struct {
 
     /// Byte-array offset `i`.
     fn offsetAt(self: *const Builder, i: usize) usize {
-        const o = self.offsets.items;
-        return if (self.large_offsets)
-            @intCast(std.mem.bytesToValue(i64, o[i * 8 ..][0..8]))
-        else
-            @intCast(std.mem.bytesToValue(i32, o[i * 4 ..][0..4]));
+        return readOffset(self.offsets.items, self.large_offsets, i);
     }
 
     fn finish(self: *Builder) !Buffers {
@@ -1217,9 +1197,15 @@ const ChunkDecoder = struct {
         return .{ .fixed = .{ .bytes = bytes, .count = count } };
     }
 
-    fn decodeV1Page(self: *ChunkDecoder, b: *Builder, body: []const u8, dph: format.DataPageHeader, header: format.PageHeader) !void {
-        const n = safe.cast(dph.num_values) catch return error.InvalidPageSize;
+    /// The entries a data page header declares.
+    fn pageEntries(num_values: i32) error{InvalidPageSize}!usize {
+        const n = safe.cast(num_values) catch return error.InvalidPageSize;
         if (n > max_page_entries) return error.InvalidPageSize;
+        return n;
+    }
+
+    fn decodeV1Page(self: *ChunkDecoder, b: *Builder, body: []const u8, dph: format.DataPageHeader, header: format.PageHeader) !void {
+        const n = try pageEntries(dph.num_values);
         if (n == 0) return;
 
         const decompressed = if (self.codec != .uncompressed) blk: {
@@ -1260,8 +1246,7 @@ const ChunkDecoder = struct {
     }
 
     fn decodeV2Page(self: *ChunkDecoder, b: *Builder, body: []const u8, v2: format.DataPageHeaderV2, header: format.PageHeader) !void {
-        const n = safe.cast(v2.num_values) catch return error.InvalidPageSize;
-        if (n > max_page_entries) return error.InvalidPageSize;
+        const n = try pageEntries(v2.num_values);
         if (n == 0) return;
         const rep_len = safe.cast(v2.repetition_levels_byte_length) catch return error.InvalidPageSize;
         const def_len = safe.cast(v2.definition_levels_byte_length) catch return error.InvalidPageSize;
@@ -1316,9 +1301,7 @@ const ChunkDecoder = struct {
             if (rep) |r| try self.keepLevels(&self.out_rep, r);
         }
         self.page_starts_row = if (rep) |r| r.len == 0 or r[0] == 0 else true;
-        if (rep) |r| {
-            for (r) |lv| self.row_starts += @intFromBool(lv == 0);
-        } else self.row_starts += n;
+        self.row_starts += if (rep) |r| std.mem.countScalar(Level, r, 0) else n;
         var present: ?[]const Level = null;
         var non_null = n;
         var slots = n;
@@ -1343,7 +1326,8 @@ const ChunkDecoder = struct {
                 for (d, m) |lv, *p| p.* = @intFromBool(lv == max_def);
                 present = m;
             }
-            non_null = countPresent(present.?);
+            // The presence flags are 0 or 1.
+            non_null = countAtLeast(present.?, 1);
         }
         try self.decodeValues(b, data, slots, present, non_null, encoding);
     }
@@ -1369,12 +1353,6 @@ const ChunkDecoder = struct {
     fn resizeList(allocator: Allocator, list: *std.ArrayList(Level), n: usize) ![]Level {
         try list.resize(allocator, n);
         return list.items;
-    }
-
-    fn countPresent(levels: []const Level) usize {
-        var count: usize = 0;
-        for (levels) |lv| count += @intFromBool(lv != 0);
-        return count;
     }
 
     /// Decodes the value section of a page with `n` entries, `non_null` of them present
@@ -1414,33 +1392,31 @@ const ChunkDecoder = struct {
                     try appendBytesPlain(b, lv, n, data);
                 },
                 .fixed => |w| {
-                    if (self.physical == .int96) {
-                        const dense = try self.int96ToNanos(data, non_null);
-                        try appendFixedDense(b, 8, lv, n, dense);
-                    } else {
+                    const dense = if (self.physical == .int96)
+                        try self.int96ToNanos(data, non_null)
+                    else dense: {
                         const len = try mulSize(non_null, w);
                         if (data.len < len) return error.EndOfData;
-                        const dense = if (native_little or self.physical == .fixed_len_byte_array)
+                        break :dense if (native_little or self.physical == .fixed_len_byte_array)
                             data[0..len]
                         else
                             try self.swapToNative(data[0..len], w);
-                        try appendFixedDense(b, w, lv, n, dense);
-                    }
+                    };
+                    try appendFixedDense(b, w, lv, n, dense);
                 },
             },
             .rle => {
                 if (b.kind != .bits) return error.UnsupportedEncoding;
                 // RLE-encoded booleans are prefixed with their length (4 bytes, little-endian).
+                var bits: []u32 = &.{};
                 if (non_null > 0) {
                     if (data.len < 4) return error.EndOfData;
                     const len: usize = std.mem.readInt(u32, data[0..4], .little);
                     const encoded = try safe.slice(data, 4, len);
-                    const bits = try self.indexBuffer(non_null);
+                    bits = try self.indexBuffer(non_null);
                     try rle.decodeInto(encoded, 1, bits);
-                    appendBits(b, lv, n, ListBits{ .values = bits });
-                } else {
-                    appendBits(b, lv, n, ListBits{ .values = &.{} });
                 }
+                appendBits(b, lv, n, ListBits{ .values = bits });
             },
             .delta_binary_packed => switch (self.physical) {
                 .int32 => try self.appendDeltaInts(i32, b, data, lv, n, non_null),
@@ -1581,30 +1557,18 @@ fn appendFixedDense(b: *Builder, w: usize, levels: ?[]const Level, n: usize, den
     };
     switch (w) {
         inline 4, 8 => |cw| scatterFixed(cw, b, lv, dense),
-        else => scatterFixedRuntime(w, b, lv, dense),
+        else => scatterFixed(0, b, lv, dense),
     }
 }
 
-fn scatterFixed(comptime w: usize, b: *Builder, levels: []const Level, dense: []const u8) void {
+/// `appendFixedDense` for a page with nulls. `comptime_width` is the width when known at
+/// compile time (4 or 8), else 0.
+fn scatterFixed(comptime comptime_width: usize, b: *Builder, levels: []const Level, dense: []const u8) void {
+    const w = if (comptime_width != 0) comptime_width else b.kind.fixed;
     var k: usize = 0;
     for (levels) |lv| {
         const present = lv != 0;
-        const dst = b.values.addManyAsArrayAssumeCapacity(w);
-        if (present) {
-            dst.* = dense[k * w ..][0..w].*;
-            k += 1;
-        } else {
-            dst.* = @splat(0);
-        }
-        b.pushValidity(present);
-    }
-}
-
-fn scatterFixedRuntime(w: usize, b: *Builder, levels: []const Level, dense: []const u8) void {
-    var k: usize = 0;
-    for (levels) |lv| {
-        const present = lv != 0;
-        const dst = b.values.addManyAsSliceAssumeCapacity(w);
+        const dst = b.values.addManyAsSliceAssumeCapacity(w)[0..w];
         if (present) {
             @memcpy(dst, dense[k * w ..][0..w]);
             k += 1;
@@ -1617,52 +1581,37 @@ fn scatterFixedRuntime(w: usize, b: *Builder, levels: []const Level, dense: []co
 
 /// Appends `n` fixed-width entries looked up in a dictionary of `count` entries.
 fn appendFixedDict(b: *Builder, dict: []const u8, count: usize, levels: ?[]const Level, n: usize, indices: []const u32) !void {
-    const w = b.kind.fixed;
-    switch (w) {
+    switch (b.kind.fixed) {
         inline 4, 8 => |cw| try lookupFixed(cw, b, dict, count, levels, n, indices),
-        else => try lookupFixedRuntime(w, b, dict, count, levels, n, indices),
+        else => try lookupFixed(0, b, dict, count, levels, n, indices),
     }
 }
 
-fn lookupFixed(comptime w: usize, b: *Builder, dict: []const u8, count: usize, levels: ?[]const Level, n: usize, indices: []const u32) !void {
+/// `appendFixedDict` with the width known at compile time (`comptime_width` 4 or 8), or not
+/// (0).
+fn lookupFixed(comptime comptime_width: usize, b: *Builder, dict: []const u8, count: usize, levels: ?[]const Level, n: usize, indices: []const u32) !void {
+    const w = if (comptime_width != 0) comptime_width else b.kind.fixed;
     if (levels) |lvs| {
         var k: usize = 0;
         for (lvs) |lv| {
             const present = lv != 0;
-            const dst = b.values.addManyAsArrayAssumeCapacity(w);
+            const dst = b.values.addManyAsSliceAssumeCapacity(w)[0..w];
             if (present) {
                 const idx = indices[k];
                 if (idx >= count) return error.InvalidPageData;
-                dst.* = dict[idx * w ..][0..w].*;
+                @memcpy(dst, dict[idx * w ..][0..w]);
                 k += 1;
             } else {
-                dst.* = @splat(0);
+                @memset(dst, 0);
             }
             b.pushValidity(present);
         }
     } else {
         for (indices[0..n]) |idx| {
             if (idx >= count) return error.InvalidPageData;
-            b.values.addManyAsArrayAssumeCapacity(w).* = dict[idx * w ..][0..w].*;
+            @memcpy(b.values.addManyAsSliceAssumeCapacity(w)[0..w], dict[idx * w ..][0..w]);
         }
         b.validRun(n);
-    }
-}
-
-fn lookupFixedRuntime(w: usize, b: *Builder, dict: []const u8, count: usize, levels: ?[]const Level, n: usize, indices: []const u32) !void {
-    var k: usize = 0;
-    for (0..n) |i| {
-        const present = if (levels) |lvs| lvs[i] != 0 else true;
-        const dst = b.values.addManyAsSliceAssumeCapacity(w);
-        if (present) {
-            const idx = indices[k];
-            if (idx >= count) return error.InvalidPageData;
-            @memcpy(dst, dict[idx * w ..][0..w]);
-            k += 1;
-        } else {
-            @memset(dst, 0);
-        }
-        b.pushValidity(present);
     }
 }
 
@@ -1756,7 +1705,7 @@ fn appendBytesList(b: *Builder, levels: ?[]const Level, n: usize, values: []cons
 const PlainBits = struct {
     data: []const u8,
     fn get(self: PlainBits, k: usize) bool {
-        return (self.data[k / 8] >> @intCast(k % 8)) & 1 == 1;
+        return getBit(self.data, k);
     }
 };
 
@@ -1824,7 +1773,7 @@ pub const ValueReader = struct {
         const b = self.b;
         if (!b.isValid(i)) return .{ .null_val = {} };
         return switch (physical) {
-            .boolean => .{ .bool_val = (b.values[i / 8] >> @intCast(i % 8)) & 1 == 1 },
+            .boolean => .{ .bool_val = getBit(b.values, i) },
             .int32 => .{ .int32_val = std.mem.bytesToValue(i32, b.values[i * 4 ..][0..4]) },
             .int64, .int96 => .{ .int64_val = std.mem.bytesToValue(i64, b.values[i * 8 ..][0..8]) },
             .float => .{ .float_val = std.mem.bytesToValue(f32, b.values[i * 4 ..][0..4]) },
