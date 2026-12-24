@@ -428,24 +428,19 @@ pub const RowReaderHandle = struct {
     pub fn openFile(path: [*:0]const u8) !*RowReaderHandle {
         const allocator = backing_allocator;
         const io = cIo();
-        const fr = try allocator.create(FileReader);
+        // Until the reader takes `fr`, a failure frees it and closes the file.
+        const dr = reader: {
+            const fr = try allocator.create(FileReader);
+            errdefer allocator.destroy(fr);
 
-        const file = std.Io.Dir.cwd().openFile(io, std.mem.span(path), .{}) catch {
-            allocator.destroy(fr);
-            return error.InputOutput;
-        };
-        fr.* = FileReader.init(file, io) catch |e| {
-            file.close(io);
-            allocator.destroy(fr);
-            return e;
-        };
+            const file = std.Io.Dir.cwd().openFile(io, std.mem.span(path), .{}) catch return error.InputOutput;
+            errdefer file.close(io);
+            fr.* = try FileReader.init(file, io);
 
-        var dr = core_dynamic.DynamicReader.initFromSeekable(allocator, fr.reader(), .{}) catch |e| {
-            file.close(io);
-            allocator.destroy(fr);
-            return e;
+            var dr = try core_dynamic.DynamicReader.initFromSeekable(allocator, fr.reader(), .{});
+            dr._backend_cleanup = .{ .ptr = @ptrCast(fr), .deinit_fn = &fileReaderCleanup };
+            break :reader dr;
         };
-        dr._backend_cleanup = .{ .ptr = @ptrCast(fr), .deinit_fn = &fileReaderCleanup };
         return finishInit(allocator, dr);
     }
 

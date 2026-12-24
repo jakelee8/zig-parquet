@@ -496,15 +496,11 @@ fn arrowSchemaToColumnDef(allocator: Allocator, schema: *const ArrowSchema) !Col
     return arrowLeafToColumnDef(fmt, name, nullable);
 }
 
-fn hasNestedFormat(fmt: []const u8) bool {
-    return fmt.len >= 2 and fmt[0] == '+';
-}
-
 /// Whether a list or a struct with a child of this format is written from a schema node: the
 /// writers of flat lists and flat struct fields take neither nested nor FIXED_LEN_BYTE_ARRAY
 /// children.
 fn needsSchemaNode(child_fmt: []const u8) bool {
-    if (hasNestedFormat(child_fmt)) return true;
+    if (child_fmt.len >= 2 and child_fmt[0] == '+') return true; // nested
     const info = ArrowFormatInfo.parse(child_fmt) catch return false;
     return info.physical_type == .fixed_len_byte_array;
 }
@@ -2391,116 +2387,20 @@ fn writeArrowColumnToParquet(
     }
 
     const fmt = std.mem.sliceTo(sch.format, 0);
-    const n = safe.castTo(usize, arr.length) catch return error.IntegerOverflow;
+    if (std.mem.eql(u8, fmt, "+l")) return writeListFromArrow(writer, allocator, col_idx, arr, sch);
+    if (std.mem.eql(u8, fmt, "+s")) return writeStructFromArrow(writer, allocator, col_idx, arr, sch);
+    if (std.mem.eql(u8, fmt, "+m")) return writeMapFromArrow(writer, allocator, col_idx, arr, sch);
 
-    if (fmt.len == 1) {
-        switch (fmt[0]) {
-            'b' => try writeTypedColumn(bool, writer, allocator, col_idx, arr, n),
-            'c' => try writeWidenedColumn(i8, i32, writer, allocator, col_idx, arr, n),
-            'C' => try writeWidenedColumn(u8, i32, writer, allocator, col_idx, arr, n),
-            's' => try writeWidenedColumn(i16, i32, writer, allocator, col_idx, arr, n),
-            'S' => try writeWidenedColumn(u16, i32, writer, allocator, col_idx, arr, n),
-            'i' => try writeTypedColumn(i32, writer, allocator, col_idx, arr, n),
-            'I' => switch (IntTarget.ofColumn(writer, col_idx)) {
-                .unsigned32 => try writeTypedColumn(i32, writer, allocator, col_idx, arr, n),
-                .int32 => try writeWidenedColumn(u32, i32, writer, allocator, col_idx, arr, n),
-                .int64, .unsigned64 => try writeWidenedColumn(u32, i64, writer, allocator, col_idx, arr, n),
-            },
-            'l' => try writeTypedColumn(i64, writer, allocator, col_idx, arr, n),
-            'L' => if (IntTarget.ofColumn(writer, col_idx) == .unsigned64)
-                try writeTypedColumn(i64, writer, allocator, col_idx, arr, n)
-            else
-                try writeWidenedColumn(u64, i64, writer, allocator, col_idx, arr, n),
-            'f' => try writeTypedColumn(f32, writer, allocator, col_idx, arr, n),
-            'g' => try writeTypedColumn(f64, writer, allocator, col_idx, arr, n),
-            'e' => try writeFixedByteArrayColumn(writer, allocator, col_idx, arr, n, 2),
-            'u', 'z' => try writeByteArrayColumn(writer, allocator, col_idx, arr, n, false),
-            'U', 'Z' => try writeByteArrayColumn(writer, allocator, col_idx, arr, n, true),
-            else => return error.TypeMismatch,
-        }
-        return;
+    const column = &writer.columns[col_idx];
+    const sink: ColumnSink = .{ .writer = writer, .allocator = allocator, .col_idx = col_idx, .values = arr };
+    // `readLeaf` reads decimals as integers; other storage takes their bytes.
+    if (std.mem.startsWith(u8, fmt, "d:") and column.type_ == .fixed_len_byte_array) {
+        const width = safe.castTo(usize, column.type_length orelse return error.InvalidFixedLength) catch return error.IntegerOverflow;
+        const data = try decimalBytes(allocator, arr, fmt, width);
+        defer allocator.free(data);
+        return sink.write(FixedBytesReader{ .data = data.ptr, .width = width });
     }
-
-    // Date32 (days as i32)
-    if (std.mem.eql(u8, fmt, "tdD")) {
-        try writeTypedColumn(i32, writer, allocator, col_idx, arr, n);
-        return;
-    }
-
-    // Date64 (milliseconds as i64 → convert to days as i32)
-    if (std.mem.eql(u8, fmt, "tdm")) {
-        try writeDate64Column(writer, allocator, col_idx, arr, n);
-        return;
-    }
-
-    // Timestamps → INT64
-    if (fmt.len >= 4 and std.mem.eql(u8, fmt[0..2], "ts")) {
-        if (fmt[2] == 's') {
-            try writeTimestampSecondsColumn(writer, allocator, col_idx, arr, n);
-        } else {
-            try writeTypedColumn(i64, writer, allocator, col_idx, arr, n);
-        }
-        return;
-    }
-
-    // Time32 millis → INT32
-    if (std.mem.eql(u8, fmt, "ttm")) {
-        try writeTypedColumn(i32, writer, allocator, col_idx, arr, n);
-        return;
-    }
-
-    // Time32 seconds → INT32 millis (multiply by 1000)
-    if (std.mem.eql(u8, fmt, "tts")) {
-        try writeTime32SecondsColumn(writer, allocator, col_idx, arr, n);
-        return;
-    }
-    if (std.mem.eql(u8, fmt, "ttu") or std.mem.eql(u8, fmt, "ttn")) {
-        try writeTypedColumn(i64, writer, allocator, col_idx, arr, n);
-        return;
-    }
-
-    // Fixed-width binary: w:{N}
-    if (fmt.len >= 2 and fmt[0] == 'w' and fmt[1] == ':') {
-        const type_len_i = std.fmt.parseInt(i32, fmt[2..], 10) catch return error.TypeMismatch;
-        const type_len = safe.castTo(usize, type_len_i) catch return error.IntegerOverflow;
-        try writeFixedByteArrayColumn(writer, allocator, col_idx, arr, n, type_len);
-        return;
-    }
-
-    // Decimal: converted to the column's Parquet storage first.
-    if (fmt.len >= 4 and fmt[0] == 'd' and fmt[1] == ':') {
-        const col_def = &writer.columns[col_idx];
-        var buffers: [2]?*anyopaque = undefined;
-        const conv = try decimalToParquet(allocator, arr, fmt, col_def, &buffers);
-        defer allocator.free(conv.data);
-        switch (col_def.type_) {
-            .int32 => try writeTypedColumn(i32, writer, allocator, col_idx, conv.array, n),
-            .int64 => try writeTypedColumn(i64, writer, allocator, col_idx, conv.array, n),
-            .fixed_len_byte_array => try writeFixedByteArrayColumn(writer, allocator, col_idx, conv.array, n, conv.width),
-            else => return error.TypeMismatch,
-        }
-        return;
-    }
-
-    // LIST
-    if (std.mem.eql(u8, fmt, "+l")) {
-        try writeListFromArrow(writer, allocator, col_idx, arr, sch);
-        return;
-    }
-
-    // STRUCT
-    if (std.mem.eql(u8, fmt, "+s")) {
-        try writeStructFromArrow(writer, allocator, col_idx, arr, sch);
-        return;
-    }
-
-    // MAP
-    if (std.mem.eql(u8, fmt, "+m")) {
-        try writeMapFromArrow(writer, allocator, col_idx, arr, sch);
-        return;
-    }
-
-    return error.TypeMismatch;
+    return readLeaf(arr, fmt, column.type_, .ofColumn(writer, col_idx), sink);
 }
 
 // ============================================================================
@@ -3201,49 +3101,22 @@ fn intToBigEndian(v: i256, out: []u8) bool {
     return sign_ok and rest == (if (v < 0) @as(i256, -1) else 0);
 }
 
-const DecimalConversion = struct {
-    /// `arr` with its values buffer replaced by `data`.
-    array: ArrowArray,
-    /// Converted values; the caller frees them.
-    data: []align(16) u8,
-    /// Bytes per converted value.
-    width: usize,
-};
-
-/// Converts the values of Arrow decimal array `arr` (format `fmt`) to the Parquet storage of
-/// `col_def`: native i32 or i64, or big-endian bytes of the column's type length. Null
-/// entries become 0. A value that does not fit the storage returns `error.IntegerOverflow`.
-/// `buffers` holds the returned array's buffer pointers and must outlive it.
-fn decimalToParquet(allocator: Allocator, arr: ArrowArray, fmt: []const u8, col_def: *const ColumnDef, buffers: *[2]?*anyopaque) WriterError!DecimalConversion {
+/// The values of Arrow decimal array `arr` (format `fmt`) as big-endian numbers of `width`
+/// bytes each, which the caller frees. Null entries are 0. A value that does not fit returns
+/// `error.IntegerOverflow`.
+fn decimalBytes(allocator: Allocator, arr: ArrowArray, fmt: []const u8, width: usize) WriterError![]u8 {
     const src_width = arrowDecimalWidth(fmt) catch return error.TypeMismatch;
     const n = safe.castTo(usize, arr.length) catch return error.IntegerOverflow;
-    const width: usize = switch (col_def.type_) {
-        .int32 => 4,
-        .int64 => 8,
-        .fixed_len_byte_array => safe.castTo(usize, col_def.type_length orelse return error.InvalidFixedLength) catch return error.IntegerOverflow,
-        else => return error.TypeMismatch,
-    };
-    const data = allocator.alignedAlloc(u8, .@"16", std.math.mul(usize, n, width) catch return error.IntegerOverflow) catch return error.OutOfMemory;
+    const data = allocator.alloc(u8, std.math.mul(usize, n, width) catch return error.IntegerOverflow) catch return error.OutOfMemory;
     errdefer allocator.free(data);
     @memset(data, 0);
-    const validity: ?[*]const u8 = if (arr.buffers[0]) |b| @ptrCast(b) else null;
-    if (n > 0) {
-        const src: [*]const u8 = @ptrCast(arr.buffers[1] orelse return error.TypeMismatch);
-        for (0..n) |i| {
-            if (validity) |v| if ((v[i / 8] >> @intCast(i % 8)) & 1 == 0) continue;
-            const value = arrowDecimalAt(src, src_width, i);
-            const out = data[i * width ..][0..width];
-            switch (col_def.type_) {
-                .int32 => std.mem.bytesAsValue(i32, out[0..4]).* = std.math.cast(i32, value) orelse return error.IntegerOverflow,
-                .int64 => std.mem.bytesAsValue(i64, out[0..8]).* = std.math.cast(i64, value) orelse return error.IntegerOverflow,
-                else => if (!intToBigEndian(value, out)) return error.IntegerOverflow,
-            }
-        }
+    const validity: Validity = .of(arr);
+    const src: [*]const u8 = @ptrCast(arr.buffers[1].?);
+    for (0..n) |i| {
+        if (!validity.has(i)) continue;
+        if (!intToBigEndian(arrowDecimalAt(src, src_width, i), data[i * width ..][0..width])) return error.IntegerOverflow;
     }
-    buffers.* = .{ arr.buffers[0], @ptrCast(data.ptr) };
-    var array = arr;
-    array.buffers = buffers;
-    return .{ .array = array, .data = data, .width = width };
+    return data;
 }
 
 fn writeMapFromArrow(
@@ -3349,44 +3222,26 @@ fn readArrowValue(comptime T: type, arr: ArrowArray, idx: usize) error{IntegerOv
     };
 }
 
-fn writeTypedColumn(
-    comptime T: type,
+/// Writes a flat column whose values `readLeaf` reads.
+const ColumnSink = struct {
     writer: *Writer,
     allocator: Allocator,
     col_idx: usize,
-    arr: ArrowArray,
-    n: usize,
-) WriterError!void {
-    const validity: ?[*]const u8 = if (arr.buffers[0]) |b| @ptrCast(b) else null;
+    values: ArrowArray,
 
-    if (T == bool) {
-        const data_bits: [*]const u8 = @ptrCast(arr.buffers[1].?);
-        var optionals = allocator.alloc(Optional(bool), n) catch return error.OutOfMemory;
-        defer allocator.free(optionals);
-        for (0..n) |i| {
-            if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-                optionals[i] = .null_value;
-            } else {
-                const byte_idx = i / 8;
-                const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is 0-7
-                optionals[i] = .{ .value = (data_bits[byte_idx] & (@as(u8, 1) << bit_idx)) != 0 };
-            }
-        }
-        try writer.writeColumnOptional(bool, col_idx, optionals);
-    } else {
-        const data: [*]align(1) const T = @ptrCast(arr.buffers[1].?);
-        var optionals = allocator.alloc(Optional(T), n) catch return error.OutOfMemory;
-        defer allocator.free(optionals);
-        for (0..n) |i| {
-            if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-                optionals[i] = .null_value;
-            } else {
-                optionals[i] = .{ .value = data[i] };
-            }
-        }
-        try writer.writeColumnOptional(T, col_idx, optionals);
+    fn write(self: ColumnSink, reader: anytype) WriterError!void {
+        const T = @TypeOf(reader).Value;
+        const n = safe.castTo(usize, self.values.length) catch return error.IntegerOverflow;
+        const values = self.allocator.alloc(Optional(T), n) catch return error.OutOfMemory;
+        defer self.allocator.free(values);
+        const validity: Validity = .of(self.values);
+        for (values, 0..) |*value, i| value.* = if (validity.has(i)) .{ .value = try reader.get(i) } else .null_value;
+        if (T == []const u8) if (self.writer.columns[self.col_idx].type_ == .fixed_len_byte_array) {
+            return self.writer.writeColumnFixedByteArrayOptional(self.col_idx, values);
+        };
+        try self.writer.writeColumnOptional(T, self.col_idx, values);
     }
-}
+};
 
 /// How the integer column that takes Arrow uint32 or uint64 values stores them. An unsigned
 /// Parquet integer holds the bits of the value; any other column holds the number, and a value
@@ -3420,170 +3275,6 @@ const IntTarget = enum {
         };
     }
 };
-
-/// Write an Arrow column by widening from Src to Dst (e.g. i8 → i32 for Parquet INT32).
-fn writeWidenedColumn(
-    comptime Src: type,
-    comptime Dst: type,
-    writer: *Writer,
-    allocator: Allocator,
-    col_idx: usize,
-    arr: ArrowArray,
-    n: usize,
-) WriterError!void {
-    const validity: ?[*]const u8 = if (arr.buffers[0]) |b| @ptrCast(b) else null;
-    const data: [*]align(1) const Src = @ptrCast(arr.buffers[1].?);
-    var optionals = allocator.alloc(Optional(Dst), n) catch return error.OutOfMemory;
-    defer allocator.free(optionals);
-    for (0..n) |i| {
-        if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-            optionals[i] = .null_value;
-        } else {
-            optionals[i] = .{ .value = safe.castTo(Dst, data[i]) catch return error.IntegerOverflow };
-        }
-    }
-    try writer.writeColumnOptional(Dst, col_idx, optionals);
-}
-
-fn writeByteArrayColumn(
-    writer: *Writer,
-    allocator: Allocator,
-    col_idx: usize,
-    arr: ArrowArray,
-    n: usize,
-    large: bool,
-) WriterError!void {
-    const validity: ?[*]const u8 = if (arr.buffers[0]) |b| @ptrCast(b) else null;
-    const data: [*]const u8 = if (arr.buffers[2]) |b| @ptrCast(b) else @as([*]const u8, &[_]u8{});
-
-    var optionals = allocator.alloc(Optional([]const u8), n) catch return error.OutOfMemory;
-    defer allocator.free(optionals);
-
-    if (large) {
-        const offsets: [*]align(1) const i64 = @ptrCast(arr.buffers[1].?);
-        for (0..n) |i| {
-            if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-                optionals[i] = .null_value;
-            } else {
-                const start = safe.castTo(usize, offsets[i]) catch return error.IntegerOverflow;
-                const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
-                optionals[i] = .{ .value = data[start..end] };
-            }
-        }
-    } else {
-        const offsets: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
-        for (0..n) |i| {
-            if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-                optionals[i] = .null_value;
-            } else {
-                const start = safe.castTo(usize, offsets[i]) catch return error.IntegerOverflow;
-                const end = safe.castTo(usize, offsets[i + 1]) catch return error.IntegerOverflow;
-                optionals[i] = .{ .value = data[start..end] };
-            }
-        }
-    }
-
-    try writer.writeColumnOptional([]const u8, col_idx, optionals);
-}
-
-fn writeDate64Column(
-    writer: *Writer,
-    allocator: Allocator,
-    col_idx: usize,
-    arr: ArrowArray,
-    n: usize,
-) WriterError!void {
-    const validity: ?[*]const u8 = if (arr.buffers[0]) |b| @ptrCast(b) else null;
-    const data: [*]align(1) const i64 = @ptrCast(arr.buffers[1].?);
-
-    var optionals = allocator.alloc(Optional(i32), n) catch return error.OutOfMemory;
-    defer allocator.free(optionals);
-
-    const millis_per_day: i64 = 86_400_000;
-    for (0..n) |i| {
-        if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-            optionals[i] = .null_value;
-        } else {
-            const days = @divTrunc(data[i], millis_per_day);
-            optionals[i] = .{ .value = safe.castTo(i32, days) catch return error.IntegerOverflow };
-        }
-    }
-
-    try writer.writeColumnOptional(i32, col_idx, optionals);
-}
-
-fn writeTime32SecondsColumn(
-    writer: *Writer,
-    allocator: Allocator,
-    col_idx: usize,
-    arr: ArrowArray,
-    n: usize,
-) WriterError!void {
-    const validity: ?[*]const u8 = if (arr.buffers[0]) |b| @ptrCast(b) else null;
-    const data: [*]align(1) const i32 = @ptrCast(arr.buffers[1].?);
-
-    var optionals = allocator.alloc(Optional(i32), n) catch return error.OutOfMemory;
-    defer allocator.free(optionals);
-
-    for (0..n) |i| {
-        if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-            optionals[i] = .null_value;
-        } else {
-            optionals[i] = .{ .value = std.math.mul(i32, data[i], 1000) catch return error.IntegerOverflow };
-        }
-    }
-
-    try writer.writeColumnOptional(i32, col_idx, optionals);
-}
-
-fn writeTimestampSecondsColumn(
-    writer: *Writer,
-    allocator: Allocator,
-    col_idx: usize,
-    arr: ArrowArray,
-    n: usize,
-) WriterError!void {
-    const validity: ?[*]const u8 = if (arr.buffers[0]) |b| @ptrCast(b) else null;
-    const data: [*]align(1) const i64 = @ptrCast(arr.buffers[1].?);
-
-    var optionals = allocator.alloc(Optional(i64), n) catch return error.OutOfMemory;
-    defer allocator.free(optionals);
-
-    for (0..n) |i| {
-        if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-            optionals[i] = .null_value;
-        } else {
-            optionals[i] = .{ .value = std.math.mul(i64, data[i], 1000) catch return error.IntegerOverflow };
-        }
-    }
-
-    try writer.writeColumnOptional(i64, col_idx, optionals);
-}
-
-fn writeFixedByteArrayColumn(
-    writer: *Writer,
-    allocator: Allocator,
-    col_idx: usize,
-    arr: ArrowArray,
-    n: usize,
-    type_len: usize,
-) WriterError!void {
-    const validity: ?[*]const u8 = if (arr.buffers[0]) |b| @ptrCast(b) else null;
-    const data: [*]const u8 = @ptrCast(arr.buffers[1].?);
-
-    var optionals = allocator.alloc(Optional([]const u8), n) catch return error.OutOfMemory;
-    defer allocator.free(optionals);
-
-    for (0..n) |i| {
-        if (validity != null and !arrow.getBit(validity.?[0 .. (n + 7) / 8], i)) {
-            optionals[i] = .null_value;
-        } else {
-            optionals[i] = .{ .value = data[i * type_len ..][0..type_len] };
-        }
-    }
-
-    try writer.writeColumnFixedByteArrayOptional(col_idx, optionals);
-}
 
 // ============================================================================
 // Tests
