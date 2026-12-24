@@ -6,7 +6,7 @@
 //! ```zig
 //! const parquet = @import("parquet");
 //!
-//! var reader = try parquet.openFileDynamic(allocator, file, .{});
+//! var reader = try parquet.openFileDynamic(allocator, file, io, .{});
 //! defer reader.deinit();
 //!
 //! var iter = reader.rowIterator();
@@ -22,7 +22,7 @@
 //! ```zig
 //! const parquet = @import("parquet");
 //!
-//! var writer = try parquet.createFileDynamic(allocator, file);
+//! var writer = try parquet.createFileDynamic(allocator, file, io);
 //! defer writer.deinit();
 //!
 //! try writer.addColumn("id", parquet.TypeInfo.int64, .{});
@@ -46,13 +46,13 @@ const wasm_exports = is_wasm and @import("build_options").wasm_exports;
 // Convenience constructors: the simplest way to read/write Parquet.
 //
 //   Reading:
-//     parquet.openFileDynamic(allocator, file, opts)           -> DynamicReader
+//     parquet.openFileDynamic(allocator, file, io, opts)       -> DynamicReader
 //     parquet.openBufferDynamic(allocator, data, opts)         -> DynamicReader
 //
 //   Writing:
-//     parquet.createFileDynamic(allocator, file)               -> DynamicWriter
+//     parquet.createFileDynamic(allocator, file, io)           -> DynamicWriter
 //     parquet.createBufferDynamic(allocator)                   -> DynamicWriter
-//     parquet.writeToFile(allocator, file, columns)            -> Writer (column API)
+//     parquet.writeToFile(allocator, file, io, columns)        -> Writer (column API)
 //     parquet.writeToBuffer(allocator, columns)                -> Writer (column API)
 //
 // Advanced — transport-neutral constructors on core types:

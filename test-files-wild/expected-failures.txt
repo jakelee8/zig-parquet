@@ -6,12 +6,13 @@
 #   - Flag a REGRESSION if a file not listed here fails
 #   - Flag an UNEXPECTED FIX if a file listed here passes
 #
-# Error patterns are matched as substrings against pq validate output.
+# Error patterns are matched as substrings against pqi validate output; a file that fails
+# without its pattern is flagged too.
 
 # Hadoop LZ4 — deprecated format, replaced by LZ4_RAW (not planned)
-parquet-testing/data/hadoop_lz4_compressed.parquet UnsupportedCompression
-parquet-testing/data/hadoop_lz4_compressed_larger.parquet UnsupportedCompression
-parquet-testing/data/non_hadoop_lz4_compressed.parquet UnsupportedCompression
+parquet-testing/data/hadoop_lz4_compressed.parquet DecompressionError
+parquet-testing/data/hadoop_lz4_compressed_larger.parquet DecompressionError
+parquet-testing/data/non_hadoop_lz4_compressed.parquet DecompressionError
 
 # Intentionally malformed files
 parquet-testing/bad_data/ARROW-GH-41321.parquet InvalidBitWidth
@@ -20,15 +21,18 @@ parquet-testing/bad_data/ARROW-GH-45185.parquet InvalidPageData
 parquet-testing/bad_data/ARROW-RS-GH-6229-DICTHEADER.parquet InvalidPageSize
 # A page with too few repetition levels for its row group's rows (PyArrow also fails)
 parquet-testing/bad_data/ARROW-RS-GH-6229-LEVELS.parquet InvalidRowCount
-parquet-testing/bad_data/PARQUET-1481.parquet SchemaParseError
+parquet-testing/bad_data/PARQUET-1481.parquet InvalidPhysicalType
 parquet-testing/data/nation.dict-malformed.parquet EndOfData
+
+# The footer says 0 rows and the row group holds 6. pqi reads the 6 rows, as PyArrow does
+parquet-testing/data/repeated_no_annotation.parquet Row count: FAILED (the footer says 0, the row groups hold 6)
 
 # Malformed: REQUIRED column with RLE-encoded nulls (PyArrow also fails)
 parquet-testing/data/fixed_length_byte_array.parquet EndOfData
 
 # A 3 KB file whose first page decompresses to about 2 GiB: above the reader's default 128 MiB
 # page limit (AllocationLimits.max_page_size, which a reader's options can raise)
-parquet-testing/data/large_string_map.brotli.parquet AllocationLimitExceeded
+parquet-testing/data/large_string_map.brotli.parquet NOT CHECKED (a page of
 
 # Intentionally corrupt CRC32 checksums
 parquet-testing/data/datapage_v1-corrupt-checksum.parquet PageChecksumMismatch

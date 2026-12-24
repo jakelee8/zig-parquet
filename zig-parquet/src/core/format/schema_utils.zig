@@ -28,6 +28,12 @@ pub const ColumnInfo = struct {
     max_rep_level: u8,
     /// Column index (0-based leaf index)
     column_index: usize,
+
+    /// The leaf's physical type. `getColumnInfo` and `leafColumns` give only leaves that
+    /// have one.
+    pub fn physicalType(self: ColumnInfo) types.PhysicalType {
+        return self.element.type_.?;
+    }
 };
 
 /// Compute the bit width needed to encode values up to max_level
@@ -35,35 +41,12 @@ pub fn computeBitWidth(max_level: u8) u5 {
     return @as(u5, 8) - @clz(max_level);
 }
 
-/// Get information about a leaf column by its index.
-///
-/// The schema is a flat array representing a tree via num_children.
-/// We traverse depth-first to find the nth leaf column.
+/// Get information about a leaf column by its index: the nth element with a physical type that
+/// the root reaches, in depth-first order. Null when there is none.
 pub fn getColumnInfo(schema: []const SchemaElement, column_index: usize) ?ColumnInfo {
     if (schema.len == 0) return null;
-
-    var state = TraversalState{
-        .schema = schema,
-        .target_leaf_index = column_index,
-    };
-
-    // Start from root (index 0), which is typically the schema root group
-    // The root usually has no repetition type and just contains the top-level fields
-    if (schema[0].num_children) |num_children| {
-        // Root is a group, traverse its children
-        _ = traverseChildren(&state, 1, safe.castTo(usize, num_children) catch return null, 0, 0, 0);
-    } else {
-        // Schema has only one element which is the leaf
-        if (column_index == 0) {
-            return ColumnInfo{
-                .element = schema[0],
-                .max_def_level = levelContribution(schema[0].repetition_type, true),
-                .max_rep_level = levelContribution(schema[0].repetition_type, false),
-                .column_index = 0,
-            };
-        }
-    }
-
+    var state: TraversalState = .{ .schema = schema, .target_leaf_index = column_index };
+    walkFromRoot(&state);
     return state.result;
 }
 
@@ -73,16 +56,21 @@ pub fn leafColumns(allocator: std.mem.Allocator, schema: []const SchemaElement) 
     var count: usize = 0;
     for (schema) |elem| count += @intFromBool(isLeaf(elem));
     if (count == 0) return &.{};
-    // A schema whose root is itself the leaf has no children to walk.
-    if (schema[0].num_children == null) {
-        const root = getColumnInfo(schema, 0) orelse return &.{};
-        return allocator.dupe(ColumnInfo, &.{root});
-    }
     var leaves: std.ArrayList(ColumnInfo) = try .initCapacity(allocator, count);
     errdefer leaves.deinit(allocator);
     var state: TraversalState = .{ .schema = schema, .target_leaf_index = std.math.maxInt(usize), .leaves = &leaves };
-    _ = traverseChildren(&state, 1, safe.cast(schema[0].num_children.?) catch 0, 0, 0, 0);
+    walkFromRoot(&state);
     return leaves.toOwnedSlice(allocator);
+}
+
+/// Walks the leaves of a schema, which is not empty. A root without a child count is visited
+/// itself: it is the only column when it is a leaf, and there is none otherwise.
+fn walkFromRoot(state: *TraversalState) void {
+    if (state.schema[0].num_children) |num_children| {
+        _ = traverseChildren(state, 1, safe.cast(num_children) catch return, 0, 0, 0);
+    } else {
+        _ = traverseChildren(state, 0, 1, 0, 0, 0);
+    }
 }
 
 /// Compute max definition level for a column by its index
@@ -241,6 +229,18 @@ test "leafColumns gives what getColumnInfo gives for every leaf" {
         }
         try std.testing.expectEqual(null, getColumnInfo(schema, leaves.len));
     }
+}
+
+test "a root without a child count and without a type gives no column" {
+    const schema = [_]SchemaElement{
+        .{ .name = "schema" },
+        .{ .name = "a", .type_ = .int32, .repetition_type = .optional },
+    };
+    const leaves = try leafColumns(std.testing.allocator, &schema);
+    defer std.testing.allocator.free(leaves);
+    try std.testing.expectEqual(0, leaves.len);
+    try std.testing.expectEqual(null, getColumnInfo(&schema, 0));
+    try std.testing.expectEqual(null, getColumnInfo(schema[0..1], 0));
 }
 
 test "computeBitWidth" {

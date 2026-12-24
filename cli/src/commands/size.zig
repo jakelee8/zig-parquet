@@ -3,7 +3,6 @@
 const std = @import("std");
 const parquet = @import("parquet");
 const helpers = @import("../helpers.zig");
-const cat = @import("cat.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !void {
     var stdout_buf: [8192]u8 = undefined;
@@ -49,10 +48,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     const header_size: u64 = 4; // PAR1 magic
 
     // Column compressed sizes summed across all row groups
-    const col_names = cat.getTopLevelColumnNames(allocator, reader.getSchema()) catch &.{};
-    defer allocator.free(col_names);
-
-    const num_columns = helpers.countLeafColumns(reader.getSchema());
+    var leaves = try helpers.Leaves.init(allocator, reader.getSchema());
+    defer leaves.deinit();
+    const num_columns = leaves.columns.len;
     const file_size_f: f64 = @floatFromInt(file_size);
 
     try stdout.print("File: {s}\n", .{file_path});
@@ -96,12 +94,11 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
         pct(total_data, file_size_f),
     });
 
-    for (0..num_columns) |col_idx| {
-        const col_name = if (col_idx < col_names.len) col_names[col_idx] else "?";
+    for (leaves.paths, col_sizes) |path, col_size| {
         try stdout.print("    {f}: {:>10} bytes  ({d:>5.1}%)\n", .{
-            helpers.text(col_name),
-            col_sizes[col_idx],
-            pct(col_sizes[col_idx], file_size_f),
+            helpers.text(path),
+            col_size,
+            pct(col_size, file_size_f),
         });
     }
 

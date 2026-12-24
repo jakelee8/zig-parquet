@@ -31,22 +31,16 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
     };
     defer reader.deinit();
 
-    const leaves = try parquet.format.leafColumns(allocator, reader.getSchema());
-    defer allocator.free(leaves);
+    var leaves = try helpers.Leaves.init(allocator, reader.getSchema());
+    defer leaves.deinit();
 
     if (column_names.len == 0) {
-        try printAllColumnsSummary(stdout, &reader, leaves);
+        try printAllColumnsSummary(stdout, &reader, &leaves);
     } else {
         for (column_names, 0..) |name, i| {
-            const leaf = for (leaves) |leaf| {
-                if (std.mem.eql(u8, leaf.element.name, name)) break leaf;
-            } else {
-                try stderr.print("Error: Column '{s}' not found\n", .{name});
-                try stderr.flush();
-                std.process.exit(1);
-            };
+            const index = try selectLeaf(stderr, &leaves, name);
 
-            try printColumnDetail(stdout, &reader, leaf);
+            try printColumnDetail(stdout, &reader, leaves.columns[index], leaves.paths[index]);
 
             if (i + 1 < column_names.len) {
                 try stdout.writeAll("\n");
@@ -57,19 +51,43 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
     try stdout.flush();
 }
 
+/// The column that `name` names: the one with that dotted path, or else the one whose own name
+/// it is. Exits with an error when no column or several have it.
+fn selectLeaf(stderr: *std.Io.Writer, leaves: *const helpers.Leaves, name: []const u8) !usize {
+    const by_path = for (leaves.paths) |path| {
+        if (std.mem.eql(u8, path, name)) break true;
+    } else false;
+    var found: ?usize = null;
+    var ambiguous = false;
+    for (leaves.columns, leaves.paths, 0..) |leaf, path, index| {
+        if (!std.mem.eql(u8, if (by_path) path else leaf.element.name, name)) continue;
+        if (found) |first| {
+            if (!ambiguous) try stderr.print("Error: Column name '{f}' is ambiguous. Columns with it:\n  {f}\n", .{ helpers.text(name), helpers.text(leaves.paths[first]) });
+            ambiguous = true;
+            try stderr.print("  {f}\n", .{helpers.text(path)});
+        } else found = index;
+    }
+    if (!ambiguous) {
+        if (found) |index| return index;
+        try stderr.print("Error: Column '{f}' not found\n", .{helpers.text(name)});
+    }
+    try stderr.flush();
+    std.process.exit(1);
+}
+
 fn printAllColumnsSummary(
     stdout: *std.Io.Writer,
     reader: *parquet.DynamicReader,
-    leaves: []const parquet.format.ColumnInfo,
+    leaves: *const helpers.Leaves,
 ) !void {
     var logical_type_buf: [64]u8 = undefined;
 
-    for (leaves, 0..) |leaf, col_idx| {
+    for (leaves.columns, leaves.paths, 0..) |leaf, path, col_idx| {
         const elem = leaf.element;
 
         try stdout.print("{f}: {s}", .{
-            helpers.text(elem.name),
-            helpers.physicalTypeToString(elem.type_.?),
+            helpers.text(path),
+            helpers.physicalTypeToString(leaf.physicalType()),
         });
 
         if (elem.logical_type) |lt| {
@@ -117,13 +135,14 @@ fn printColumnDetail(
     stdout: *std.Io.Writer,
     reader: *parquet.DynamicReader,
     leaf: parquet.format.ColumnInfo,
+    path: []const u8,
 ) !void {
     const elem = leaf.element;
 
     var logical_type_buf: [64]u8 = undefined;
 
-    try stdout.print("Column: {f}\n", .{helpers.text(elem.name)});
-    try stdout.print("  Physical type: {s}\n", .{helpers.physicalTypeToString(elem.type_.?)});
+    try stdout.print("Column: {f}\n", .{helpers.text(path)});
+    try stdout.print("  Physical type: {s}\n", .{helpers.physicalTypeToString(leaf.physicalType())});
     if (elem.logical_type) |lt| {
         try stdout.print("  Logical type:  {f}\n", .{helpers.text(lt.toDetailedString(&logical_type_buf))});
     }
@@ -169,12 +188,12 @@ fn printColumnDetail(
             }
             if (stats.getMinBytes() != null) {
                 try stdout.writeAll("    Min:          ");
-                try helpers.printStatValue(stdout, stats.getMinBytes(), elem);
+                try helpers.printStatValue(stdout, stats.getMinBytes(), leaf);
                 try stdout.writeAll("\n");
             }
             if (stats.getMaxBytes() != null) {
                 try stdout.writeAll("    Max:          ");
-                try helpers.printStatValue(stdout, stats.getMaxBytes(), elem);
+                try helpers.printStatValue(stdout, stats.getMaxBytes(), leaf);
                 try stdout.writeAll("\n");
             }
         }

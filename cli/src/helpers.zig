@@ -59,6 +59,116 @@ pub const CharIterator = struct {
     }
 };
 
+/// The leaf columns of a file, in the order of a row group's column chunks. Every command that
+/// shows or selects a leaf takes its name from here.
+pub const Leaves = struct {
+    arena: std.heap.ArenaAllocator,
+    columns: []const parquet.format.ColumnInfo,
+    /// The dotted path of each column, from the root's child to the leaf.
+    paths: []const []const u8,
+
+    pub fn init(allocator: std.mem.Allocator, schema: []const parquet.format.SchemaElement) !Leaves {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const columns = try parquet.format.leafColumns(a, schema);
+        const paths = try a.alloc([]const u8, columns.len);
+
+        // The walk of `leafColumns`: depth first, a group's children by its count.
+        var open: std.ArrayList(usize) = .empty; // Children left in each open group.
+        var path: std.ArrayList([]const u8) = .empty;
+        var index: usize = 0;
+        if (columns.len > 0) {
+            // A root without a child count is itself the leaf.
+            const children = schema[0].num_children;
+            if (children != null) index = 1;
+            try open.append(a, parquet.safe.cast(children orelse 1) catch 0);
+        }
+        var found: usize = 0;
+        while (found < columns.len) : (index += 1) {
+            while (open.items[open.items.len - 1] == 0) {
+                _ = open.pop();
+                _ = path.pop();
+            }
+            open.items[open.items.len - 1] -= 1;
+            const element = schema[index];
+            try path.append(a, element.name);
+            if (element.num_children) |children| {
+                try open.append(a, parquet.safe.cast(children) catch 0);
+                continue;
+            }
+            if (element.type_ != null) {
+                paths[found] = try std.mem.join(a, ".", path.items);
+                found += 1;
+            }
+            _ = path.pop();
+        }
+        return .{ .arena = arena, .columns = columns, .paths = paths };
+    }
+
+    pub fn deinit(self: *Leaves) void {
+        self.arena.deinit();
+    }
+
+    /// The path of column chunk `index`; a row group can hold more chunks than the schema has
+    /// leaves.
+    pub fn name(self: *const Leaves, index: usize) []const u8 {
+        return if (index < self.paths.len) self.paths[index] else "?";
+    }
+
+    pub fn column(self: *const Leaves, index: usize) ?parquet.format.ColumnInfo {
+        return if (index < self.columns.len) self.columns[index] else null;
+    }
+};
+
+/// The rows of a file: those of its row groups, which are what a read takes them from. The
+/// footer's own total can differ (`pqi validate` reports that).
+pub fn rowCount(row_groups: []const parquet.format.RowGroup) error{InvalidRowCount}!u128 {
+    var total: u128 = 0;
+    for (row_groups) |rg| total += std.math.cast(u64, rg.num_rows) orelse return error.InvalidRowCount;
+    return total;
+}
+
+/// Says which of the reader's limits an `error.AllocationLimitExceeded` from a read of
+/// `row_groups` met. The page headers show whether a page or a dictionary is too large;
+/// otherwise it is the values of one read or the bytes of a decoded column.
+pub fn writeLimitMet(
+    writer: *std.Io.Writer,
+    allocator: std.mem.Allocator,
+    reader: *parquet.DynamicReader,
+    row_groups: []const parquet.format.RowGroup,
+) !void {
+    const limits = reader.limits;
+    const source = reader.getSource();
+    for (row_groups) |rg| for (rg.columns) |chunk| {
+        const meta = chunk.meta_data orelse continue;
+        const start = std.math.cast(u64, meta.dictionary_page_offset orelse meta.data_page_offset) orelse continue;
+        const declared = std.math.cast(u64, meta.total_compressed_size) orelse continue;
+        const len = parquet.safe.cast(@min(declared, source.size() -| start)) catch continue;
+        const bytes = try allocator.alloc(u8, len);
+        defer allocator.free(bytes);
+        const read = source.readAt(start, bytes) catch continue;
+
+        var pages = parquet.internals.reader.PageIterator.init(allocator, bytes[0..read]);
+        while (pages.next() catch null) |page| {
+            defer parquet.internals.reader.freePageHeaderContents(allocator, &page.header);
+            const size = std.math.cast(u64, page.header.uncompressed_page_size) orelse continue;
+            if (size > limits.max_page_size) {
+                return writer.print("a page of {} bytes is over the limit of {} bytes a page, which pqi cannot raise", .{ size, limits.max_page_size });
+            }
+            if (page.is_dictionary and size > limits.max_dictionary_size) {
+                return writer.print("a dictionary of {} bytes is over the limit of {} bytes a dictionary, which pqi cannot raise", .{ size, limits.max_dictionary_size });
+            }
+        }
+    };
+    for (row_groups) |rg| {
+        if (rg.num_rows > 0 and rg.num_rows > limits.max_row_values) {
+            return writer.print("a row group of {} rows is over the limit of {} values held at once", .{ rg.num_rows, limits.max_row_values });
+        }
+    }
+    try writer.print("a column decodes to more than the limit of {} bytes, which pqi cannot raise", .{limits.max_decoded_size});
+}
+
 /// Values that `ColumnReads` reads at once: they take about 800 MB.
 const values_per_read = 32 * 1024 * 1024;
 
@@ -177,18 +287,17 @@ pub fn formatFileSize(writer: *std.Io.Writer, bytes: u64) !void {
     try writer.writeAll("\n");
 }
 
-/// Prints a min or max value of the leaf column `element`, or its bytes in hex without one.
-pub fn printStatValue(writer: *std.Io.Writer, value: ?[]const u8, element: ?parquet.format.SchemaElement) !void {
+/// Prints a min or max value of the leaf column `column`, or its bytes in hex without one.
+pub fn printStatValue(writer: *std.Io.Writer, value: ?[]const u8, column: ?parquet.format.ColumnInfo) !void {
     const bytes = value orelse {
         try writer.writeAll("null");
         return;
     };
 
-    const leaf = element orelse return printHex(writer, bytes);
-    const ptype = leaf.type_ orelse return printHex(writer, bytes);
-    const unsigned = parquet.format.isUnsigned(leaf.logical_type, leaf.converted_type);
+    const leaf = column orelse return printHex(writer, bytes);
+    const unsigned = parquet.format.isUnsigned(leaf.element.logical_type, leaf.element.converted_type);
 
-    switch (ptype) {
+    switch (leaf.physicalType()) {
         .int32 => {
             if (bytes.len >= 4) {
                 const val = std.mem.readInt(i32, bytes[0..4], .little);
@@ -275,14 +384,4 @@ pub fn isPrintableString(bytes: []const u8) bool {
         if (b < 0x20 or b > 0x7e) return false;
     }
     return true;
-}
-
-pub fn countLeafColumns(schema: []const parquet.format.SchemaElement) usize {
-    var count: usize = 0;
-    for (schema) |elem| {
-        if (elem.type_ != null and elem.num_children == null) {
-            count += 1;
-        }
-    }
-    return count;
 }

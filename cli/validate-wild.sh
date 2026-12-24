@@ -43,7 +43,7 @@ is_expected_failure() {
     local rel_path="$1"
     if [[ -f "$EXPECTED_FAILURES" ]]; then
         local match
-        match=$(grep -v '^#' "$EXPECTED_FAILURES" | grep -v '^$' | awk -v p="$rel_path" '$1 == p {print $2; exit}')
+        match=$(grep -v '^#' "$EXPECTED_FAILURES" | grep -v '^$' | awk -v p="$rel_path" '$1 == p {sub(/^[^ ]+ +/, ""); print; exit}')
         if [[ -n "$match" ]]; then
             echo "$match"
             return 0
@@ -127,7 +127,7 @@ while IFS= read -r file; do
     else
         error_line=$(extract_error "$output")
 
-        if [[ -n "$expected_pattern" ]]; then
+        if [[ -n "$expected_pattern" && "$output" == *"$expected_pattern"* ]]; then
             EXPECTED_FAIL=$((EXPECTED_FAIL + 1))
             if $VERBOSE; then
                 echo -e "${YELLOW}✗${NC} $display_path (expected)"
@@ -136,6 +136,9 @@ while IFS= read -r file; do
                 echo -e "${YELLOW}✗${NC} $display_path (expected: $expected_pattern)"
             fi
         else
+            if [[ -n "$expected_pattern" ]]; then
+                error_line="$error_line, expected $expected_pattern"
+            fi
             REGRESSION_COUNT=$((REGRESSION_COUNT + 1))
             echo "$display_path	$error_line" >> "$REGRESSIONS_FILE"
             echo -e "${RED}✗${NC} $display_path"

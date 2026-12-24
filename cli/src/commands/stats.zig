@@ -37,7 +37,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     };
     defer reader.deinit();
 
-    const num_columns = helpers.countLeafColumns(reader.getSchema());
+    var leaves = try helpers.Leaves.init(allocator, reader.getSchema());
+    defer leaves.deinit();
+    const rows = helpers.rowCount(reader.metadata.row_groups) catch |err| {
+        try stderr.print("Error: Cannot count the rows: {}\n", .{err});
+        try stderr.flush();
+        std.process.exit(1);
+    };
 
     // Determine compression codec(s) used
     var compression_set = std.AutoHashMap(parquet.format.CompressionCodec, void).init(allocator);
@@ -54,9 +60,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     // Print stats
     try stdout.print("File: {s}\n", .{file_path});
     try helpers.formatFileSize(stdout, file_size);
-    try stdout.print("Rows: {}\n", .{reader.metadata.num_rows});
+    try stdout.print("Rows: {}\n", .{rows});
     try stdout.print("Row Groups: {}\n", .{reader.getNumRowGroups()});
-    try stdout.print("Columns: {}\n", .{num_columns});
+    try stdout.print("Columns: {}\n", .{leaves.columns.len});
 
     // Print compression
     try stdout.writeAll("Compression: ");
@@ -100,24 +106,21 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
 
     // Print column statistics (for first row group)
     try stdout.writeAll("\nColumn Statistics:\n");
-    const leaves = try parquet.format.leafColumns(allocator, reader.getSchema());
-    defer allocator.free(leaves);
-    for (leaves, 0..) |leaf, col_idx| {
-        const elem = leaf.element;
+    for (leaves.columns, leaves.paths, 0..) |leaf, path, col_idx| {
         const stats = reader.getColumnStatistics(col_idx, 0);
 
         try stdout.print("  [{:>2}] {f} ({s}): ", .{
             col_idx,
-            helpers.text(elem.name),
-            if (elem.type_) |t| helpers.physicalTypeToString(t) else "?",
+            helpers.text(path),
+            helpers.physicalTypeToString(leaf.physicalType()),
         });
 
         if (stats) |s| {
             try stdout.writeAll("min=");
-            try helpers.printStatValue(stdout, s.getMinBytes(), elem);
+            try helpers.printStatValue(stdout, s.getMinBytes(), leaf);
 
             try stdout.writeAll(", max=");
-            try helpers.printStatValue(stdout, s.getMaxBytes(), elem);
+            try helpers.printStatValue(stdout, s.getMaxBytes(), leaf);
 
             if (s.null_count) |nc| {
                 try stdout.print(", nulls={}", .{nc});

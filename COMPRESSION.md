@@ -100,10 +100,10 @@ The internal `compress` and `decompress` functions in `mod.zig` select an implem
 
 ### Direct access
 
-Both Zig and C implementations are at the top level:
+Both Zig and C implementations are declarations of `parquet.internals.compress`:
 
 ```zig
-const compress = @import("zig-parquet").compress;
+const compress = @import("parquet").internals.compress;
 
 // Pure Zig (default)
 const zig_compressed = try compress.zig_zstd.compress(allocator, data);

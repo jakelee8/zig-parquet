@@ -34,49 +34,106 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, json
     };
     defer reader.deinit();
 
-    const column_names = try getTopLevelColumnNames(allocator, reader.getSchema());
-    defer allocator.free(column_names);
+    var columns = try Columns.init(allocator, &reader);
+    defer columns.deinit(allocator);
 
-    var most_rows: i64 = if (json_mode) 0 else reader.getTotalNumRows();
-    if (json_mode) for (reader.metadata.row_groups) |rg| {
-        most_rows = @max(most_rows, rg.num_rows);
-    };
-    const values = (safe.cast(most_rows) catch 0) *| column_names.len;
+    var most_rows: u128 = 0;
+    if (json_mode) {
+        for (reader.metadata.row_groups) |rg| most_rows = @max(most_rows, std.math.cast(u64, rg.num_rows) orelse 0);
+    } else {
+        most_rows = try helpers.rowCount(reader.metadata.row_groups);
+    }
+    const values = most_rows *| columns.names.len;
     if (values > max_values) {
         try stderr.print("Error: {} values (rows times columns) would be held at once, more than the limit of {}. Raise it with --max-values.\n", .{ values, max_values });
         try stderr.flush();
         std.process.exit(1);
     }
 
-    if (json_mode) {
-        try outputJson(allocator, &reader, column_names, stdout);
-    } else {
-        try printTable(allocator, &reader, column_names, std.math.maxInt(usize), stdout);
-    }
+    const printed = if (json_mode)
+        outputJson(allocator, &reader, columns, stdout)
+    else
+        printTable(allocator, &reader, columns, std.math.maxInt(usize), stdout);
+    printed catch |err| switch (err) {
+        error.AllocationLimitExceeded => {
+            try stdout.flush();
+            try stderr.writeAll("Error: ");
+            try helpers.writeLimitMet(stderr, allocator, &reader, reader.metadata.row_groups);
+            try stderr.writeAll("\n");
+            try stderr.flush();
+            std.process.exit(1);
+        },
+        else => return err,
+    };
 
     try stdout.flush();
+}
+
+/// The top-level columns of a file: their names, and their types as far as printing needs
+/// them, which is which integers are unsigned.
+pub const Columns = struct {
+    names: []const []const u8,
+    /// The Arrow schema of the file's columns; `children[i]` is the type of column `i`.
+    types: parquet.ArrowSchema,
+
+    pub fn init(allocator: std.mem.Allocator, reader: *const parquet.DynamicReader) !Columns {
+        // The Arrow schema follows the schema tree that the row values are assembled from. A
+        // leaf keeps no annotation but its signedness, because no other changes how a value
+        // prints, and an invalid one must not end the export.
+        const elements = try allocator.dupe(parquet.format.SchemaElement, reader.getSchema());
+        defer allocator.free(elements);
+        for (elements) |*element| {
+            if (element.num_children != null) continue;
+            const unsigned = parquet.format.isUnsigned(element.logical_type, element.converted_type);
+            element.logical_type = null;
+            element.converted_type = null;
+            if (unsigned) element.converted_type = switch (element.type_ orelse continue) {
+                .int32 => parquet.format.ConvertedType.UINT_32,
+                .int64 => parquet.format.ConvertedType.UINT_64,
+                else => null,
+            };
+        }
+        var metadata = reader.metadata;
+        metadata.schema = elements;
+        var types = try parquet.exportSchemaAsArrow(allocator, metadata);
+        errdefer types.doRelease();
+
+        const indices = try parquet.format.topLevelIndices(allocator, elements);
+        defer allocator.free(indices);
+        const names = try allocator.alloc([]const u8, indices.len);
+        for (names, indices) |*name, index| name.* = elements[index].name;
+        return .{ .names = names, .types = types };
+    }
+
+    pub fn deinit(self: *Columns, allocator: std.mem.Allocator) void {
+        allocator.free(self.names);
+        self.types.doRelease();
+    }
+};
+
+/// The type of child `i` of `parent`.
+fn child(parent: *const parquet.ArrowSchema, i: usize) *const parquet.ArrowSchema {
+    return parent.children.?[i];
 }
 
 fn outputJson(
     allocator: std.mem.Allocator,
     reader: *parquet.DynamicReader,
-    column_names: []const []const u8,
+    columns: Columns,
     writer: *std.Io.Writer,
 ) !void {
     var iter = reader.rowIterator();
     defer iter.deinit();
 
     while (try iter.next()) |row| {
+        // A root without children gives the reader one column per chunk, which have no names.
+        if (row.values.len != columns.names.len) return error.InvalidSchema;
         try writer.writeAll("{");
-        for (row.values, 0..) |val, col_idx| {
+        for (row.values, columns.names, 0..) |val, name, col_idx| {
             if (col_idx > 0) try writer.writeAll(",");
-            if (col_idx < column_names.len) {
-                try writeJsonString(writer, column_names[col_idx]);
-            } else {
-                try writer.print("\"col{d}\"", .{col_idx});
-            }
+            try writeJsonString(writer, name);
             try writer.writeAll(":");
-            try writeJsonValue(allocator, writer, val);
+            try writeJsonValue(allocator, writer, val, child(&columns.types, col_idx));
         }
         try writer.writeAll("}\n");
     }
@@ -86,12 +143,13 @@ fn outputJson(
 pub fn printTable(
     allocator: std.mem.Allocator,
     reader: *parquet.DynamicReader,
-    column_names: []const []const u8,
+    columns: Columns,
     max_rows: usize,
     writer: *std.Io.Writer,
 ) !void {
-    const total_rows: usize = safe.cast(reader.getTotalNumRows()) catch 0;
-    const rows_to_show = @min(max_rows, total_rows);
+    const column_names = columns.names;
+    const total_rows = try helpers.rowCount(reader.metadata.row_groups);
+    const rows_to_show: usize = safe.cast(@min(total_rows, max_rows)) catch unreachable; // at most max_rows
 
     if (rows_to_show == 0 or column_names.len == 0) {
         try writer.writeAll("(empty table)\n");
@@ -137,7 +195,7 @@ pub fn printTable(
             };
             for (shown, all_rows.items[first_row..]) |row, cells| {
                 for (row.values, part.first_column..) |value, col_idx| {
-                    const cell = try formatCellValue(allocator, value);
+                    const cell = try formatCellValue(allocator, value, child(&columns.types, col_idx));
                     cells[col_idx] = cell;
                     col_widths[col_idx] = @max(col_widths[col_idx], cell.len);
                 }
@@ -180,12 +238,12 @@ pub fn printTable(
 // JSON formatting
 // ============================================================================
 
-fn writeJsonValue(allocator: std.mem.Allocator, writer: *std.Io.Writer, val: parquet.Value) !void {
+fn writeJsonValue(allocator: std.mem.Allocator, writer: *std.Io.Writer, val: parquet.Value, column_type: *const parquet.ArrowSchema) !void {
     switch (val) {
         .null_val => try writer.writeAll("null"),
         .bool_val => |v| try writer.writeAll(if (v) "true" else "false"),
-        .int32_val => |v| try writer.print("{}", .{v}),
-        .int64_val => |v| try writer.print("{}", .{v}),
+        .int32_val => |v| try writeInt(writer, v, column_type),
+        .int64_val => |v| try writeInt(writer, v, column_type),
         .float_val => |v| try writeJsonFloat(f32, v, writer),
         .double_val => |v| try writeJsonFloat(f64, v, writer),
         .bytes_val => |v| try writeJsonString(writer, v),
@@ -200,11 +258,12 @@ fn writeJsonValue(allocator: std.mem.Allocator, writer: *std.Io.Writer, val: par
             try writer.writeAll("[");
             for (items, 0..) |item, i| {
                 if (i > 0) try writer.writeAll(",");
-                try writeJsonValue(allocator, writer, item);
+                try writeJsonValue(allocator, writer, item, child(column_type, 0));
             }
             try writer.writeAll("]");
         },
         .map_val => |entries| {
+            const entry_type = child(column_type, 0);
             try writer.writeAll("{");
             for (entries, 0..) |entry, i| {
                 if (i > 0) try writer.writeAll(",");
@@ -214,11 +273,11 @@ fn writeJsonValue(allocator: std.mem.Allocator, writer: *std.Io.Writer, val: par
                     // A JSON key is a string: the key's own JSON, escaped.
                     var key: std.Io.Writer.Allocating = .init(allocator);
                     defer key.deinit();
-                    try writeJsonValue(allocator, &key.writer, entry.key);
+                    try writeJsonValue(allocator, &key.writer, entry.key, child(entry_type, 0));
                     try writeJsonString(writer, key.written());
                 }
                 try writer.writeAll(":");
-                try writeJsonValue(allocator, writer, entry.value);
+                try writeJsonValue(allocator, writer, entry.value, child(entry_type, 1));
             }
             try writer.writeAll("}");
         },
@@ -228,10 +287,19 @@ fn writeJsonValue(allocator: std.mem.Allocator, writer: *std.Io.Writer, val: par
                 if (i > 0) try writer.writeAll(",");
                 try writeJsonString(writer, field.name);
                 try writer.writeAll(":");
-                try writeJsonValue(allocator, writer, field.value);
+                try writeJsonValue(allocator, writer, field.value, child(column_type, i));
             }
             try writer.writeAll("}");
         },
+    }
+}
+
+/// Writes an integer of a column of `column_type`; an unsigned one holds the bits of its value.
+fn writeInt(writer: *std.Io.Writer, v: anytype, column_type: *const parquet.ArrowSchema) !void {
+    const Unsigned = @Int(.unsigned, @bitSizeOf(@TypeOf(v)));
+    switch (column_type.format[0]) {
+        'I', 'L' => try writer.print("{}", .{@as(Unsigned, @bitCast(v))}),
+        else => try writer.print("{}", .{v}),
     }
 }
 
@@ -279,21 +347,20 @@ fn writeJsonHex(writer: *std.Io.Writer, data: []const u8) !void {
 // Table cell formatting
 // ============================================================================
 
-fn formatCellValue(allocator: std.mem.Allocator, val: parquet.Value) ![]const u8 {
+fn formatCellValue(allocator: std.mem.Allocator, val: parquet.Value, column_type: *const parquet.ArrowSchema) ![]const u8 {
     return switch (val) {
         .null_val => try allocator.dupe(u8, "null"),
         .bool_val => |v| try allocator.dupe(u8, if (v) "true" else "false"),
-        .int32_val => |v| try std.fmt.allocPrint(allocator, "{}", .{v}),
-        .int64_val => |v| try std.fmt.allocPrint(allocator, "{}", .{v}),
         .float_val => |v| try formatFloat(allocator, f32, v),
         .double_val => |v| try formatFloat(allocator, f64, v),
         .bytes_val => |v| try formatStringForTable(allocator, v),
         .fixed_bytes_val => |v| try formatStringForTable(allocator, v),
-        .list_val, .map_val, .struct_val => blk: {
+        // Integers and nested values print as in JSON.
+        .int32_val, .int64_val, .list_val, .map_val, .struct_val => blk: {
             var out: std.Io.Writer.Allocating = .init(allocator);
             defer out.deinit();
-            out.writer.print("{}", .{val}) catch return error.OutOfMemory;
-            break :blk try std.fmt.allocPrint(allocator, "{f}", .{helpers.text(out.written())});
+            try writeJsonValue(allocator, &out.writer, val, column_type);
+            break :blk try out.toOwnedSlice();
         },
     };
 }
@@ -340,38 +407,4 @@ fn isPrintable(data: []const u8) bool {
         if (c < 32 and c != '\t' and c != '\n' and c != '\r') return false;
     }
     return true;
-}
-
-// ============================================================================
-// Schema helpers
-// ============================================================================
-
-pub fn getTopLevelColumnNames(
-    allocator: std.mem.Allocator,
-    schema_elements: []const parquet.format.SchemaElement,
-) ![]const []const u8 {
-    if (schema_elements.len == 0) return try allocator.alloc([]const u8, 0);
-
-    if (schema_elements[0].num_children == null) {
-        // Flat schema: all leaf elements are top-level columns
-        var count: usize = 0;
-        for (schema_elements[1..]) |elem| {
-            if (elem.type_ != null and elem.num_children == null) count += 1;
-        }
-        var names = try allocator.alloc([]const u8, count);
-        var idx: usize = 0;
-        for (schema_elements[1..]) |elem| {
-            if (elem.type_ != null and elem.num_children == null) {
-                names[idx] = elem.name;
-                idx += 1;
-            }
-        }
-        return names;
-    }
-
-    const indices = try parquet.format.topLevelIndices(allocator, schema_elements);
-    defer allocator.free(indices);
-    const names = try allocator.alloc([]const u8, indices.len);
-    for (names, indices) |*name, idx| name.* = schema_elements[idx].name;
-    return names;
 }

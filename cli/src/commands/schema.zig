@@ -35,49 +35,37 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
         std.process.exit(1);
     }
 
-    // Find the root element (first element with num_children set)
-    var root_idx: usize = 0;
-    for (schema, 0..) |elem, i| {
-        if (elem.num_children != null) {
-            root_idx = i;
-            break;
-        }
-    }
-
     // Print root
-    const root = schema[root_idx];
-    const num_children = root.num_children orelse 0;
-    try stdout.print("{f} ({} columns)\n", .{ helpers.text(root.name), num_children });
+    const root = schema[0];
+    try stdout.print("{f} ({} columns)\n", .{ helpers.text(root.name), root.num_children orelse 0 });
 
-    // Print children (leaf columns)
-    var child_count: usize = 0;
+    // Print the leaf columns
+    var leaves = try helpers.Leaves.init(allocator, schema);
+    defer leaves.deinit();
     var logical_type_buf: [64]u8 = undefined;
-    for (schema[root_idx + 1 ..]) |elem| {
-        if (elem.type_ != null and elem.num_children == null) {
-            child_count += 1;
-            const is_last = child_count == num_children;
-            const prefix = if (is_last) "└── " else "├── ";
+    for (leaves.columns, leaves.paths, 0..) |leaf, path, i| {
+        const elem = leaf.element;
+        const prefix = if (i + 1 == leaves.columns.len) "└── " else "├── ";
 
-            const type_name = helpers.physicalTypeToString(elem.type_.?);
-            const repetition = helpers.repetitionToString(elem.repetition_type);
+        const type_name = helpers.physicalTypeToString(leaf.physicalType());
+        const repetition = helpers.repetitionToString(elem.repetition_type);
 
-            try stdout.print("{s}{f}: {s}", .{ prefix, helpers.text(elem.name), type_name });
+        try stdout.print("{s}{f}: {s}", .{ prefix, helpers.text(path), type_name });
 
-            if (elem.logical_type) |lt| {
-                const lt_str = lt.toDetailedString(&logical_type_buf);
-                try stdout.print("/{f}", .{helpers.text(lt_str)});
-            }
-
-            try stdout.print(" ({s})", .{repetition});
-
-            if (elem.type_ == .fixed_len_byte_array) {
-                if (elem.type_length) |len| {
-                    try stdout.print(" [len={}]", .{len});
-                }
-            }
-
-            try stdout.writeAll("\n");
+        if (elem.logical_type) |lt| {
+            const lt_str = lt.toDetailedString(&logical_type_buf);
+            try stdout.print("/{f}", .{helpers.text(lt_str)});
         }
+
+        try stdout.print(" ({s})", .{repetition});
+
+        if (elem.type_ == .fixed_len_byte_array) {
+            if (elem.type_length) |len| {
+                try stdout.print(" [len={}]", .{len});
+            }
+        }
+
+        try stdout.writeAll("\n");
     }
     try stdout.flush();
 }
