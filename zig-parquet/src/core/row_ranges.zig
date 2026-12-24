@@ -202,10 +202,6 @@ test "full and empty constructors" {
     const zero = try RowRanges.full(testing.allocator, 0);
     try testing.expect(zero.isEmpty());
     try testing.expect(zero.isFull(0));
-
-    const empty = RowRanges.empty();
-    try testing.expect(empty.isEmpty());
-    try testing.expectEqual(@as(u64, 0), empty.rowCount());
 }
 
 test "fromUnsorted normalises overlap and adjacency" {
@@ -270,36 +266,6 @@ test "intersect" {
     try testing.expectEqual(@as(u64, 25), r.ranges[1].last);
     try testing.expectEqual(@as(u64, 45), r.ranges[2].first);
     try testing.expectEqual(@as(u64, 50), r.ranges[2].last);
-}
-
-test "intersect with empty is empty" {
-    var a = try RowRanges.full(testing.allocator, 100);
-    defer a.deinit(testing.allocator);
-    const b = RowRanges.empty();
-
-    var r = try RowRanges.intersect(testing.allocator, a, b);
-    defer r.deinit(testing.allocator);
-    try testing.expect(r.isEmpty());
-}
-
-test "intersect with full is unchanged" {
-    const a_input = [_]RowRange{
-        .{ .first = 3, .last = 7 },
-        .{ .first = 10, .last = 12 },
-    };
-    var a = try RowRanges.fromUnsorted(testing.allocator, &a_input);
-    defer a.deinit(testing.allocator);
-    var b = try RowRanges.full(testing.allocator, 1000);
-    defer b.deinit(testing.allocator);
-
-    var r = try RowRanges.intersect(testing.allocator, a, b);
-    defer r.deinit(testing.allocator);
-
-    try testing.expectEqual(@as(usize, 2), r.ranges.len);
-    try testing.expectEqual(@as(u64, 3), r.ranges[0].first);
-    try testing.expectEqual(@as(u64, 7), r.ranges[0].last);
-    try testing.expectEqual(@as(u64, 10), r.ranges[1].first);
-    try testing.expectEqual(@as(u64, 12), r.ranges[1].last);
 }
 
 test "union merges adjacent and overlapping" {

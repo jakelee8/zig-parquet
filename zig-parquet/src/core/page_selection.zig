@@ -155,40 +155,6 @@ fn expectSpans(expected: []const Span, actual: []const Span) !void {
     }
 }
 
-test "selectPages: skips pages outside wanted range" {
-    // 4 data pages at offsets 0, 100, 200, 300; each 100 bytes long.
-    // first_row_index: 0, 25, 50, 75.
-    var locs = [_]format.PageLocation{
-        .{ .offset = 0, .compressed_page_size = 100, .first_row_index = 0 },
-        .{ .offset = 100, .compressed_page_size = 100, .first_row_index = 25 },
-        .{ .offset = 200, .compressed_page_size = 100, .first_row_index = 50 },
-        .{ .offset = 300, .compressed_page_size = 100, .first_row_index = 75 },
-    };
-    const oi = format.OffsetIndex{ .page_locations = &locs };
-    const chunk = format.ColumnChunk{
-        .meta_data = format.ColumnMetaData{ .data_page_offset = 0 },
-    };
-
-    // Wanted: rows [30, 65) → pages 1 and 2 only.
-    var wanted = try RowRanges.fromSingle(testing.allocator, 30, 65);
-    defer wanted.deinit(testing.allocator);
-
-    var result = try selectPages(testing.allocator, &chunk, &oi, wanted, 100);
-    defer result.deinit(testing.allocator);
-
-    try testing.expectEqual(@as(usize, 2), result.selected.len);
-    try testing.expectEqual(@as(usize, 1), result.selected[0].page_index);
-    try testing.expectEqual(@as(usize, 2), result.selected[1].page_index);
-    // No dictionary. Pages 1 and 2 are adjacent, so they are one range.
-    try expectSpans(&.{.{ .start = 100, .size = 200 }}, result.spans);
-
-    // The selected pages hold rows 25..50 and 50..75.
-    try testing.expectEqual(@as(u64, 25), result.selected[0].first_row_index);
-    try testing.expectEqual(@as(u64, 50), result.selected[0].end_row_index);
-    try testing.expectEqual(@as(u64, 50), result.selected[1].first_row_index);
-    try testing.expectEqual(@as(u64, 75), result.selected[1].end_row_index);
-}
-
 test "selectPages: non-contiguous pages" {
     // Pages 0, 1, 2, 3 with a gap between 1 and 2 (offsets 0, 100, 250, 350).
     var locs = [_]format.PageLocation{
@@ -202,10 +168,11 @@ test "selectPages: non-contiguous pages" {
         .meta_data = format.ColumnMetaData{ .data_page_offset = 0 },
     };
 
-    // Want pages 0, 2, 3.
+    // Want pages 0, 2, 3. The first range ends where page 1 starts; the second overlaps
+    // pages 2 and 3 in part.
     var wanted = try RowRanges.fromUnsorted(testing.allocator, &[_]RowRange{
         .{ .first = 0, .last = 25 },
-        .{ .first = 50, .last = 100 },
+        .{ .first = 55, .last = 80 },
     });
     defer wanted.deinit(testing.allocator);
 
@@ -213,27 +180,16 @@ test "selectPages: non-contiguous pages" {
     defer result.deinit(testing.allocator);
 
     try testing.expectEqual(@as(usize, 3), result.selected.len);
+    try testing.expectEqual(@as(usize, 2), result.selected[1].page_index);
+    // A page ends where the next starts, and the last one at the row group's end.
+    try testing.expectEqual(@as(u64, 50), result.selected[1].first_row_index);
+    try testing.expectEqual(@as(u64, 75), result.selected[1].end_row_index);
+    try testing.expectEqual(@as(u64, 100), result.selected[2].end_row_index);
     // Page 1 is not selected, so page 0 is a range by itself; pages 2 and 3 are adjacent.
     try expectSpans(&.{
         .{ .start = 0, .size = 100 },
         .{ .start = 250, .size = 150 },
     }, result.spans);
-}
-
-test "selectPages: empty wanted produces empty result" {
-    var locs = [_]format.PageLocation{
-        .{ .offset = 0, .compressed_page_size = 100, .first_row_index = 0 },
-    };
-    const oi = format.OffsetIndex{ .page_locations = &locs };
-    const chunk = format.ColumnChunk{
-        .meta_data = format.ColumnMetaData{ .data_page_offset = 0 },
-    };
-
-    var result = try selectPages(testing.allocator, &chunk, &oi, RowRanges.empty(), 25);
-    defer result.deinit(testing.allocator);
-
-    try testing.expectEqual(@as(usize, 0), result.selected.len);
-    try testing.expectEqual(@as(usize, 0), result.spans.len);
 }
 
 test "selectPages: includes dictionary page when present" {
@@ -263,6 +219,12 @@ test "selectPages: includes dictionary page when present" {
     try testing.expectEqual(@as(usize, 1), result.selected[0].page_index);
     // The dictionary at 4..54, then page 1.
     try expectSpans(&.{ .{ .start = 4, .size = 50 }, .{ .start = 154, .size = 100 } }, result.spans);
+
+    // Without a selected data page, the dictionary is not read either.
+    var none = try selectPages(testing.allocator, &chunk, &oi, RowRanges.empty(), 30);
+    defer none.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), none.selected.len);
+    try testing.expectEqual(@as(usize, 0), none.spans.len);
 }
 
 test "selectPages: selects a dictionary page that data_page_offset points at" {
@@ -310,27 +272,15 @@ test "selectPages: joins adjacent pages up to max_span_bytes" {
     }, result.spans);
 }
 
-test "selectPages: an offset index whose first page is not at row 0 is invalid" {
-    var locs = [_]format.PageLocation{
-        .{ .offset = 0, .compressed_page_size = 100, .first_row_index = 5 },
-    };
-    const oi = format.OffsetIndex{ .page_locations = &locs };
-    const chunk = format.ColumnChunk{
-        .meta_data = format.ColumnMetaData{ .data_page_offset = 0 },
-    };
-
-    var wanted = try RowRanges.fromSingle(testing.allocator, 0, 10);
-    defer wanted.deinit(testing.allocator);
-    try testing.expectError(error.InvalidPageIndex, selectPages(testing.allocator, &chunk, &oi, wanted, 10));
-}
-
-test "selectPages: rejects selected pages of size 0 and pages that end past maxInt(i64)" {
+test "selectPages: rejects a first page past row 0, a selected page of size 0 and one that ends past maxInt(i64)" {
     const chunk = format.ColumnChunk{
         .meta_data = format.ColumnMetaData{ .data_page_offset = 0 },
     };
     var wanted = try RowRanges.fromSingle(testing.allocator, 0, 10);
     defer wanted.deinit(testing.allocator);
 
+    var late_page = [_]format.PageLocation{.{ .offset = 4, .compressed_page_size = 100, .first_row_index = 5 }};
+    try testing.expectError(error.InvalidPageIndex, selectPages(testing.allocator, &chunk, &.{ .page_locations = &late_page }, wanted, 10));
     var empty_page = [_]format.PageLocation{.{ .offset = 4, .compressed_page_size = 0, .first_row_index = 0 }};
     try testing.expectError(error.InvalidPageIndex, selectPages(testing.allocator, &chunk, &.{ .page_locations = &empty_page }, wanted, 10));
     var past_end = [_]format.PageLocation{.{ .offset = std.math.maxInt(i64) - 10, .compressed_page_size = 100, .first_row_index = 0 }};

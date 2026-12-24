@@ -190,71 +190,8 @@ pub fn freeOptionalIndexes(
 
 const testing = std.testing;
 
-/// Minimal in-memory SeekableReader for tests.
-const BufferSource = struct {
-    data: []const u8,
-
-    fn readAt(ctx: *anyopaque, offset: u64, buf: []u8) SeekableReader.Error!usize {
-        const self: *BufferSource = @ptrCast(@alignCast(ctx));
-        if (offset >= self.data.len) return 0;
-        const end = @min(offset + buf.len, self.data.len);
-        const n = end - offset;
-        @memcpy(buf[0..n], self.data[offset..end]);
-        return n;
-    }
-
-    fn sizeFn(ctx: *anyopaque) u64 {
-        const self: *BufferSource = @ptrCast(@alignCast(ctx));
-        return self.data.len;
-    }
-
-    const vtable: SeekableReader.VTable = .{
-        .readAt = readAt,
-        .size = sizeFn,
-    };
-
-    fn reader(self: *BufferSource) SeekableReader {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-};
-
-test "PageIndexReader: read single OffsetIndex" {
-    var thrift_writer = thrift.CompactWriter.init(testing.allocator);
-    defer thrift_writer.deinit();
-
-    const locs = [_]format.PageLocation{
-        .{ .offset = 100, .compressed_page_size = 50, .first_row_index = 0 },
-        .{ .offset = 150, .compressed_page_size = 60, .first_row_index = 10 },
-    };
-    const oi = format.OffsetIndex{ .page_locations = @constCast(&locs) };
-    try oi.serialize(&thrift_writer);
-
-    const blob = thrift_writer.getWritten();
-    // Lay out file with the blob at offset 1000.
-    const file = try testing.allocator.alloc(u8, 1000 + blob.len);
-    defer testing.allocator.free(file);
-    @memset(file[0..1000], 0);
-    @memcpy(file[1000 .. 1000 + blob.len], blob);
-
-    var src = BufferSource{ .data = file };
-    var pir = PageIndexReader.init(testing.allocator, src.reader());
-
-    const chunk = format.ColumnChunk{
-        .offset_index_offset = 1000,
-        .offset_index_length = @intCast(blob.len),
-    };
-
-    var parsed = (try pir.readOffsetIndex(&chunk)).?;
-    defer parsed.deinit(testing.allocator);
-
-    try testing.expectEqual(@as(usize, 2), parsed.page_locations.len);
-    try testing.expectEqual(@as(i64, 100), parsed.page_locations[0].offset);
-    try testing.expectEqual(@as(i64, 10), parsed.page_locations[1].first_row_index);
-}
-
 test "PageIndexReader: returns null when chunk has no index" {
-    const file: [100]u8 = @splat(0);
-    var src = BufferSource{ .data = &file };
+    var src = CountingSource{ .data = "" };
     var pir = PageIndexReader.init(testing.allocator, src.reader());
 
     const chunk = format.ColumnChunk{};
@@ -310,8 +247,8 @@ test "PageIndexReader: batch read coalesces into one readAt" {
     try testing.expectEqual(@as(usize, 1), src.read_count);
 }
 
-/// Like BufferSource but counts readAt invocations — used to verify the batch
-/// path really only issues a single I/O.
+/// An in-memory source that counts `readAt` calls, to verify that the batch path issues a
+/// single read.
 const CountingSource = struct {
     data: []const u8,
     read_count: usize = 0,

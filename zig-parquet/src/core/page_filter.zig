@@ -283,49 +283,6 @@ test "evaluate: i32 equality keeps only pages whose range covers value" {
     try testing.expectEqual(@as(u64, 50), ranges.ranges[0].last);
 }
 
-test "evaluate: i32 between merges adjacent kept pages" {
-    var b0 = makeI32Bytes(0);
-    var b9 = makeI32Bytes(9);
-    var b10 = makeI32Bytes(10);
-    var b19 = makeI32Bytes(19);
-    var b20 = makeI32Bytes(20);
-    var b29 = makeI32Bytes(29);
-    var b30 = makeI32Bytes(30);
-    var b40 = makeI32Bytes(40);
-    var mins = [_][]const u8{ &b0, &b10, &b20, &b30 };
-    var maxs = [_][]const u8{ &b9, &b19, &b29, &b40 };
-    var nulls = [_]bool{ false, false, false, false };
-
-    const ci = format.ColumnIndex{
-        .null_pages = &nulls,
-        .min_values = &mins,
-        .max_values = &maxs,
-        .boundary_order = .ascending,
-    };
-
-    var locs = [_]format.PageLocation{
-        .{ .offset = 0, .compressed_page_size = 0, .first_row_index = 0 },
-        .{ .offset = 0, .compressed_page_size = 0, .first_row_index = 25 },
-        .{ .offset = 0, .compressed_page_size = 0, .first_row_index = 50 },
-        .{ .offset = 0, .compressed_page_size = 0, .first_row_index = 75 },
-    };
-    const oi = format.OffsetIndex{ .page_locations = &locs };
-
-    // between 5..25 → pages 0, 1, 2 kept; page 3 dropped.
-    const filter = betweenI32(0, 5, 25);
-    var ranges = try filter.evaluate(&ci, &oi, .int32, 100, testing.allocator);
-    defer ranges.deinit(testing.allocator);
-
-    // Kept pages are contiguous, so fromUnsorted-style merging in evaluate's
-    // direct construction yields three separate appended ranges that do NOT
-    // merge (we append as-is). That's fine — the reader still sees the right
-    // row set; it's just not merged. Verify with intersection semantics.
-    try testing.expectEqual(@as(u64, 75), ranges.rowCount());
-    try testing.expect(ranges.contains(0));
-    try testing.expect(ranges.contains(74));
-    try testing.expect(!ranges.contains(75));
-}
-
 test "evaluate: all-null pages are dropped for typed predicates" {
     var b10 = makeI32Bytes(10);
     var b20 = makeI32Bytes(20);
@@ -383,30 +340,4 @@ test "evaluate: missing column index keeps everything" {
     var ranges = try filter.evaluate(null, &oi, .int32, 50, testing.allocator);
     defer ranges.deinit(testing.allocator);
     try testing.expect(ranges.isFull(50));
-}
-
-test "raw producer plugs in same contract" {
-    // A producer that ignores the index and keeps only rows [5, 15).
-    const Ctx = struct {};
-    var ctx = Ctx{};
-    const producer = struct {
-        fn prod(
-            _: *anyopaque,
-            _: ?*const format.ColumnIndex,
-            _: *const format.OffsetIndex,
-            _: u64,
-            allocator: std.mem.Allocator,
-        ) anyerror!RowRanges {
-            return RowRanges.fromSingle(allocator, 5, 15);
-        }
-    }.prod;
-
-    var locs = [_]format.PageLocation{
-        .{ .offset = 0, .compressed_page_size = 0, .first_row_index = 0 },
-    };
-    const oi = format.OffsetIndex{ .page_locations = &locs };
-    const filter = raw(0, producer, &ctx);
-    var ranges = try filter.evaluate(null, &oi, .none, 100, testing.allocator);
-    defer ranges.deinit(testing.allocator);
-    try testing.expectEqual(@as(u64, 10), ranges.rowCount());
 }

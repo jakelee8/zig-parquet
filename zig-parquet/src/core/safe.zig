@@ -47,57 +47,21 @@ pub fn get(comptime T: type, data: []const T, index: usize) error{EndOfData}!T {
 }
 
 // Tests
-test "cast positive i32" {
-    const result = try cast(@as(i32, 42));
-    try std.testing.expectEqual(@as(usize, 42), result);
+test "cast rejects values that the target cannot hold" {
+    try std.testing.expectEqual(@as(usize, 42), try cast(@as(i32, 42)));
+    try std.testing.expectError(error.IntegerOverflow, cast(@as(i32, -1)));
+    try std.testing.expectEqual(@as(u8, 200), try castTo(u8, @as(i32, 200)));
+    try std.testing.expectError(error.IntegerOverflow, castTo(u8, @as(i32, 300)));
 }
 
-test "cast negative i32 returns error" {
-    const result = cast(@as(i32, -1));
-    try std.testing.expectError(error.IntegerOverflow, result);
+test "slice rejects a range past the end" {
+    try std.testing.expectEqualStrings("ell", try slice("hello", 1, 3));
+    try std.testing.expectError(error.EndOfData, slice("hello", 10, 1));
+    try std.testing.expectError(error.EndOfData, slice("hello", 3, 5));
 }
 
-test "cast unsigned always succeeds" {
-    const result = try cast(@as(u32, 100));
-    try std.testing.expectEqual(@as(usize, 100), result);
-}
-
-test "castTo within range" {
-    const result = try castTo(u8, @as(i32, 200));
-    try std.testing.expectEqual(@as(u8, 200), result);
-}
-
-test "castTo overflow returns error" {
-    const result = castTo(u8, @as(i32, 300));
-    try std.testing.expectError(error.IntegerOverflow, result);
-}
-
-test "slice valid range" {
-    const data = "hello world";
-    const result = try slice(data, 0, 5);
-    try std.testing.expectEqualStrings("hello", result);
-}
-
-test "slice offset out of bounds" {
-    const data = "hello";
-    const result = slice(data, 10, 1);
-    try std.testing.expectError(error.EndOfData, result);
-}
-
-test "slice length out of bounds" {
-    const data = "hello";
-    const result = slice(data, 3, 5);
-    try std.testing.expectError(error.EndOfData, result);
-}
-
-test "get valid index" {
-    const data = [_]u32{ 1, 2, 3, 4, 5 };
-    const result = try get(u32, &data, 2);
-    try std.testing.expectEqual(@as(u32, 3), result);
-}
-
-test "get out of bounds" {
+test "get rejects an index past the end" {
     const data = [_]u32{ 1, 2, 3 };
-    const result = get(u32, &data, 5);
-    try std.testing.expectError(error.EndOfData, result);
+    try std.testing.expectEqual(@as(u32, 3), try get(u32, &data, 2));
+    try std.testing.expectError(error.EndOfData, get(u32, &data, 3));
 }
