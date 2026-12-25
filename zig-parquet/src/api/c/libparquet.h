@@ -200,6 +200,18 @@ int zp_reader_get_schema(zp_reader_t handle,
                          struct ArrowSchema* schema_out);
 
 /**
+ * Enable or disable page checksum validation for later calls of
+ * zp_reader_read_row_group() and for streams opened later. It is off for a new
+ * reader. A page whose CRC32 differs, or with strict a page without one, fails
+ * the read with ZP_ERROR_CHECKSUM. The checksum covers the body of a page, not
+ * its header or the footer.
+ * @param validate  Non-zero to enable CRC32 validation.
+ * @param strict    Non-zero to fail on missing checksums (only if validate).
+ */
+int zp_reader_set_checksum_validation(zp_reader_t handle,
+                                      int validate, int strict);
+
+/**
  * Read a row group as Arrow arrays.
  *
  * Fails with ZP_ERROR_OUT_OF_MEMORY for a page above 128 MiB, a dictionary

@@ -124,6 +124,16 @@ pub export fn zp_reader_get_schema(
     return arrow_read.schema(handle, schema_out);
 }
 
+/// Enable or disable page checksum validation for later row group reads and streams.
+pub export fn zp_reader_set_checksum_validation(
+    handle_ptr: ?*anyopaque,
+    validate: c_int,
+    strict: c_int,
+) callconv(.c) c_int {
+    const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    return arrow_read.setChecksumValidation(handle, validate, strict);
+}
+
 /// Read a row group as Arrow arrays.
 ///
 /// Decodes the specified columns from row group `rg_index` into Arrow arrays.

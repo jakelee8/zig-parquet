@@ -222,6 +222,9 @@ export interface ParquetFreestandingExports {
   /** Get decimal scale for a DECIMAL column. Returns 0 for non-decimal. */
   zp_row_reader_get_decimal_scale(handle_id: HandleId, col_index: number): number;
 
+  /** Enable (validate != 0) page checksum validation of later reads; strict != 0 refuses pages without a checksum. */
+  zp_row_reader_set_checksum_validation(handle_id: HandleId, validate: number, strict: number): StatusCode;
+
   /**
    * Set the limits of subsequent reads; 0n sets a limit to its default: bytes of a
    * decompressed page (128 MiB), bytes of a dictionary page (64 MiB), bytes of decoded data
@@ -338,6 +341,9 @@ export interface ParquetFreestandingExports {
     handle_id: HandleId,
     schema_out_ptr: number,
   ): StatusCode;
+  /** Enable (validate != 0) page checksum validation of later row group reads and streams; strict != 0 refuses pages without a checksum. */
+  zp_reader_set_checksum_validation(handle_id: HandleId, validate: number, strict: number): StatusCode;
+
   zp_reader_read_row_group(
     handle_id: HandleId,
     rg_index: number,

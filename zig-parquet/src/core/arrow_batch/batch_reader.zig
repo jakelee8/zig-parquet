@@ -49,6 +49,10 @@ pub const BatchOptions = struct {
     /// `batch_rows` bounds the entries held: those of one batch and one page. With it null, or
     /// with `read_ahead`, whole row groups are held.
     limits: parquet_reader.AllocationLimits = .{},
+    /// Page checksum validation. Null takes `DynamicReaderOptions.checksum` of the reader that
+    /// is called; without a reader (`arrow_batch.readColumns`, `ArrowBatchReader.init`) it is
+    /// none.
+    checksum: ?parquet_reader.ChecksumOptions = null,
 };
 
 /// Reads a file's columns as Arrow arrays, `batch_rows` rows at a time. A batch takes rows
@@ -76,7 +80,8 @@ pub const ArrowBatchReader = struct {
     columns: []const usize,
     row_groups: []const usize,
     batch_rows: ?usize,
-    large_offsets: bool,
+    /// What the options ask of each leaf's decoding.
+    decode: leaf_decoder.Options,
     io: ?std.Io,
     /// Levels of the selected columns' leaves, in column order.
     leaf_info: []const LeafInfo,
@@ -89,7 +94,6 @@ pub const ArrowBatchReader = struct {
 
     /// With `read_ahead`: row groups being decoded, in `row_groups` order.
     read_ahead: usize,
-    limits: parquet_reader.AllocationLimits,
     pending: std.ArrayList(std.Io.Future(ReaderError!Decoded)) = .empty,
     /// With `read_ahead`: the decoded row group the batches take rows from.
     current: ?Decoded = null,
@@ -176,12 +180,15 @@ pub const ArrowBatchReader = struct {
             .columns = columns,
             .row_groups = row_groups,
             .batch_rows = options.batch_rows,
-            .large_offsets = options.large_offsets,
+            .decode = .{
+                .large_offsets = options.large_offsets,
+                .limits = options.limits,
+                .checksum = options.checksum orelse .{},
+            },
             .io = options.io,
             // Without columns there is nothing to decode ahead, and no data that bounds the
             // number of batches: they are made one at a time.
             .read_ahead = if (leaf_count == 0) 0 else options.read_ahead,
-            .limits = options.limits,
             .leaf_info = leaf_info,
         };
     }
@@ -210,7 +217,7 @@ pub const ArrowBatchReader = struct {
 
     /// The schema of the batches: a struct whose children are the selected columns.
     pub fn schema(self: *const ArrowBatchReader) !ArrowSchema {
-        return treeSchema(self.allocator, self.metadata.schema, self.tree, self.columns, self.large_offsets);
+        return treeSchema(self.allocator, self.metadata.schema, self.tree, self.columns, self.decode.large_offsets);
     }
 
     /// The next batch, or null after the last row group.
@@ -355,8 +362,7 @@ pub const ArrowBatchReader = struct {
                 .batch_rows = self.batch_rows,
                 .fill = self.next_fill,
                 .last = self.next_rg + 1 == self.row_groups.len,
-                .large_offsets = self.large_offsets,
-                .limits = self.limits,
+                .decode = self.decode,
                 .io = io,
             };
             self.pending.appendAssumeCapacity(io.async(RowGroupJob.run, .{job}));
@@ -404,15 +410,14 @@ pub const ArrowBatchReader = struct {
         batch_rows: ?usize,
         fill: usize,
         last: bool,
-        large_offsets: bool,
-        limits: parquet_reader.AllocationLimits,
+        decode: leaf_decoder.Options,
         io: std.Io,
 
         fn run(job: RowGroupJob) ReaderError!Decoded {
-            return job.decode() catch |e| asErrorOf(ReaderError, e);
+            return job.decodeRowGroup() catch |e| asErrorOf(ReaderError, e);
         }
 
-        fn decode(job: RowGroupJob) !Decoded {
+        fn decodeRowGroup(job: RowGroupJob) !Decoded {
             const allocator = job.allocator;
             const num_rows = safe.castTo(usize, job.rg.num_rows) catch return error.InvalidRowCount;
             // Pieces whose leaves were moved out to be assembled.
@@ -490,7 +495,7 @@ pub const ArrowBatchReader = struct {
             const job = self.job;
             const allocator = job.allocator;
             const info = job.leaf_info[k];
-            var cursor = openCursor(allocator, job.source, job.rg, info, job.large_offsets, job.batch_rows, job.limits) catch |e|
+            var cursor = openCursor(allocator, job.source, job.rg, info, job.batch_rows, job.decode) catch |e|
                 return asErrorOf(ReaderError, e);
             defer cursor.deinit();
             var out: std.ArrayList(leaf_decoder.Leaf) = .empty;
@@ -523,9 +528,8 @@ pub const ArrowBatchReader = struct {
         source: SeekableReader,
         rg: *const format.RowGroup,
         info: LeafInfo,
-        large_offsets: bool,
         batch_rows: ?usize,
-        limits: parquet_reader.AllocationLimits,
+        decode: leaf_decoder.Options,
     ) !leaf_decoder.ColumnCursor {
         if (info.column.column_index >= rg.columns.len) return error.InvalidArgument;
         const chunk = &rg.columns[info.column.column_index];
@@ -533,12 +537,10 @@ pub const ArrowBatchReader = struct {
         const range = try parquet_reader.columnChunkRange(chunk);
         const pages = leaf_decoder.PageReader.fromSource(allocator, source, range.start, range.size);
         const reserve = @min(batch_rows orelse std.math.maxInt(usize), leaf_decoder.reservedEntries(meta.num_values));
-        return leaf_decoder.ColumnCursor.init(allocator, pages, meta, info.column, .{
-            .keep_levels = info.nested,
-            .large_offsets = large_offsets,
-            .slot_level = if (info.nested) info.slot_level else 0,
-            .limits = limits,
-        }, reserve);
+        var options = decode;
+        options.keep_levels = info.nested;
+        options.slot_level = if (info.nested) info.slot_level else 0;
+        return leaf_decoder.ColumnCursor.init(allocator, pages, meta, info.column, options, reserve);
     }
 
     const CursorError = @typeInfo(@typeInfo(@TypeOf(leaf_decoder.ColumnCursor.next)).@"fn".return_type.?).error_union.error_set;
@@ -644,7 +646,7 @@ pub const ArrowBatchReader = struct {
             allocator.free(cursors);
         }
         for (cursors, self.leaf_info) |*cursor, info| {
-            cursor.* = try openCursor(allocator, self.source, rg, info, self.large_offsets, self.batch_rows, self.limits);
+            cursor.* = try openCursor(allocator, self.source, rg, info, self.batch_rows, self.decode);
             opened += 1;
         }
         self.cursors = cursors;

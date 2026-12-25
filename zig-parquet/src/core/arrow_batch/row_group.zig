@@ -45,6 +45,10 @@ pub const RowGroupOptions = struct {
     /// Largest decompressed page (default 128 MiB), dictionary (64 MiB) and decoded column
     /// (4 GiB) accepted; larger ones return `error.AllocationLimitExceeded`.
     limits: parquet_reader.AllocationLimits = .{},
+    /// Page checksum validation. Null takes `DynamicReaderOptions.checksum` of the reader that
+    /// is called; without a reader (`arrow_batch.readColumns`, `ArrowBatchReader.init`) it is
+    /// none.
+    checksum: ?parquet_reader.ChecksumOptions = null,
 };
 
 /// Reads the columns of row group `rg_index` as Arrow arrays: one ArrowArray per top-level
@@ -82,7 +86,7 @@ pub fn readColumns(
         .col_indices = col_indices,
         .arrays = arrays,
         .io = options.io,
-        .limits = options.limits,
+        .decode = .{ .limits = options.limits, .checksum = options.checksum orelse .{} },
     };
     try parallel.forEach(options.io, allocator, num_cols, &task, ColumnTask.run);
     // The arrays become children of one struct, whose length must hold for each of them.
@@ -109,14 +113,14 @@ const ColumnTask = struct {
     col_indices: ?[]const usize,
     arrays: []ArrowArray,
     io: ?std.Io,
-    limits: parquet_reader.AllocationLimits,
+    decode: leaf_decoder.Options,
 
     fn run(self: *const ColumnTask, i: usize) ReaderError!void {
         const column = &self.columns[if (self.col_indices) |ci| ci[i] else i];
         self.arrays[i] = if (column.kind == .leaf)
-            try readColumnAsArrow(self.allocator, self.source, self.leaves, self.rg, column.physical_start, self.limits)
+            try readColumnAsArrow(self.allocator, self.source, self.leaves, self.rg, column.physical_start, self.decode)
         else
-            try readNestedColumn(self.allocator, self.source, self.metadata.schema, self.leaves, self.rg, column, self.io, self.limits);
+            try readNestedColumn(self.allocator, self.source, self.metadata.schema, self.leaves, self.rg, column, self.io, self.decode);
     }
 };
 
@@ -130,7 +134,7 @@ fn readNestedColumn(
     rg: *const format.RowGroup,
     node: *const Node,
     io: ?std.Io,
-    limits: parquet_reader.AllocationLimits,
+    decode: leaf_decoder.Options,
 ) ReaderError!ArrowArray {
     if (node.physical_count == 0) return error.InvalidSchema;
     if (node.physical_start + node.physical_count > rg.columns.len) return error.InvalidArgument;
@@ -152,7 +156,7 @@ fn readNestedColumn(
         .slot_levels = slot_levels,
         .leaves = leaves,
         .decoded = decoded,
-        .limits = limits,
+        .decode = decode,
     };
     parallel.forEach(io, allocator, leaves.len, &task, NestedLeafTask.run) catch |e| return asErrorOf(ReaderError, e);
     return arrays_mod.assembleNode(allocator, schema, node, leaves, node.physical_start);
@@ -168,12 +172,15 @@ const NestedLeafTask = struct {
     slot_levels: []const u32,
     leaves: []NestedLeaf,
     decoded: []bool,
-    limits: parquet_reader.AllocationLimits,
+    decode: leaf_decoder.Options,
 
     fn run(self: *const NestedLeafTask, k: usize) ReaderError!void {
         const col_idx = self.first + k;
         const l = &self.leaves[k];
-        l.leaf = try decodeColumn(self.allocator, self.source, self.leaf_columns, self.rg, col_idx, .{ .keep_levels = true, .slot_level = self.slot_levels[k], .limits = self.limits });
+        var options = self.decode;
+        options.keep_levels = true;
+        options.slot_level = self.slot_levels[k];
+        l.leaf = try decodeColumn(self.allocator, self.source, self.leaf_columns, self.rg, col_idx, options);
         const info = self.leaf_columns[col_idx];
         l.entries = arrays_mod.levelCount(&l.leaf);
         l.max_def = info.max_def_level;
@@ -208,10 +215,10 @@ fn readColumnAsArrow(
     leaf_columns: []const format.ColumnInfo,
     rg: *const format.RowGroup,
     col_idx: usize,
-    limits: parquet_reader.AllocationLimits,
+    decode: leaf_decoder.Options,
 ) ReaderError!ArrowArray {
     if (col_idx >= rg.columns.len) return error.InvalidArgument;
-    const leaf = try decodeColumn(allocator, source, leaf_columns, rg, col_idx, .{ .limits = limits });
+    const leaf = try decodeColumn(allocator, source, leaf_columns, rg, col_idx, decode);
     return leafToArrow(allocator, leaf.buffers, leaf_columns[col_idx].element);
 }
 

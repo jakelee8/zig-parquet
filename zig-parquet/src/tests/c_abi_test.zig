@@ -1811,3 +1811,32 @@ test "C ABI: files, column types, statistics, projection and next_all of the row
     while (c_row_reader.zp_row_reader_next_all(handle) == c_err.ZP_OK) rows += 1;
     try std.testing.expectEqual(1 + 4, rows);
 }
+
+test "C ABI: zp_reader_set_checksum_validation applies to row group reads and to streams opened later" {
+    const buf = try createTestParquetBuffer(std.testing.allocator);
+    defer std.testing.allocator.free(buf);
+    // The id 3, which is stored as it is.
+    const at = std.mem.indexOf(u8, buf, &.{ 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0 }) orelse return error.TestExpectedValue;
+    buf[at] ^= 1;
+    const handle = try openReader(buf);
+    defer c_reader.zp_reader_close(handle);
+
+    for ([_]c_int{ 0, 1, 0 }) |on| {
+        try expectOk(c_reader.zp_reader_set_checksum_validation(handle, on, 0));
+        const want = if (on == 0) c_err.ZP_OK else c_err.ZP_ERROR_CHECKSUM;
+        var array: ArrowArray = undefined;
+        var schema: ArrowSchema = undefined;
+        const read = c_reader.zp_reader_read_row_group(handle, 0, null, 0, &array, &schema);
+        if (read == c_err.ZP_OK) {
+            array.doRelease();
+            schema.doRelease();
+        }
+        try std.testing.expectEqual(want, read);
+        var stream: parquet.ArrowArrayStream = undefined;
+        try expectOk(c_reader.zp_reader_get_stream(handle, &stream));
+        defer stream.release.?(&stream);
+        const next = stream.get_next.?(&stream, &array);
+        if (next == c_err.ZP_OK) array.doRelease();
+        try std.testing.expectEqual(want, next);
+    }
+}

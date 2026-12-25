@@ -50,7 +50,8 @@ pub const ColumnFilter = page_filter_mod.ColumnFilter;
 
 /// Options for DynamicReader initialization
 pub const DynamicReaderOptions = struct {
-    /// Checksum validation options
+    /// Page checksum validation of every read of the reader. The options of `readColumns` and
+    /// `columnBatches` can override it for one call.
     checksum: ChecksumOptions = .{},
     /// Decodes the columns of a row read (`readAllRows`, `readRowsProjected`,
     /// `readRowsFiltered`, `rowIterator`) as tasks of this `Io`, so an `Io` whose `async`
@@ -283,18 +284,23 @@ pub const DynamicReader = struct {
     /// column read (`options.columns`, in that order; null reads all), and a schema whose
     /// children describe them. The columns are decoded with `options.io`, on the calling
     /// thread when it is null; the reader's `DynamicReaderOptions.io` applies to row reads
-    /// only. The arrays are allocated with the reader's allocator; `ReadResult.deinit`
-    /// releases them.
+    /// only. Pages are checked as `options.checksum` asks, else as the reader's options do. The
+    /// arrays are allocated with the reader's allocator; `ReadResult.deinit` releases them.
     pub fn readColumns(self: *Self, row_group_index: usize, options: arrow_batch.RowGroupOptions) !arrow_batch.ReadResult {
-        return arrow_batch.readColumns(self.allocator, self.getSource(), self.metadata, row_group_index, options);
+        var opts = options;
+        if (opts.checksum == null) opts.checksum = self.checksum_options;
+        return arrow_batch.readColumns(self.allocator, self.getSource(), self.metadata, row_group_index, opts);
     }
 
     /// An `ArrowBatchReader` over the file's columns: Arrow arrays of `options.batch_rows`
     /// rows (65,536 by default), taken from as many row groups as needed. The columns are
-    /// decoded with `options.io`, on the calling thread when it is null. The reader must
-    /// outlive the batch reader.
+    /// decoded with `options.io`, on the calling thread when it is null. Pages are checked
+    /// as `options.checksum` asks, else as the reader's options do. The reader must outlive the
+    /// batch reader.
     pub fn columnBatches(self: *Self, options: arrow_batch.BatchOptions) !arrow_batch.ArrowBatchReader {
-        return arrow_batch.ArrowBatchReader.init(self.allocator, self.getSource(), self.metadata, options);
+        var opts = options;
+        if (opts.checksum == null) opts.checksum = self.checksum_options;
+        return arrow_batch.ArrowBatchReader.init(self.allocator, self.getSource(), self.metadata, opts);
     }
 
     /// Read all rows from a row group as dynamic Value types

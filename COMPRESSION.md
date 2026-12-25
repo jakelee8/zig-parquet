@@ -18,19 +18,19 @@ Sizes of the `ReleaseSmall` builds with Zig 0.17.1 on 2026-12-24. 1 KB is 1,024 
 
 | `-Dcodecs=` | ReleaseSmall | Delta vs none | C/C++ required |
 |-------------|-------------|---------------|----------------|
-| `none` | 1,154 KB | -- | No |
-| `lz4` | 1,158 KB | +4 KB | No |
-| `snappy` | 1,160 KB | +6 KB | No |
-| `gzip` | 1,205 KB | +51 KB | No |
-| `zstd` | 1,234 KB | +80 KB | No |
-| `brotli` | 1,349 KB | +195 KB | No |
-| `zig-only` | 1,468 KB | +314 KB | No |
-| `c-snappy` | 1,201 KB | +47 KB | C++ |
-| `c-lz4` | 1,219 KB | +65 KB | C |
-| `c-gzip` | 1,221 KB | +67 KB | C |
-| `c-zstd` | 1,643 KB | +489 KB | C |
-| `c-brotli` | 1,957 KB | +803 KB | C |
-| `all` (default) | 2,931 KB | +1,777 KB | C, C++ |
+| `none` | 1,155 KB | -- | No |
+| `lz4` | 1,158 KB | +3 KB | No |
+| `snappy` | 1,160 KB | +5 KB | No |
+| `gzip` | 1,205 KB | +50 KB | No |
+| `zstd` | 1,234 KB | +79 KB | No |
+| `brotli` | 1,350 KB | +195 KB | No |
+| `zig-only` | 1,469 KB | +314 KB | No |
+| `c-snappy` | 1,202 KB | +47 KB | C++ |
+| `c-lz4` | 1,219 KB | +64 KB | C |
+| `c-gzip` | 1,222 KB | +67 KB | C |
+| `c-zstd` | 1,644 KB | +489 KB | C |
+| `c-brotli` | 1,957 KB | +802 KB | C |
+| `all` (default) | 2,931 KB | +1,776 KB | C, C++ |
 
 ### WASM (wasm32-wasi, ReleaseSmall)
 
@@ -45,11 +45,11 @@ The module is `zig-out/bin/parquet_wasi.wasm` of `zig build -Dwasm_wasi -Doptimi
 | `zstd` | 585 KB | 150 KB | +25 KB |
 | `brotli` | 674 KB | 171 KB | +46 KB |
 | `zig-only` | 785 KB | 204 KB | +79 KB |
-| `c-snappy` | 536 KB | 138 KB | +13 KB |
+| `c-snappy` | 537 KB | 138 KB | +13 KB |
 | `c-lz4` | 539 KB | 135 KB | +10 KB |
-| `c-gzip` | 547 KB | 142 KB | +17 KB |
+| `c-gzip` | 548 KB | 142 KB | +17 KB |
 | `c-zstd` | 892 KB | 203 KB | +78 KB |
-| `c-brotli` | 1,209 KB | 338 KB | +213 KB |
+| `c-brotli` | 1,210 KB | 337 KB | +212 KB |
 | `all` (default) | 1,246 KB | 302 KB | +177 KB |
 
 The `wasm32-freestanding` target disables all codecs: `zig build -Dwasm_freestanding -Doptimize=ReleaseSmall` produces a 503 KB `parquet_freestanding.wasm`, 125 KB brotli-compressed.
