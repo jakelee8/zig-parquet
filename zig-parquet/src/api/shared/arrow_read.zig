@@ -1,7 +1,6 @@
 //! Arrow reads of the three surfaces: the schema, one row group, and batch streams.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const err = @import("../c/error.zig");
 const metadata = @import("metadata.zig");
 const handle_helpers = @import("handle_helpers.zig");
@@ -17,7 +16,7 @@ const ArrowArrayStream = arrow.ArrowArrayStream;
 const ZP_OK = err.ZP_OK;
 
 pub fn schema(handle: *ReaderHandle, schema_out: ?*ArrowSchema) c_int {
-    const out = schema_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = schema_out orelse return handle.err_ctx.failNull();
     handle.err_ctx.setOk();
     out.* = arrow_batch.exportSchemaAsArrow(handle.allocator, handle.metadata) catch |e|
         return handle.err_ctx.failWith(e);
@@ -26,9 +25,9 @@ pub fn schema(handle: *ReaderHandle, schema_out: ?*ArrowSchema) c_int {
 
 /// Copies `num_cols` column indices into a slice from the handle's allocator. On invalid
 /// input or allocation failure, sets the handle's error and returns null.
-fn columnIndices(handle: *ReaderHandle, col_indices: [*]const c_int, num_cols: c_int, comptime not_positive_msg: []const u8) ?[]usize {
+fn columnIndices(handle: *ReaderHandle, col_indices: [*]const c_int, num_cols: c_int) ?[]usize {
     if (num_cols <= 0) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, not_positive_msg);
+        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "num_cols must be positive when col_indices is provided");
         return null;
     }
     const nc = safe.castTo(usize, num_cols) catch unreachable; // positive c_int fits in usize
@@ -64,10 +63,9 @@ pub fn readRowGroup(
     num_cols: c_int,
     arrays_out: ?*ArrowArray,
     schema_out: ?*ArrowSchema,
-    comptime num_cols_not_positive_msg: []const u8,
 ) c_int {
-    const a_out = arrays_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const s_out = schema_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const a_out = arrays_out orelse return handle.err_ctx.failNull();
+    const s_out = schema_out orelse return handle.err_ctx.failNull();
     handle.err_ctx.setOk();
 
     const rg_idx = metadata.toIndex(&handle.err_ctx, rg_index, "negative row group index", "row group index out of range") orelse
@@ -75,7 +73,7 @@ pub fn readRowGroup(
 
     var columns: ?[]const usize = null;
     defer if (columns) |c| handle.allocator.free(c);
-    if (col_indices) |ci| columns = columnIndices(handle, ci, num_cols, num_cols_not_positive_msg) orelse return handle.err_ctx.code;
+    if (col_indices) |ci| columns = columnIndices(handle, ci, num_cols) orelse return handle.err_ctx.code;
 
     var result = arrow_batch.readColumns(handle.allocator, handle.source, handle.metadata, rg_idx, .{ .columns = columns }) catch |e|
         return handle.err_ctx.failIn("reading the row group", e);
@@ -136,18 +134,6 @@ const StreamData = struct {
 
 /// The data of a new stream, or null after recording why not.
 fn createStreamData(handle: *ReaderHandle, parsed: *const stream_options.Parsed) ?*StreamData {
-    // WASM has no threads, and reports a bad option before a failed allocation.
-    if (builtin.cpu.arch.isWasm()) {
-        var batches = initBatches(handle, parsed, null) orelse return null;
-        const data = handle.allocator.create(StreamData) catch {
-            batches.deinit();
-            handle.err_ctx.setError(err.ZP_ERROR_OUT_OF_MEMORY, "OutOfMemory");
-            return null;
-        };
-        data.* = .{ .handle = handle, .threads = .{}, .batches = batches };
-        return data;
-    }
-
     // The batch reader refers to the threads, so they are started in their final place.
     const data = handle.allocator.create(StreamData) catch {
         handle.err_ctx.setError(err.ZP_ERROR_OUT_OF_MEMORY, "OutOfMemory");
@@ -164,7 +150,7 @@ fn createStreamData(handle: *ReaderHandle, parsed: *const stream_options.Parsed)
 }
 
 pub fn getStream(handle: *ReaderHandle, options: ?*const stream_options.StreamOptions, stream_out: ?*ArrowArrayStream) c_int {
-    const out = stream_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = stream_out orelse return handle.err_ctx.failNull();
     handle.err_ctx.setOk();
 
     var parsed = parseStreamOptions(handle, options) orelse return handle.err_ctx.code;

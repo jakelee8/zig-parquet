@@ -15,7 +15,7 @@ const ZP_OK = err.ZP_OK;
 const refused_msg = "the output refused an earlier write";
 
 pub fn setSchema(handle: *WriterHandle, schema: ?*const ArrowSchema) c_int {
-    const s = schema orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const s = schema orelse return handle.err_ctx.failNull();
     handle.err_ctx.setOk();
     if (handle.outputRefused()) return handle.err_ctx.fail(err.ZP_ERROR_INVALID_STATE, refused_msg);
     handle.setSchema(s) catch |e| return handle.err_ctx.failWith(e);
@@ -43,8 +43,8 @@ pub fn setRowGroupSize(handle: *WriterHandle, size_bytes: i64) c_int {
 }
 
 pub fn writeRowGroup(handle: *WriterHandle, batch: ?*const ArrowArray, schema: ?*const ArrowSchema) c_int {
-    const b = batch orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const s = schema orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const b = batch orelse return handle.err_ctx.failNull();
+    const s = schema orelse return handle.err_ctx.failNull();
     handle.err_ctx.setOk();
 
     if (handle.outputRefused()) return handle.err_ctx.fail(err.ZP_ERROR_INVALID_STATE, refused_msg);
@@ -56,9 +56,9 @@ pub fn writeRowGroup(handle: *WriterHandle, batch: ?*const ArrowArray, schema: ?
 }
 
 /// `len_out` points to the surface's length type.
-pub fn getBuffer(handle: *WriterHandle, data_out: ?*[*]const u8, len_out: anytype, comptime not_memory_msg: []const u8) c_int {
-    const d_out = data_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+pub fn getBuffer(handle: *WriterHandle, data_out: ?*[*]const u8, len_out: anytype) c_int {
+    const d_out = data_out orelse return handle.err_ctx.failNull();
+    const l_out = len_out orelse return handle.err_ctx.failNull();
     handle.err_ctx.setOk();
 
     switch (handle.backend) {
@@ -69,7 +69,7 @@ pub fn getBuffer(handle: *WriterHandle, data_out: ?*[*]const u8, len_out: anytyp
                 return handle.err_ctx.fail(err.ZP_ERROR_INVALID_DATA, "buffer too large for u32");
             return ZP_OK;
         },
-        .external => return handle.err_ctx.fail(err.ZP_ERROR_INVALID_STATE, not_memory_msg),
+        .external => return handle.err_ctx.fail(err.ZP_ERROR_INVALID_STATE, err.not_memory_msg),
     }
 }
 

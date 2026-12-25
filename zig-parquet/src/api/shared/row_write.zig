@@ -13,10 +13,11 @@ const RowWriterHandle = handles.RowWriterHandle;
 const DynamicWriter = handles.DynamicWriter;
 const TypeInfo = handles.TypeInfo;
 const SchemaNode = schema_mod.SchemaNode;
+const Value = @import("../../core/value.zig").Value;
 const ZP_OK = err.ZP_OK;
 
 /// An index that the caller passed, or null when it is negative.
-pub fn toUsize(v: c_int) ?usize {
+fn toUsize(v: c_int) ?usize {
     if (v < 0) return null;
     return safe.castTo(usize, v) catch unreachable; // guarded by v < 0 check above
 }
@@ -31,7 +32,7 @@ fn addTypedColumn(handle: *RowWriterHandle, name: [*:0]const u8, info: TypeInfo)
 }
 
 pub fn addColumn(handle: *RowWriterHandle, name: ?[*:0]const u8, col_type: c_int) c_int {
-    const n = name orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const n = name orelse return handle.err_ctx.failNull();
     const info = handles.typeInfoFromZpType(col_type) orelse
         return handle.err_ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, "unknown column type");
     return addTypedColumn(handle, n, info);
@@ -42,7 +43,7 @@ fn isDecimal(precision: c_int, scale: c_int) bool {
 }
 
 pub fn addColumnDecimal(handle: *RowWriterHandle, name: ?[*:0]const u8, precision: c_int, scale: c_int) c_int {
-    const n = name orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const n = name orelse return handle.err_ctx.failNull();
     if (!isDecimal(precision, scale)) {
         const msg = if (precision < 1 or precision > 38) "decimal precision must be 1-38" else "decimal scale must be 0..precision";
         return handle.err_ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, msg);
@@ -58,7 +59,7 @@ fn crsSlice(crs_ptr: ?[*]const u8, crs_len: c_int) ?[]const u8 {
 }
 
 pub fn addColumnGeometry(handle: *RowWriterHandle, name: ?[*:0]const u8, crs_ptr: ?[*]const u8, crs_len: c_int) c_int {
-    const n = name orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const n = name orelse return handle.err_ctx.failNull();
     return addTypedColumn(handle, n, .{
         .physical = .bytes,
         .logical = .{ .geometry = .{ .crs = crsSlice(crs_ptr, crs_len) } },
@@ -67,7 +68,7 @@ pub fn addColumnGeometry(handle: *RowWriterHandle, name: ?[*:0]const u8, crs_ptr
 }
 
 pub fn addColumnGeography(handle: *RowWriterHandle, name: ?[*:0]const u8, crs_ptr: ?[*]const u8, crs_len: c_int, algorithm: c_int) c_int {
-    const n = name orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const n = name orelse return handle.err_ctx.failNull();
     const algo: ?format.EdgeInterpolationAlgorithm = switch (algorithm) {
         0 => .spherical,
         1 => .vincenty,
@@ -84,8 +85,8 @@ pub fn addColumnGeography(handle: *RowWriterHandle, name: ?[*:0]const u8, crs_pt
 }
 
 pub fn addColumnNested(handle: *RowWriterHandle, name: ?[*:0]const u8, schema: ?*const anyopaque) c_int {
-    const n = name orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const node = castSchemaNode(schema) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const n = name orelse return handle.err_ctx.failNull();
+    const node = castSchemaNode(schema) orelse return handle.err_ctx.failNull();
     handle.addColumnNested(n, node) catch |e| return handle.err_ctx.failIn("addColumnNested", e);
     return ZP_OK;
 }
@@ -117,7 +118,7 @@ pub fn setRowGroupSize(handle: *RowWriterHandle, max_rows: i64) c_int {
 }
 
 pub fn setKvMetadata(handle: *RowWriterHandle, key: ?[*]const u8, key_len: usize, value: ?[*]const u8, value_len: usize) c_int {
-    const k = key orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const k = key orelse return handle.err_ctx.failNull();
     const v: ?[]const u8 = if (value) |vp| vp[0..value_len] else null;
     handle.writer.setKvMetadata(k[0..key_len], v) catch |e| return handle.err_ctx.failIn("setKvMetadata", e);
     return ZP_OK;
@@ -132,11 +133,36 @@ pub fn begin(handle: *RowWriterHandle) c_int {
     return ZP_OK;
 }
 
-/// Calls the `DynamicWriter` method `method` for the column `col_index`, and returns the status
-/// code without recording a message on the handle.
+/// Calls the `DynamicWriter` method `method` for the column `col_index`.
 pub fn columnOp(handle: *RowWriterHandle, comptime method: []const u8, col_index: c_int, args: anytype) c_int {
-    const col = toUsize(col_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    @call(.auto, @field(DynamicWriter, method), .{ &handle.writer, col } ++ args) catch |e| return err.mapError(e);
+    const col = toUsize(col_index) orelse return handle.err_ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, "invalid column index");
+    @call(.auto, @field(DynamicWriter, method), .{ &handle.writer, col } ++ args) catch |e|
+        return handle.err_ctx.failIn(method, e);
+    return ZP_OK;
+}
+
+/// `columnOp` for a method that takes bytes.
+pub fn columnBytes(handle: *RowWriterHandle, comptime method: []const u8, col_index: c_int, data: ?[*]const u8, len: usize) c_int {
+    const ptr = data orelse return handle.err_ctx.failNull();
+    return columnOp(handle, method, col_index, .{ptr[0..len]});
+}
+
+pub fn setField(handle: *RowWriterHandle, col_index: c_int, field_index: c_int, value: Value) c_int {
+    return fieldOp(handle, "setStructField", col_index, field_index, value);
+}
+
+pub fn setFieldBytes(handle: *RowWriterHandle, col_index: c_int, field_index: c_int, data: ?[*]const u8, len: usize) c_int {
+    const ptr = data orelse return handle.err_ctx.failNull();
+    return fieldOp(handle, "setStructFieldBytes", col_index, field_index, ptr[0..len]);
+}
+
+fn fieldOp(handle: *RowWriterHandle, comptime method: []const u8, col_index: c_int, field_index: c_int, value: anytype) c_int {
+    const field = toUsize(field_index) orelse return handle.err_ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, "invalid field index");
+    return columnOp(handle, method, col_index, .{ field, value });
+}
+
+pub fn addRow(handle: *RowWriterHandle) c_int {
+    handle.addRow() catch |e| return handle.err_ctx.failIn("addRow", e);
     return ZP_OK;
 }
 
@@ -152,8 +178,8 @@ pub fn close(handle: *RowWriterHandle) c_int {
 
 /// `len_out` points to the surface's length type.
 pub fn getBuffer(handle: *RowWriterHandle, data_out: ?*[*]const u8, len_out: anytype) c_int {
-    const d_out = data_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const d_out = data_out orelse return handle.err_ctx.failNull();
+    const l_out = len_out orelse return handle.err_ctx.failNull();
 
     switch (handle.backend) {
         .buffer => |bt| {
@@ -163,7 +189,7 @@ pub fn getBuffer(handle: *RowWriterHandle, data_out: ?*[*]const u8, len_out: any
                 return handle.err_ctx.fail(err.ZP_ERROR_INVALID_DATA, "buffer too large for u32");
             return ZP_OK;
         },
-        .external => return handle.err_ctx.fail(err.ZP_ERROR_INVALID_STATE, "get_buffer only valid for memory backend"),
+        .external => return handle.err_ctx.fail(err.ZP_ERROR_INVALID_STATE, err.not_memory_msg),
     }
 }
 

@@ -675,7 +675,7 @@ test "C ABI: version and codec support" {
             error.UnsupportedCompression => 0,
             else => return err,
         };
-        try std.testing.expectEqual(supported, c_introspect.isCodecSupported(@intFromEnum(codec)));
+        try std.testing.expectEqual(supported, c_introspect.isCodecSupported(@backingInt(codec)));
     }
 
     // Invalid codec is not supported
@@ -1672,4 +1672,134 @@ test "zp_row_reader_set_limits sets each limit of the row reads" {
         try expectOk(row_reader.zp_row_reader_set_limits(handle, limits[0], limits[1], limits[2], limits[3]));
         try expectOk(row_reader.zp_row_reader_read_row_group(handle, 0));
     }
+}
+
+test "C ABI: each refused call of the row writer records its own message" {
+    var handle: ?*anyopaque = null;
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&handle));
+    defer c_row_writer.zp_row_writer_free(handle);
+    const int = c_row_writer.zp_schema_primitive(handle, c_err.ZP_TYPE_INT32);
+    try expectOk(c_row_writer.zp_row_writer_add_column_nested(handle, "l", c_row_writer.zp_schema_list(handle, int)));
+    try expectOk(c_row_writer.zp_row_writer_begin(handle));
+
+    const invalid_argument = c_err.ZP_ERROR_INVALID_ARGUMENT;
+    const invalid_state = c_err.ZP_ERROR_INVALID_STATE;
+    try expectRowWriterError(handle, c_row_writer.zp_row_writer_begin_struct(handle, 0), invalid_state, "beginStruct failed: InvalidState");
+    try expectRowWriterError(handle, c_row_writer.zp_row_writer_begin_list(handle, -1), invalid_argument, "invalid column index");
+    try expectRowWriterError(handle, c_row_writer.zp_row_writer_set_bytes(handle, 0, null, 1), invalid_argument, "null pointer argument");
+    try expectRowWriterError(handle, c_row_writer.zp_row_writer_set_field_int32(handle, 0, -1, 1), invalid_argument, "invalid field index");
+    try expectRowWriterError(handle, c_row_writer.zp_row_writer_end_struct(handle, 0), invalid_state, "endStruct failed: InvalidState");
+    try expectRowWriterError(handle, c_row_writer.zp_row_writer_add_column(handle, null, c_err.ZP_TYPE_INT32), invalid_argument, "null pointer argument");
+    try expectOk(c_row_writer.zp_row_writer_begin_list(handle, 0));
+    try expectRowWriterError(handle, c_row_writer.zp_row_writer_add_row(handle), invalid_state, "addRow failed: InvalidState");
+}
+
+fn expectRowWriterError(handle: ?*anyopaque, rc: c_int, code: c_int, message: []const u8) !void {
+    try std.testing.expectEqual(code, rc);
+    try std.testing.expectEqual(code, c_row_writer.zp_row_writer_error_code(handle));
+    try std.testing.expectEqualStrings(message, std.mem.span(c_row_writer.zp_row_writer_error_message(handle)));
+}
+
+test "C ABI: files, column types, statistics, projection and next_all of the row reader" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, ".zig-cache/tmp/{s}/rows.parquet", .{tmp.sub_path}, 0);
+
+    // Two row groups of the rows (1, 1.05, "b", [0.07, null]) and (2, null, "a", []).
+    {
+        var handle: ?*anyopaque = null;
+        try expectOk(c_row_writer.zp_row_writer_open_file(path, &handle));
+        defer c_row_writer.zp_row_writer_free(handle);
+        try expectOk(c_row_writer.zp_row_writer_add_column(handle, "id", c_err.ZP_TYPE_INT64));
+        try expectOk(c_row_writer.zp_row_writer_add_column_decimal(handle, "price", 9, 2));
+        try expectOk(c_row_writer.zp_row_writer_add_column(handle, "name", c_err.ZP_TYPE_STRING));
+        try expectOk(c_row_writer.zp_row_writer_add_column_nested(handle, "fees", c_row_writer.zp_schema_list(handle, c_row_writer.zp_schema_optional(handle, c_row_writer.zp_schema_decimal(handle, 18, 2)))));
+        try expectOk(c_row_writer.zp_row_writer_add_column_geometry(handle, "shape", "EPSG:4326", 9));
+        try expectOk(c_row_writer.zp_row_writer_add_column_geography(handle, "area", null, 0, 1));
+        try expectOk(c_row_writer.zp_row_writer_set_kv_metadata(handle, "k", 1, "v", 1));
+        try expectOk(c_row_writer.zp_row_writer_begin(handle));
+        for (0..2) |_| {
+            for ([_]i32{ 1, 2 }) |id| {
+                try expectOk(c_row_writer.zp_row_writer_set_int64(handle, 0, id));
+                if (id == 1) try expectOk(c_row_writer.zp_row_writer_set_int32(handle, 1, 105)) else try expectOk(c_row_writer.zp_row_writer_set_null(handle, 1));
+                try expectOk(c_row_writer.zp_row_writer_set_bytes(handle, 2, if (id == 1) "b" else "a", 1));
+                try expectOk(c_row_writer.zp_row_writer_begin_list(handle, 3));
+                if (id == 1) {
+                    try expectOk(c_row_writer.zp_row_writer_append_int64(handle, 3, 7));
+                    try expectOk(c_row_writer.zp_row_writer_append_null(handle, 3));
+                }
+                try expectOk(c_row_writer.zp_row_writer_end_list(handle, 3));
+                for ([_]c_int{ 4, 5 }) |column| try expectOk(c_row_writer.zp_row_writer_set_null(handle, column));
+                try expectOk(c_row_writer.zp_row_writer_add_row(handle));
+            }
+            try expectOk(c_row_writer.zp_row_writer_flush(handle));
+        }
+        try expectOk(c_row_writer.zp_row_writer_close(handle));
+        var data: [*]const u8 = undefined;
+        var len: usize = 0;
+        try expectRowWriterError(handle, c_row_writer.zp_row_writer_get_buffer(handle, &data, &len), c_err.ZP_ERROR_INVALID_STATE, "get_buffer is only available for memory writers");
+    }
+
+    var handle: ?*anyopaque = null;
+    try expectOk(c_row_reader.zp_row_reader_open_file(path, &handle));
+    defer c_row_reader.zp_row_reader_close(handle);
+    const types = [_]c_int{ c_err.ZP_TYPE_INT64, c_err.ZP_TYPE_DECIMAL, c_err.ZP_TYPE_STRING, c_err.ZP_TYPE_DECIMAL, c_err.ZP_TYPE_GEOMETRY, c_err.ZP_TYPE_GEOGRAPHY };
+    for (types, 0..) |want, i| try std.testing.expectEqual(want, c_row_reader.zp_row_reader_get_column_type(handle, @intCast(i)));
+    try std.testing.expectEqualStrings("price", std.mem.span(c_row_reader.zp_row_reader_get_column_name(handle, 1).?));
+    try std.testing.expectEqual(null, c_row_reader.zp_row_reader_get_column_name(handle, 6));
+    try std.testing.expectEqual(9, c_row_reader.zp_row_reader_get_decimal_precision(handle, 1));
+    try std.testing.expectEqual(2, c_row_reader.zp_row_reader_get_decimal_scale(handle, 1));
+    try std.testing.expectEqual(0, c_row_reader.zp_row_reader_get_decimal_precision(handle, 0));
+
+    // The statistics of row group 1, through both readers.
+    var arrow_handle: ?*anyopaque = null;
+    try expectOk(c_reader.zp_reader_open_file(path, &arrow_handle));
+    defer c_reader.zp_reader_close(arrow_handle);
+    inline for (.{ .{ c_reader, "zp_reader", arrow_handle }, .{ c_row_reader, "zp_row_reader", handle } }) |surface| {
+        const api, const prefix, const h = surface;
+        try std.testing.expectEqual(1, @field(api, prefix ++ "_has_statistics")(h, 1, 1));
+        try std.testing.expectEqual(0, @field(api, prefix ++ "_has_statistics")(h, 1, 2));
+        var count: i64 = -1;
+        try expectOk(@field(api, prefix ++ "_get_null_count")(h, 1, 1, &count));
+        try std.testing.expectEqual(1, count);
+        try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, @field(api, prefix ++ "_get_distinct_count")(h, 1, 2, &count));
+        var data: [*]const u8 = undefined;
+        var len: usize = 0;
+        try expectOk(@field(api, prefix ++ "_get_min_value")(h, 2, 1, &data, &len));
+        try std.testing.expectEqualStrings("a", data[0..len]);
+        try expectOk(@field(api, prefix ++ "_get_max_value")(h, 2, 1, &data, &len));
+        try std.testing.expectEqualStrings("b", data[0..len]);
+        var pairs: c_int = 0;
+        try expectOk(@field(api, prefix ++ "_get_kv_metadata_count")(h, &pairs));
+        const found = for (0..@intCast(pairs)) |i| {
+            try expectOk(@field(api, prefix ++ "_get_kv_metadata_key")(h, @intCast(i), &data, &len));
+            if (!std.mem.eql(u8, "k", data[0..len])) continue;
+            try expectOk(@field(api, prefix ++ "_get_kv_metadata_value")(h, @intCast(i), &data, &len));
+            break data[0..len];
+        } else return error.TestExpectedPair;
+        try std.testing.expectEqualStrings("v", found);
+        try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, @field(api, prefix ++ "_get_kv_metadata_key")(h, pairs, &data, &len));
+        try std.testing.expectEqualStrings("metadata index out of range", std.mem.span(@field(api, prefix ++ "_error_message")(h)));
+        try std.testing.expectEqual(c_err.ZP_ERROR_INVALID_ARGUMENT, @field(api, prefix ++ "_error_code")(h));
+    }
+
+    // Columns in the order asked for.
+    const columns = [_]c_int{ 2, 0 };
+    try expectOk(c_row_reader.zp_row_reader_read_row_group_projected(handle, 1, &columns, columns.len));
+    try expectOk(c_row_reader.zp_row_reader_next(handle));
+    try expectValueBytes("b", c_row_reader.zp_row_reader_get_value(handle, 0));
+    try std.testing.expectEqual(1, c_row_reader.zp_row_reader_get_int64(handle, 1));
+    try expectOk(c_row_reader.zp_row_reader_read_row_group_projected(handle, 0, &.{3}, 1));
+    try expectOk(c_row_reader.zp_row_reader_next(handle));
+    const fees = c_row_reader.zp_row_reader_get_value(handle, 0);
+    try std.testing.expectEqual(2, c_row_reader.zp_value_get_list_len(fees));
+    try std.testing.expectEqual(7, c_row_reader.zp_value_get_int64(c_row_reader.zp_value_get_list_element(fees, 0)));
+    try std.testing.expectEqual(1, c_row_reader.zp_value_is_null(c_row_reader.zp_value_get_list_element(fees, 1)));
+
+    // `next_all` finishes the loaded row group, then reads every one.
+    try expectOk(c_row_reader.zp_row_reader_set_checksum_validation(handle, 1, 0));
+    var rows: usize = 0;
+    while (c_row_reader.zp_row_reader_next_all(handle) == c_err.ZP_OK) rows += 1;
+    try std.testing.expectEqual(1 + 4, rows);
 }

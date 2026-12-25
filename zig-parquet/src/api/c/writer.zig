@@ -132,7 +132,7 @@ pub export fn zp_writer_get_buffer(
     len_out: ?*usize,
 ) callconv(.c) c_int {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return arrow_write.getBuffer(handle, data_out, len_out, "get_buffer only available for memory writers");
+    return arrow_write.getBuffer(handle, data_out, len_out);
 }
 
 /// Get the most recent error code for this handle.

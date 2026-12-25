@@ -146,7 +146,7 @@ export fn zp_reader_read_row_group(
     schema_out: ?*ArrowSchema,
 ) i32 {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return arrow_read.readRowGroup(handle, rg_index, col_indices, num_cols, arrays_out, schema_out, "num_cols must be positive when col_indices is provided");
+    return arrow_read.readRowGroup(handle, rg_index, col_indices, num_cols, arrays_out, schema_out);
 }
 
 export fn zp_reader_error_code(handle_ptr: ?*anyopaque) i32 {
@@ -343,7 +343,7 @@ export fn zp_writer_get_buffer(
     len_out: ?*usize,
 ) i32 {
     const handle = castHandle(WriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return arrow_write.getBuffer(handle, data_out, len_out, "get_buffer not available for callback writers");
+    return arrow_write.getBuffer(handle, data_out, len_out);
 }
 
 export fn zp_writer_error_code(handle_ptr: ?*anyopaque) i32 {
@@ -793,8 +793,7 @@ export fn zp_row_writer_append_double(handle_ptr: ?*anyopaque, col_index: i32, v
 
 export fn zp_row_writer_append_bytes(handle_ptr: ?*anyopaque, col_index: i32, data: ?[*]const u8, len: usize) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const ptr = data orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "appendNestedBytes", col_index, .{ptr[0..len]});
+    return row_write.columnBytes(handle, "appendNestedBytes", col_index, data, len);
 }
 
 export fn zp_row_writer_begin_struct(handle_ptr: ?*anyopaque, col_index: i32) i32 {
@@ -804,45 +803,37 @@ export fn zp_row_writer_begin_struct(handle_ptr: ?*anyopaque, col_index: i32) i3
 
 export fn zp_row_writer_set_field_null(handle_ptr: ?*anyopaque, col_index: i32, field_index: i32) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, @as(Value, .null_val) });
+    return row_write.setField(handle, col_index, field_index, .null_val);
 }
 
 export fn zp_row_writer_set_field_int32(handle_ptr: ?*anyopaque, col_index: i32, field_index: i32, value: i32) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .int32_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .int32_val = value });
 }
 
 export fn zp_row_writer_set_field_int64(handle_ptr: ?*anyopaque, col_index: i32, field_index: i32, value: i64) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .int64_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .int64_val = value });
 }
 
 export fn zp_row_writer_set_field_float(handle_ptr: ?*anyopaque, col_index: i32, field_index: i32, value: f32) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .float_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .float_val = value });
 }
 
 export fn zp_row_writer_set_field_double(handle_ptr: ?*anyopaque, col_index: i32, field_index: i32, value: f64) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .double_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .double_val = value });
 }
 
 export fn zp_row_writer_set_field_bool(handle_ptr: ?*anyopaque, col_index: i32, field_index: i32, value: i32) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .bool_val = value != 0 } });
+    return row_write.setField(handle, col_index, field_index, .{ .bool_val = value != 0 });
 }
 
 export fn zp_row_writer_set_field_bytes(handle_ptr: ?*anyopaque, col_index: i32, field_index: i32, data: ?[*]const u8, len: usize) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const ptr = data orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructFieldBytes", col_index, .{ fi, ptr[0..len] });
+    return row_write.setFieldBytes(handle, col_index, field_index, data, len);
 }
 
 export fn zp_row_writer_end_struct(handle_ptr: ?*anyopaque, col_index: i32) i32 {
@@ -907,14 +898,12 @@ export fn zp_row_writer_set_double(handle_ptr: ?*anyopaque, col_index: i32, valu
 
 export fn zp_row_writer_set_bytes(handle_ptr: ?*anyopaque, col_index: i32, data: ?[*]const u8, len: usize) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const ptr = data orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setBytes", col_index, .{ptr[0..len]});
+    return row_write.columnBytes(handle, "setBytes", col_index, data, len);
 }
 
 export fn zp_row_writer_add_row(handle_ptr: ?*anyopaque) i32 {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.addRow() catch |e| return err.mapError(e);
-    return ZP_OK;
+    return row_write.addRow(handle);
 }
 
 export fn zp_row_writer_flush(handle_ptr: ?*anyopaque) i32 {

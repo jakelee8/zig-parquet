@@ -38,14 +38,14 @@ pub fn rowGroupIndex(ctx: *ErrorContext, metadata: *const FileMetaData, rg_index
 }
 
 pub fn numRowGroups(ctx: *ErrorContext, metadata: *const FileMetaData, count_out: ?*c_int) c_int {
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = count_out orelse return ctx.failNull();
     out.* = safe.castTo(c_int, metadata.row_groups.len) catch
         return ctx.fail(err.ZP_ERROR_INVALID_DATA, "row group count too large");
     return ZP_OK;
 }
 
 pub fn numRows(ctx: *ErrorContext, metadata: *const FileMetaData, count_out: ?*i64) c_int {
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = count_out orelse return ctx.failNull();
     var total: i64 = 0;
     for (metadata.row_groups) |rg| {
         total = std.math.add(i64, total, rg.num_rows) catch
@@ -56,7 +56,7 @@ pub fn numRows(ctx: *ErrorContext, metadata: *const FileMetaData, count_out: ?*i
 }
 
 pub fn rowGroupNumRows(ctx: *ErrorContext, metadata: *const FileMetaData, rg_index: c_int, count_out: ?*i64) c_int {
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = count_out orelse return ctx.failNull();
     const idx = rowGroupIndex(ctx, metadata, rg_index) orelse return ctx.code;
     out.* = metadata.row_groups[idx].num_rows;
     return ZP_OK;
@@ -65,7 +65,7 @@ pub fn rowGroupNumRows(ctx: *ErrorContext, metadata: *const FileMetaData, rg_ind
 /// The number of leaf (physical) columns: those of the first row group, or, in a file without
 /// row groups, the schema elements after the root that have no children.
 pub fn leafColumnCount(ctx: *ErrorContext, metadata: *const FileMetaData, count_out: ?*c_int) c_int {
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = count_out orelse return ctx.failNull();
     if (metadata.row_groups.len > 0) {
         out.* = safe.castTo(c_int, metadata.row_groups[0].columns.len) catch
             return ctx.fail(err.ZP_ERROR_INVALID_DATA, "column count too large");
@@ -100,7 +100,7 @@ pub fn hasStatistics(metadata: *const FileMetaData, col_index: c_int, rg_index: 
 }
 
 pub fn nullCount(ctx: *ErrorContext, metadata: *const FileMetaData, col_index: c_int, rg_index: c_int, count_out: ?*i64) c_int {
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = count_out orelse return ctx.failNull();
     const stats = statistics(metadata, col_index, rg_index) orelse
         return ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, "no statistics available");
     out.* = stats.null_count orelse return ctx.fail(err.ZP_ERROR_INVALID_DATA, "null count not available");
@@ -108,7 +108,7 @@ pub fn nullCount(ctx: *ErrorContext, metadata: *const FileMetaData, col_index: c
 }
 
 pub fn distinctCount(ctx: *ErrorContext, metadata: *const FileMetaData, col_index: c_int, rg_index: c_int, count_out: ?*i64) c_int {
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = count_out orelse return ctx.failNull();
     const stats = statistics(metadata, col_index, rg_index) orelse
         return ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, "no statistics available");
     out.* = stats.distinct_count orelse return ctx.fail(err.ZP_ERROR_INVALID_DATA, "distinct count not available");
@@ -127,8 +127,8 @@ pub fn boundValue(
     data_out: ?*[*]const u8,
     len_out: anytype,
 ) c_int {
-    const d_out = data_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const d_out = data_out orelse return ctx.failNull();
+    const l_out = len_out orelse return ctx.failNull();
     const stats = statistics(metadata, col_index, rg_index) orelse
         return ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, "no statistics available");
     const value = switch (bound) {
@@ -146,7 +146,7 @@ pub fn boundValue(
 // ============================================================================
 
 pub fn kvCount(ctx: *ErrorContext, metadata: *const FileMetaData, count_out: ?*c_int) c_int {
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = count_out orelse return ctx.failNull();
     const kvs = metadata.key_value_metadata orelse {
         out.* = 0;
         return ZP_OK;
@@ -182,8 +182,8 @@ fn requireKvEntry(ctx: *ErrorContext, metadata: *const FileMetaData, index: c_in
 }
 
 pub fn kvKey(ctx: *ErrorContext, metadata: *const FileMetaData, index: c_int, key_out: ?*[*]const u8, len_out: ?*usize) c_int {
-    const k_out = key_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const k_out = key_out orelse return ctx.failNull();
+    const l_out = len_out orelse return ctx.failNull();
     const kv = requireKvEntry(ctx, metadata, index) orelse return ctx.code;
     k_out.* = kv.key.ptr;
     l_out.* = kv.key.len;
@@ -192,8 +192,8 @@ pub fn kvKey(ctx: *ErrorContext, metadata: *const FileMetaData, index: c_int, ke
 
 /// An entry without a value has an empty one.
 pub fn kvValue(ctx: *ErrorContext, metadata: *const FileMetaData, index: c_int, val_out: ?*[*]const u8, len_out: ?*usize) c_int {
-    const v_out = val_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const v_out = val_out orelse return ctx.failNull();
+    const l_out = len_out orelse return ctx.failNull();
     const kv = requireKvEntry(ctx, metadata, index) orelse return ctx.code;
     const value = kv.value orelse "";
     v_out.* = value.ptr;

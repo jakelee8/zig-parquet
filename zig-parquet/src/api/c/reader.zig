@@ -142,7 +142,7 @@ pub export fn zp_reader_read_row_group(
     schema_out: ?*ArrowSchema,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return arrow_read.readRowGroup(handle, rg_index, col_indices, num_cols, arrays_out, schema_out, "num_cols must be positive when col_indices is provided");
+    return arrow_read.readRowGroup(handle, rg_index, col_indices, num_cols, arrays_out, schema_out);
 }
 
 /// Get the most recent error code for this handle.
