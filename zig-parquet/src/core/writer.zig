@@ -779,7 +779,8 @@ pub const Writer = struct {
         return idx + 1;
     }
 
-    fn makePrimitiveElement(
+    /// The schema element of a leaf, with the converted type of its logical type.
+    pub fn makePrimitiveElement(
         name: []const u8,
         type_: format.PhysicalType,
         type_length: ?i32,
@@ -994,6 +995,13 @@ fn convertedTypeOf(lt: format.LogicalType) ?i32 {
         .json => format.ConvertedType.JSON,
         .bson => format.ConvertedType.BSON,
         .enum_ => format.ConvertedType.ENUM,
+        .int => |int| switch (int.bit_width) {
+            8 => if (int.is_signed) format.ConvertedType.INT_8 else format.ConvertedType.UINT_8,
+            16 => if (int.is_signed) format.ConvertedType.INT_16 else format.ConvertedType.UINT_16,
+            32 => if (int.is_signed) format.ConvertedType.INT_32 else format.ConvertedType.UINT_32,
+            64 => if (int.is_signed) format.ConvertedType.INT_64 else format.ConvertedType.UINT_64,
+            else => null,
+        },
         else => null,
     };
 }

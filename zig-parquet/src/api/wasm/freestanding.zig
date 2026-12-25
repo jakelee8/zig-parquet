@@ -955,12 +955,12 @@ export fn zp_reader_stream_init_with_options(reader_handle_id: i32, options: ?*c
     defer parsed.deinit(reader.allocator);
 
     const slot = allocHandleSlot();
-    if (slot < 0) return slot;
+    if (slot < 0) return -reader.err_ctx.fail(-slot, "too many open handles");
 
-    var batches = arrow_read.initBatches(reader, &parsed, null) orelse return -reader.err_ctx.code;
-    const sh = backing_allocator.create(StreamHandle) catch {
-        batches.deinit();
-        return -err.ZP_ERROR_OUT_OF_MEMORY;
+    const sh = backing_allocator.create(StreamHandle) catch |e| return -reader.err_ctx.failWith(e);
+    const batches = arrow_read.initBatches(reader, &parsed, null) orelse {
+        backing_allocator.destroy(sh);
+        return -reader.err_ctx.code;
     };
     sh.* = .{ .reader = reader, .batches = batches };
     reader.streamOpened();
@@ -972,7 +972,7 @@ export fn zp_reader_stream_init_with_options(reader_handle_id: i32, options: ?*c
 /// The schema of the stream's batches: a struct whose children are the selected columns.
 export fn zp_reader_stream_get_schema(stream_handle_id: i32, schema_out: ?*ArrowSchema) i32 {
     const sh = getHandle(.stream, stream_handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = schema_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = schema_out orelse return sh.reader.err_ctx.failNull();
     return arrow_read.batchSchema(sh.reader, &sh.batches, out);
 }
 
@@ -980,9 +980,9 @@ export fn zp_reader_stream_get_schema(stream_handle_id: i32, schema_out: ?*Arrow
 /// outputs must be released by the caller.
 export fn zp_reader_stream_get_next(stream_handle_id: i32, array_out: ?*ArrowArray, schema_out: ?*ArrowSchema) i32 {
     const sh = getHandle(.stream, stream_handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const a_out = array_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const s_out = schema_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     const handle = sh.reader;
+    const a_out = array_out orelse return handle.err_ctx.failNull();
+    const s_out = schema_out orelse return handle.err_ctx.failNull();
 
     const batch = arrow_read.nextBatch(handle, &sh.batches) catch return handle.err_ctx.code;
     var result = batch orelse return err.ZP_ROW_END;

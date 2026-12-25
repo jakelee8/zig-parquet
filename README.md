@@ -60,7 +60,13 @@ const parquet = b.dependency("parquet", .{
     .optimize = optimize,
 });
 exe.root_module.addImport("parquet", parquet.module("parquet"));
-exe.linkLibrary(parquet.artifact("parquet"));
+```
+
+For C, build the static library and link it with your compiler. The header is `zig-parquet/src/api/c/libparquet.h`:
+
+```bash
+cd zig-parquet && zig build -Doptimize=ReleaseSafe
+cc -Isrc/api/c your_program.c zig-out/lib/libparquet.a -o your_program
 ```
 
 ## Quick Start
@@ -481,10 +487,10 @@ Pure Zig, all five compression codecs, no C compiler required. Measured with `Re
 
 | Target | Size |
 |--------|------|
-| Static library (macOS arm64) | 1,467 KB |
-| WASM (brotli-compressed) | 203 KB |
+| Static library (macOS arm64) | 1,468 KB |
+| WASM (brotli-compressed) | 204 KB |
 
-The 1,467 KB figure includes all five Zig codecs and the compiler runtime. Per-codec cost on top of a 1,153 KB codec-less baseline ranges from 4 KB for lz4 to 195 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown and the commands that give these sizes.
+The 1,468 KB figure includes all five Zig codecs and the compiler runtime. Per-codec cost on top of a 1,154 KB codec-less baseline ranges from 4 KB for lz4 to 195 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown and the commands that give these sizes.
 
 ## Spec Coverage
 
@@ -569,13 +575,7 @@ zig build -Dwasm_freestanding -Doptimize=ReleaseSmall
 # Output: zig-out/bin/parquet_freestanding.wasm
 ```
 
-Run with a WASI runtime:
-
-```bash
-wasmtime --dir=. zig-out/bin/parquet_wasi.wasm
-```
-
-See `examples/wasm_demo/` and `examples/wasm_freestanding/` for usage examples.
+Both modules are libraries without an entry point; a host calls their exports. See `examples/wasm_demo/` and `examples/wasm_freestanding/` for usage examples.
 
 ## CLI Tool
 

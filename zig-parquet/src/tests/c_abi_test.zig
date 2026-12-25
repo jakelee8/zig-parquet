@@ -1689,6 +1689,14 @@ test "C ABI: each refused call of the row writer records its own message" {
     try expectRowWriterError(handle, c_row_writer.zp_row_writer_set_bytes(handle, 0, null, 1), invalid_argument, "null pointer argument");
     try expectRowWriterError(handle, c_row_writer.zp_row_writer_set_field_int32(handle, 0, -1, 1), invalid_argument, "invalid field index");
     try expectRowWriterError(handle, c_row_writer.zp_row_writer_end_struct(handle, 0), invalid_state, "endStruct failed: InvalidState");
+    try std.testing.expectEqual(null, c_row_writer.zp_schema_list(handle, null));
+    try expectRowWriterError(handle, invalid_argument, invalid_argument, "null pointer argument");
+    try std.testing.expectEqual(null, c_row_writer.zp_schema_primitive(handle, 999));
+    try expectRowWriterError(handle, invalid_argument, invalid_argument, "unknown column type");
+    try std.testing.expectEqual(null, c_row_writer.zp_schema_decimal(handle, 99, 0));
+    try expectRowWriterError(handle, invalid_argument, invalid_argument, "decimal precision must be 1-38");
+    try std.testing.expectEqual(null, c_row_writer.zp_schema_struct(handle, &.{"a"}, &.{int}, 0));
+    try expectRowWriterError(handle, invalid_argument, invalid_argument, "a struct needs at least one field");
     try expectRowWriterError(handle, c_row_writer.zp_row_writer_add_column(handle, null, c_err.ZP_TYPE_INT32), invalid_argument, "null pointer argument");
     try expectOk(c_row_writer.zp_row_writer_begin_list(handle, 0));
     try expectRowWriterError(handle, c_row_writer.zp_row_writer_add_row(handle), invalid_state, "addRow failed: InvalidState");

@@ -927,7 +927,9 @@ int zp_row_writer_add_column_geography(zp_row_writer_t handle,
                                        const char* crs, int crs_len,
                                        int algorithm);
 
-/* ---- Schema builder for nested types ---- */
+/* ---- Schema builder for nested types ----
+ * Each function returns NULL when it refuses its input, and
+ * zp_row_writer_error_message() says why. */
 
 /** Create a schema node for a primitive type. */
 const void* zp_schema_primitive(zp_row_writer_t handle, int zp_type);

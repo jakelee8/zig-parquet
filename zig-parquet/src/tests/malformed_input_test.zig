@@ -656,10 +656,52 @@ fn int96Chunk(allocator: std.mem.Allocator, codec: format.CompressionCodec) !voi
     try testing.expectEqual(3, leaf.buffers.length);
 }
 
+fn loadDictionary(allocator: std.mem.Allocator, page: []const u8, codec: format.CompressionCodec) !void {
+    var set = parquet_reader.DictionarySet.init(allocator);
+    defer set.deinit();
+    try set.initFromPage(page, 1, .byte_array, null, codec, 5);
+}
+
+fn decodeIntegers(allocator: std.mem.Allocator, page: []const u8, codec: format.CompressionCodec) !void {
+    var path = [_][]const u8{"i"};
+    var meta = chunkMeta(.int32, 2, page.len, &path);
+    meta.codec = codec;
+    const info: format.ColumnInfo = .{ .element = .{ .name = "i", .type_ = .int32 }, .max_def_level = 0, .max_rep_level = 0, .column_index = 0 };
+    var leaf = try leaf_decoder.decodeLeaf(allocator, page, meta, info, .{});
+    defer leaf.deinit(allocator);
+    try testing.expectEqual(2, leaf.buffers.length);
+}
+
 test "a failed allocation in a codec is OutOfMemory for the writer and the reader" {
     for ([_]format.CompressionCodec{ .snappy, .lz4_raw }) |codec| {
         if (!compress.isSupported(codec)) continue;
         try testing.checkAllAllocationFailures(testing.allocator, int96Chunk, .{codec});
+
+        // A dictionary page of one string, and a V2 page of two integers.
+        const strings = try compress.compress(testing.allocator, "\x01\x00\x00\x00a", codec);
+        defer testing.allocator.free(strings);
+        try testing.checkAllAllocationFailures(testing.allocator, loadDictionary, .{ strings, codec });
+        const integers = try compress.compress(testing.allocator, "\x01\x00\x00\x00\x02\x00\x00\x00", codec);
+        defer testing.allocator.free(integers);
+        var header = thrift.CompactWriter.init(testing.allocator);
+        defer header.deinit();
+        try (format.PageHeader{
+            .type_ = .data_page_v2,
+            .uncompressed_page_size = 8,
+            .compressed_page_size = @intCast(integers.len),
+            .data_page_header_v2 = .{
+                .num_values = 2,
+                .num_nulls = 0,
+                .num_rows = 2,
+                .encoding = .plain,
+                .definition_levels_byte_length = 0,
+                .repetition_levels_byte_length = 0,
+                .is_compressed = true,
+            },
+        }).serialize(&header);
+        const page = try std.mem.concat(testing.allocator, u8, &.{ header.getWritten(), integers });
+        defer testing.allocator.free(page);
+        try testing.checkAllAllocationFailures(testing.allocator, decodeIntegers, .{ page, codec });
     }
 }
 

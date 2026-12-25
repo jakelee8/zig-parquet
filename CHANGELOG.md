@@ -104,8 +104,9 @@ All notable changes to this project will be documented in this file.
 - A dictionary page shorter than its value count returns `error.EndOfData`; it returned `error.OutOfMemory`.
 - `zp_row_reader_open_file` leaked an allocation when the file could not be opened.
 - `libparquet.a` links with gcc and clang. It is position-independent and holds the compiler runtime; the link failed with undefined references such as `__zig_probe_stack`, or because the executable is a PIE.
-- The nested value calls of the C row writer, every row call of the WASM row writers, and null pointer arguments left the message of an earlier error in `error_message`. Each records its own. The messages of the C, WASI and freestanding APIs are the same.
-- The leaves of flat list and struct columns carry the converted type of their logical type, and decimal leaves of lists, structs and maps the precision and scale. Readers that know only converted types saw plain integers and bytes.
+- The nested value calls and `zp_schema_*` functions of the C row writer, every row call of the WASM row writers, the freestanding stream calls and null pointer arguments left the message of an earlier error in `error_message`. Each records its own, with the same text in the C, WASI and freestanding APIs. A WASM stream reports a failed allocation before an index out of range, as in C.
+- `DynamicWriter`, and with it the C and WASM row writers, writes the converted type of the logical type of each flat column; it wrote only the logical type. So do the leaves of flat list and struct columns of the typed `Writer`, and decimal leaves of its lists, structs and maps carry precision and scale. Both writers write the converted types of integers. Readers that know only converted types saw plain integers and bytes.
+- The README told Zig projects to link the static library in addition to the module, which failed in release builds with the C codecs. The module is enough.
 - A failed allocation in a codec returns `error.OutOfMemory` from every read and from the INT96 write; it was `error.DecompressionError` or `error.CompressionError`.
 - The row reads return `error.IntegerOverflow` for a column chunk with a negative offset or size, as the Arrow reads do; they returned `error.InputOutput`.
 - A DELTA_BYTE_ARRAY page whose values exceed the limit is refused before any value is allocated.

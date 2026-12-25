@@ -2,7 +2,6 @@
 //!
 //! Run tests with: zig build test
 
-
 // Import all test modules to run their tests
 test {
     _ = @import("reader_test.zig");

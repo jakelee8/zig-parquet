@@ -161,3 +161,35 @@ test "leaves of list, struct and map columns have the converted type of their lo
     }
     try std.testing.expectEqual(wants.len, leaf);
 }
+
+test "a DynamicWriter gives a flat column the converted type of its logical type" {
+    const Converted = parquet.format.ConvertedType;
+    const TypeInfo = parquet.TypeInfo;
+    const cases = [_]struct { info: TypeInfo, converted: ?i32, precision: ?i32 = null, scale: ?i32 = null }{
+        .{ .info = .string, .converted = Converted.UTF8 },
+        .{ .info = .date, .converted = Converted.DATE },
+        .{ .info = .timestamp_micros, .converted = Converted.TIMESTAMP_MICROS },
+        .{ .info = .timestamp_nanos, .converted = null },
+        .{ .info = .int8, .converted = Converted.INT_8 },
+        .{ .info = .uint64, .converted = Converted.UINT_64 },
+        .{ .info = .interval, .converted = Converted.INTERVAL },
+        .{ .info = .uuid, .converted = null },
+        .{ .info = TypeInfo.forDecimal(9, 2), .converted = Converted.DECIMAL, .precision = 9, .scale = 2 },
+    };
+    var writer = try parquet.createBufferDynamic(std.testing.allocator);
+    defer writer.deinit();
+    var name: [2]u8 = "c0".*;
+    for (cases, 0..) |case, i| {
+        name[1] = '0' + @as(u8, @intCast(i));
+        try writer.addColumn(&name, case.info, .{});
+    }
+    try writer.begin();
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+    for (file.reader.getSchema()[1..], cases) |element, case| {
+        errdefer std.debug.print("column {s}\n", .{element.name});
+        try std.testing.expectEqual(case.converted, element.converted_type);
+        try std.testing.expectEqual(case.precision, element.precision);
+        try std.testing.expectEqual(case.scale, element.scale);
+    }
+}
