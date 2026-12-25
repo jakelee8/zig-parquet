@@ -1876,3 +1876,11 @@ test "C ABI: strict checksum validation refuses pages without a checksum in both
         try std.testing.expectEqual(case.want, c_row_reader.zp_row_reader_read_row_group(rows, 0));
     }
 }
+
+test "C ABI: an INTERVAL schema node carries its type" {
+    var handle: ?*anyopaque = null;
+    try expectOk(c_row_writer.zp_row_writer_open_memory(&handle));
+    defer c_row_writer.zp_row_writer_free(handle);
+    const node: *const parquet.SchemaNode = @ptrCast(@alignCast(c_row_writer.zp_schema_primitive(handle, c_err.ZP_TYPE_INTERVAL).?));
+    try std.testing.expectEqualDeep(parquet.SchemaNode.interval(), node.*);
+}

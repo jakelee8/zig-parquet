@@ -42,7 +42,7 @@ fn expectExit(command: []const []const u8, code: u8) ![]u8 {
     return result.stdout;
 }
 
-test "pq prints no control characters from file text" {
+test "pqi prints no control characters from file text" {
     const allocator = testing.allocator;
     var writer = try parquet.createBufferDynamic(allocator);
     defer writer.deinit();
@@ -118,7 +118,7 @@ test "ColumnReads stays below the reader's value limit" {
     try testing.expectEqual(7, columns);
 }
 
-test "pq head and cat print rows across row groups, and cat has a value limit" {
+test "pqi head and cat print rows across row groups, and cat has a value limit" {
     const allocator = testing.allocator;
     const bytes = try wideFile();
     defer allocator.free(bytes);
@@ -156,7 +156,7 @@ test "pq head and cat print rows across row groups, and cat has a value limit" {
     }
 }
 
-test "pq cat --json escapes map keys that are not strings" {
+test "pqi cat --json escapes map keys that are not strings" {
     const allocator = testing.allocator;
     var writer = try parquet.createBufferDynamic(allocator);
     defer writer.deinit();
@@ -183,7 +183,7 @@ test "pq cat --json escapes map keys that are not strings" {
     try testing.expectEqualStrings("{\"m\":{\"\\\"inf\\\"\":7}}\n", out);
 }
 
-test "pq commands do not crash on malformed footers" {
+test "pqi commands do not crash on malformed footers" {
     const allocator = testing.allocator;
     const format = parquet.format;
 
@@ -247,7 +247,7 @@ test "pq commands do not crash on malformed footers" {
     }
 }
 
-test "pq prints unsigned min and max values as unsigned" {
+test "pqi prints unsigned min and max values as unsigned" {
     const allocator = testing.allocator;
     var writer = try parquet.createBufferDynamic(allocator);
     defer writer.deinit();
@@ -328,7 +328,7 @@ fn nestedFile() ![]u8 {
     return writer.toOwnedSlice();
 }
 
-test "pq names the leaf columns of a nested file by their dotted paths" {
+test "pqi names the leaf columns of a nested file by their dotted paths" {
     const allocator = testing.allocator;
     const bytes = try nestedFile();
     defer allocator.free(bytes);
@@ -387,7 +387,7 @@ test "pqi column selects a leaf by its dotted path or by a name that only one ha
     try expectFails(&.{ "column", dotted, "[2]" }, "Column '[2]' not found");
 }
 
-test "pq cat and head print unsigned and nested values" {
+test "pqi cat and head print unsigned and nested values" {
     const allocator = testing.allocator;
     const bytes = try nestedFile();
     defer allocator.free(bytes);
@@ -412,7 +412,7 @@ fn withFooter(file: []const u8, metadata: *const parquet.format.FileMetaData) ![
     return std.mem.concat(testing.allocator, u8, &.{ file[0 .. file.len - 8 - old_len], footer_only[4..] });
 }
 
-test "pq takes the rows from the row groups, and validate checks the footer's total" {
+test "pqi takes the rows from the row groups, and validate checks the footer's total" {
     const allocator = testing.allocator;
     const bytes = try wideFile();
     defer allocator.free(bytes);
@@ -436,7 +436,7 @@ test "pq takes the rows from the row groups, and validate checks the footer's to
     }
 }
 
-test "pq does not read a file with column chunks and no columns as empty" {
+test "pqi does not read a file with column chunks and no columns as empty" {
     const allocator = testing.allocator;
     var schema = [_]parquet.format.SchemaElement{.{ .name = "root", .num_children = 0 }};
     var path_in_schema = [_][]const u8{"a"};
@@ -590,7 +590,7 @@ test "pqi shows its usage, and rejects a command line that it cannot run" {
     try expectFails(&.{ "schema", "nonexistent.parquet" }, "Error: Cannot open file 'nonexistent.parquet'");
 }
 
-test "pq schema, stats and head describe a file of the primitive types" {
+test "pqi schema, stats and head describe a file of the primitive types" {
     try expectPrints(&.{ "schema", test_file_basic }, 0, &.{
         "(8 columns)",      "bool_col: BOOLEAN",  "int32_col: INT32",       "int64_col: INT64",
         "float_col: FLOAT", "double_col: DOUBLE", "string_col: BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY",
@@ -603,7 +603,7 @@ test "pq schema, stats and head describe a file of the primitive types" {
     try expectPrints(&.{ "head", test_file_basic }, 0, &.{ "| bool_col ", "|---", "| true ", "| false ", "| null " });
 }
 
-test "pq cat --json prints one object per row" {
+test "pqi cat --json prints one object per row" {
     const allocator = testing.allocator;
     const out = try expectExit(&.{ "cat", test_file_basic, "--json" }, 0);
     defer allocator.free(out);

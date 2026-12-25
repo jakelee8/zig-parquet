@@ -81,7 +81,6 @@ test {
     _ = row_group;
     _ = batch_reader;
     _ = write;
-    _ = @import("arrow_batch/annotation.zig");
     _ = @import("arrow_batch/fits.zig");
     _ = @import("arrow_batch/write_values.zig");
     _ = @import("arrow_batch/tests.zig");

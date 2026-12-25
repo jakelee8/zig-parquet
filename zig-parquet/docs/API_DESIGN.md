@@ -134,7 +134,7 @@ The codebase has three reader/writer API levels:
 |-----|-------------|---------------|----------|
 | **Column-level** (Reader/Writer) | Column | Comptime (`[]const T`) | Full control, typed Zig usage |
 | **Row-level** (RowReader/RowWriter) | Row | Comptime (struct `T`) | Ergonomic Zig usage |
-| **Dynamic** (DynamicReader) | Row | Runtime (`Value`) | Schema-agnostic tools (`pq`) |
+| **Dynamic** (DynamicReader) | Row | Runtime (`Value`) | Schema-agnostic tools (`pqi`) |
 
 The C ABI needs a fourth level that doesn't exist yet: **columnar with runtime type dispatch and Arrow conversion.** Here's why:
 
@@ -183,7 +183,7 @@ This batch API is also useful for the Zig API — Zig users who want Arrow inter
 
 ### Consumer Validation
 
-**`pq` CLI** — File-oriented by nature. Owns command-line parsing, path handling, file opening, stdout formatting. Uses the library for Parquet semantics only. The redesign fits cleanly: `pq` continues to open files and pass them to convenience constructors. No changes needed to `pq`'s usage patterns.
+**`pqi` CLI** — File-oriented by nature. Owns command-line parsing, path handling, file opening, stdout formatting. Uses the library for Parquet semantics only. The redesign fits cleanly: `pqi` continues to open files and pass them to convenience constructors. No changes needed to `pqi`'s usage patterns.
 
 **Examples** — Already exercise file-based, buffer-based, and WASM usage. The redesign preserves all existing patterns. The WASM demo (`examples/wasm_demo/`) is a practical validation of the transport-neutral principle — it uses only buffer-backed entry points.
 
@@ -696,7 +696,7 @@ File/buffer constructors become thin wrappers over transport-neutral constructor
 
 Key constraint: The `SourceBackend` union currently stores owned `FileReader`/`BufferReader` inline to avoid separate heap allocation. The refactored constructors must preserve this — they should build the backend, store it in the union, then derive the `SeekableReader` from the stored backend. The existing `getSourceFromBackend()` pattern (recompute on each call to avoid dangling pointers after struct moves) remains correct.
 
-Verification: all existing tests pass without modification (behavior is identical, only constructor routing changed). Examples build. `pq` builds.
+Verification: all existing tests pass without modification (behavior is identical, only constructor routing changed). Examples build. `pqi` builds.
 
 **2B: Add callback transport adapters**
 
@@ -715,7 +715,7 @@ Two work items that can run in parallel. Both depend on Stage 2.
 
 **3A: Module reorganization**
 
-Source files organized into `core/`, `io/`, `api/` directories. Purely structural — no functional changes. Every step must leave all tests, examples, and `pq` building.
+Source files organized into `core/`, `io/`, `api/` directories. Purely structural — no functional changes. Every step must leave all tests, examples, and `pqi` building.
 
 Actions, in order:
 
@@ -733,7 +733,7 @@ Actions, in order:
 
 Key constraint: build and run the full test suite after every step. If a step breaks something, fix it before moving to the next file. Do not batch moves.
 
-Verification: full test suite, `pq`, and all examples pass after each step. No file in `core/` imports from `io/` or `api/`. No file in `io/` imports from `api/`.
+Verification: full test suite, `pqi`, and all examples pass after each step. No file in `core/` imports from `io/` or `api/`. No file in `io/` imports from `api/`.
 
 **3B: Parquet ↔ Arrow batch API**
 
@@ -840,7 +840,7 @@ Stage 5: [5A: WASI wrapper] [5B: Freestanding ←── needs 1B]
 
 ### Cross-Phase Constraints
 
-- `pq` remains a thin file-oriented consumer of the public Zig API.
+- `pqi` remains a thin file-oriented consumer of the public Zig API.
 - Examples remain teachable — not forced to callback-level abstractions.
 - Hardening behavior does not diverge by transport.
 - New abstractions reduce duplicated logic rather than introducing parallel code paths.
@@ -851,7 +851,7 @@ Stage 5: [5A: WASI wrapper] [5B: Freestanding ←── needs 1B]
 Run after each phase:
 
 - Library unit tests (`zig build test`)
-- `pq` build and basic command coverage (`pq schema`, `pq head`, `pq cat` on a known file)
+- `pqi` build and basic command coverage (`pqi schema`, `pqi head`, `pqi cat` on a known file)
 - `examples/basic/` buildability
 - `examples/wasm_demo/` buildability
 

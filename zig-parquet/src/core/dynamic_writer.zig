@@ -79,6 +79,9 @@ pub const TypeInfo = struct {
     physical: ColumnType,
     logical: ?format.LogicalType,
     type_length: ?i32,
+    /// A converted type that no logical type says, which is INTERVAL. `logical` stands
+    /// before it.
+    converted_type: ?i32 = null,
     required: bool = false,
 
     pub const bool_ = TypeInfo{ .physical = .bool_, .logical = null, .type_length = null };
@@ -94,7 +97,7 @@ pub const TypeInfo = struct {
     pub const enum_ = TypeInfo{ .physical = .bytes, .logical = .enum_, .type_length = null };
     pub const bson = TypeInfo{ .physical = .bytes, .logical = .bson, .type_length = null };
     pub const float16 = TypeInfo{ .physical = .fixed_bytes, .logical = .float16, .type_length = 2 };
-    pub const interval = TypeInfo{ .physical = .fixed_bytes, .logical = null, .type_length = 12 };
+    pub const interval = TypeInfo{ .physical = .fixed_bytes, .logical = null, .type_length = 12, .converted_type = format.ConvertedType.INTERVAL };
     pub const geometry = TypeInfo{ .physical = .bytes, .logical = .{ .geometry = .{} }, .type_length = null };
     pub const geography = TypeInfo{ .physical = .bytes, .logical = .{ .geography = .{} }, .type_length = null };
 
@@ -157,6 +160,7 @@ const PendingColumn = struct {
     col_type: ColumnType,
     logical_type: ?format.LogicalType = null,
     type_length: ?i32 = null,
+    converted_type: ?i32 = null,
     required: bool = false,
     props: ColumnProperties = .{},
     schema_node: ?*const SchemaNode = null,
@@ -383,6 +387,7 @@ pub const DynamicWriter = struct {
             .col_type = info.physical,
             .logical_type = logical,
             .type_length = info.type_length,
+            .converted_type = info.converted_type,
             .required = info.required,
             .props = opts,
         });
@@ -1210,11 +1215,8 @@ pub const DynamicWriter = struct {
                     column.type_length,
                     if (column.required) .required else .optional,
                     column.logical_type,
+                    column.converted_type,
                 );
-                // INTERVAL has a converted type only.
-                if (column.logical_type == null and pt == .fixed_len_byte_array and column.type_length == 12) {
-                    schema[idx].converted_type = format.ConvertedType.INTERVAL;
-                }
                 idx += 1;
             }
         }

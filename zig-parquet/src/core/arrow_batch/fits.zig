@@ -6,7 +6,7 @@ const arrow = @import("../arrow.zig");
 const column_def = @import("../column_def.zig");
 const schema_mod = @import("../schema.zig");
 const import = @import("import.zig");
-const logicalOfConverted = @import("annotation.zig").logicalOfConverted;
+const logicalOfConverted = @import("../annotation.zig").logicalOfConverted;
 
 const ArrowSchema = arrow.ArrowSchema;
 const ColumnDef = column_def.ColumnDef;
@@ -42,7 +42,7 @@ pub fn columnFits(sch: *const ArrowSchema, column: ColumnDef) bool {
         if (!std.mem.eql(u8, fmt, "+m")) return false;
         const entry = sch.children.?[0].children.?; // the key and the value
         const value_type = column.map_value_type orelse return false;
-        return leafFits(entry[0], .{ .physical = column.type_, .logical = column.logical_type }) and
+        return leafFits(entry[0], leaf) and
             leafFits(entry[1], .{ .physical = value_type, .logical = column.map_value_logical_type });
     }
     return leafFits(sch, leaf);
@@ -73,7 +73,7 @@ fn nodeFits(sch: *const ArrowSchema, node: *const SchemaNode) bool {
 pub fn leafTypeOf(node: *const SchemaNode) LeafType {
     return switch (node.*) {
         inline .boolean, .int32, .int64, .float, .double, .byte_array => |leaf, tag| .{ .physical = @field(format.PhysicalType, @tagName(tag)), .logical = leaf.logical },
-        .fixed_len_byte_array => |leaf| .{ .physical = .fixed_len_byte_array, .logical = leaf.logical, .type_length = std.math.cast(i32, leaf.len) },
+        .fixed_len_byte_array => |leaf| .{ .physical = .fixed_len_byte_array, .logical = leaf.logical, .converted = leaf.converted_type, .type_length = std.math.cast(i32, leaf.len) },
         .optional, .list, .map, .struct_ => unreachable,
     };
 }

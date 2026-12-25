@@ -5,7 +5,7 @@ const safe = @import("../safe.zig");
 const format = @import("../format.zig");
 const arrow = @import("../arrow.zig");
 const schema_tree = @import("../schema_tree.zig");
-const annotationOf = @import("annotation.zig").annotationOf;
+const annotationOf = @import("../annotation.zig").annotationOf;
 
 const Allocator = std.mem.Allocator;
 const ArrowSchema = arrow.ArrowSchema;
