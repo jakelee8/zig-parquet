@@ -1,6 +1,6 @@
 //! Options of the Arrow batch streams in the C, WASI and freestanding WASM APIs
 //! (`zp_stream_options` in libparquet.h), and their conversion to `ArrowBatchReader` options;
-//! and the read limits of the row readers of these APIs.
+//! and the page checks and read limits of the readers of these APIs.
 //!
 //! The struct starts with its size in bytes, so that fields can be added later. A caller built
 //! against a newer header passes a larger size; the extra bytes must then be zero, otherwise
@@ -172,6 +172,11 @@ pub fn parse(allocator: Allocator, options: ?*const StreamOptions, message: *[]c
 fn setLimit(limit: *usize, value: i64) error{InvalidArgument}!void {
     if (value < 0) return error.InvalidArgument;
     if (value > 0) limit.* = safe.castTo(usize, value) catch std.math.maxInt(usize);
+}
+
+/// The page checks that a `set_checksum_validation` function asks for.
+pub fn checksumOptions(validate: c_int, strict: c_int) parquet_reader.ChecksumOptions {
+    return .{ .validate_page_checksum = validate != 0, .strict_checksum = strict != 0 };
 }
 
 /// The limits that `zp_row_reader_set_limits` asks for.

@@ -138,7 +138,7 @@ The dictionary encoder (`DictBuilder` in `src/core/column_writer.zig`) uses a ke
 
 `test-files-wild/README.md` lists the wild files that fail, with the error and the reason of each. Every failure is a proper error.
 
-**Note on checksum failures:** The `pq validate` command enables CRC32 page checksum verification by default. Two wild files have intentionally corrupt checksums. The library default is `validate_page_checksum: false`, so library users are unaffected.
+**Note on checksum failures:** The `pqi validate` command enables CRC32 page checksum verification by default. Two wild files have intentionally corrupt checksums. The library default is `validate_page_checksum: false`, so library users are unaffected. `DynamicReaderOptions.checksum` turns the check on for row and column reads, and `zp_reader_set_checksum_validation` and `zp_row_reader_set_checksum_validation` do so in C and WASM. A checksum covers the body of a page, not its header or the footer.
 
 ### Error Types
 

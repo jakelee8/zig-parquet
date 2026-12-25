@@ -56,6 +56,11 @@ pub fn wrapResult(handle: *ReaderHandle, result: *arrow_batch.ReadResult) ?Arrow
     };
 }
 
+pub fn setChecksumValidation(handle: *ReaderHandle, validate: c_int, strict: c_int) c_int {
+    handle.checksum = stream_options.checksumOptions(validate, strict);
+    return ZP_OK;
+}
+
 pub fn readRowGroup(
     handle: *ReaderHandle,
     rg_index: c_int,
@@ -75,7 +80,7 @@ pub fn readRowGroup(
     defer if (columns) |c| handle.allocator.free(c);
     if (col_indices) |ci| columns = columnIndices(handle, ci, num_cols) orelse return handle.err_ctx.code;
 
-    var result = arrow_batch.readColumns(handle.allocator, handle.source, handle.metadata, rg_idx, .{ .columns = columns }) catch |e|
+    var result = arrow_batch.readColumns(handle.allocator, handle.source, handle.metadata, rg_idx, .{ .columns = columns, .checksum = handle.checksum }) catch |e|
         return handle.err_ctx.failIn("reading the row group", e);
 
     a_out.* = wrapResult(handle, &result) orelse return handle.err_ctx.code;
@@ -99,7 +104,9 @@ pub fn parseStreamOptions(handle: *ReaderHandle, options: ?*const stream_options
 
 /// The batch reader of a stream, or null after recording why not.
 pub fn initBatches(handle: *ReaderHandle, parsed: *const stream_options.Parsed, io: ?std.Io) ?arrow_batch.ArrowBatchReader {
-    return arrow_batch.ArrowBatchReader.init(handle.allocator, handle.source, handle.metadata, parsed.batchOptions(io)) catch |e| {
+    var options = parsed.batchOptions(io);
+    options.checksum = handle.checksum;
+    return arrow_batch.ArrowBatchReader.init(handle.allocator, handle.source, handle.metadata, options) catch |e| {
         if (e == error.InvalidArgument) {
             handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "column or row group index out of range");
         } else {

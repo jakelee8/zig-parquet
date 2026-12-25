@@ -67,10 +67,7 @@ pub fn nextAll(handle: *RowReaderHandle) c_int {
 }
 
 pub fn setChecksumValidation(handle: *RowReaderHandle, validate: c_int, strict: c_int) c_int {
-    handle.reader.checksum_options = .{
-        .validate_page_checksum = validate != 0,
-        .strict_checksum = strict != 0,
-    };
+    handle.reader.checksum_options = stream_options.checksumOptions(validate, strict);
     return ZP_OK;
 }
 

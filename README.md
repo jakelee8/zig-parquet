@@ -31,7 +31,7 @@ If you need Parquet support inside a native application, zig-parquet is a straig
 - **Schema-Agnostic Reading** - Read any Parquet file without knowing the schema at compile time
 - **Column Statistics** - Min/max/null_count in column metadata
 - **Page Index** - Read and write OffsetIndex + ColumnIndex; `readRowsFiltered` skips pages whose min/max can't match a predicate, reading only needed byte ranges
-- **Page-Level CRC Checksums** - Written by default; reads validate them when asked (`.checksum = .{ .validate_page_checksum = true }`), as `pqi validate` does
+- **Page-Level CRC Checksums** - Written by default; row and column reads validate them when asked (`.checksum = .{ .validate_page_checksum = true }`; in C and WASM, `zp_reader_set_checksum_validation` for Arrow reads and `zp_row_reader_set_checksum_validation` for row reads), as `pqi validate` does; they cover page bodies, not page headers or the footer
 - **Key-Value Metadata** - Read and write arbitrary file-level metadata
 - **DataPage V1 and V2** - Read both page formats; write uses V1
 - **Buffer and Callback Transports** - Read/write from memory, files, or custom I/O backends
@@ -487,10 +487,10 @@ Pure Zig, all five compression codecs, no C compiler required. Measured with `Re
 
 | Target | Size |
 |--------|------|
-| Static library (macOS arm64) | 1,468 KB |
+| Static library (macOS arm64) | 1,469 KB |
 | WASM (brotli-compressed) | 204 KB |
 
-The 1,468 KB figure includes all five Zig codecs and the compiler runtime. Per-codec cost on top of a 1,154 KB codec-less baseline ranges from 4 KB for lz4 to 195 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown and the commands that give these sizes.
+The 1,469 KB figure includes all five Zig codecs and the compiler runtime. Per-codec cost on top of a 1,155 KB codec-less baseline ranges from 3 KB for lz4 to 195 KB for brotli; use `-Dcodecs=` to pick a subset. See [COMPRESSION.md](COMPRESSION.md) for the full breakdown and the commands that give these sizes.
 
 ## Spec Coverage
 

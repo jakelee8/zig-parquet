@@ -137,6 +137,11 @@ export fn zp_reader_get_schema(
     return arrow_read.schema(handle, schema_out);
 }
 
+export fn zp_reader_set_checksum_validation(handle_ptr: ?*anyopaque, validate: i32, strict: i32) i32 {
+    const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    return arrow_read.setChecksumValidation(handle, validate, strict);
+}
+
 export fn zp_reader_read_row_group(
     handle_ptr: ?*anyopaque,
     rg_index: i32,

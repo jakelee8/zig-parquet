@@ -131,6 +131,8 @@ pub const ReaderHandle = struct {
     /// Holds the footer and `metadata` (`parquet_reader.FooterInfo.arena`).
     footer_arena: std.heap.ArenaAllocator,
     cleanup: BackendCleanup,
+    /// Of row group reads, and of the streams opened from now on.
+    checksum: parquet_reader.ChecksumOptions = .{},
     err_ctx: ErrorContext = .{},
 
     /// Streams open on this reader. They hold a pointer to it, so `requestClose` with streams

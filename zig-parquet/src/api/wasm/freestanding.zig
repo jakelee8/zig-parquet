@@ -221,6 +221,11 @@ export fn zp_reader_get_schema(handle_id: i32, schema_out: ?*ArrowSchema) i32 {
     return arrow_read.schema(handle, schema_out);
 }
 
+export fn zp_reader_set_checksum_validation(handle_id: i32, validate: i32, strict: i32) i32 {
+    const handle = getHandle(.reader, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    return arrow_read.setChecksumValidation(handle, validate, strict);
+}
+
 export fn zp_reader_read_row_group(
     handle_id: i32,
     rg_index: i32,
