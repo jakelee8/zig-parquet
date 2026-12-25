@@ -31,7 +31,7 @@ If you need Parquet support inside a native application, zig-parquet is a straig
 - **Schema-Agnostic Reading** - Read any Parquet file without knowing the schema at compile time
 - **Column Statistics** - Min/max/null_count in column metadata
 - **Page Index** - Read and write OffsetIndex + ColumnIndex; `readRowsFiltered` skips pages whose min/max can't match a predicate, reading only needed byte ranges
-- **Page-Level CRC Checksums** - Written by default; row and column reads validate them when asked (`.checksum = .{ .validate_page_checksum = true }`, or `zp_reader_set_checksum_validation` in C and WASM), as `pqi validate` does; they cover page bodies, not page headers or the footer
+- **Page-Level CRC Checksums** - Written by default; row and column reads validate them when asked (`.checksum = .{ .validate_page_checksum = true }`; in C and WASM, `zp_reader_set_checksum_validation` for Arrow reads and `zp_row_reader_set_checksum_validation` for row reads), as `pqi validate` does; they cover page bodies, not page headers or the footer
 - **Key-Value Metadata** - Read and write arbitrary file-level metadata
 - **DataPage V1 and V2** - Read both page formats; write uses V1
 - **Buffer and Callback Transports** - Read/write from memory, files, or custom I/O backends

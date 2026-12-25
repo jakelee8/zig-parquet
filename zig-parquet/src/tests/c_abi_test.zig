@@ -1840,3 +1840,39 @@ test "C ABI: zp_reader_set_checksum_validation applies to row group reads and to
         try std.testing.expectEqual(want, next);
     }
 }
+
+test "C ABI: strict checksum validation refuses pages without a checksum in both readers" {
+    var writer = try parquet.createBufferDynamic(std.testing.allocator);
+    defer writer.deinit();
+    writer.setWritePageChecksum(false);
+    try writer.addColumn("id", .int32, .{});
+    try writer.begin();
+    try writer.setInt32(0, 7);
+    try writer.addRow();
+    try writer.close();
+    const buf = try writer.toOwnedSlice();
+    defer std.testing.allocator.free(buf);
+    const handle = try openReader(buf);
+    defer c_reader.zp_reader_close(handle);
+    const rows = try openRowReader(buf);
+    defer c_row_reader.zp_row_reader_close(rows);
+
+    const checksum = c_err.ZP_ERROR_CHECKSUM;
+    for ([_]struct { validate: c_int, strict: c_int, want: c_int }{
+        .{ .validate = 1, .strict = 0, .want = c_err.ZP_OK },
+        .{ .validate = 1, .strict = 1, .want = checksum },
+        .{ .validate = 0, .strict = 1, .want = c_err.ZP_OK },
+    }) |case| {
+        try expectOk(c_reader.zp_reader_set_checksum_validation(handle, case.validate, case.strict));
+        var array: ArrowArray = undefined;
+        var schema: ArrowSchema = undefined;
+        const read = c_reader.zp_reader_read_row_group(handle, 0, null, 0, &array, &schema);
+        if (read == c_err.ZP_OK) {
+            array.doRelease();
+            schema.doRelease();
+        }
+        try std.testing.expectEqual(case.want, read);
+        try expectOk(c_row_reader.zp_row_reader_set_checksum_validation(rows, case.validate, case.strict));
+        try std.testing.expectEqual(case.want, c_row_reader.zp_row_reader_read_row_group(rows, 0));
+    }
+}

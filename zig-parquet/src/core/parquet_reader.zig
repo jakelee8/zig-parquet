@@ -25,8 +25,8 @@ pub const BackendCleanup = struct {
 /// The CRC32 covers the body of a page as stored. The Parquet format has no checksum for page
 /// headers, the footer and the page indexes, so damage there can give wrong values without an
 /// error. Pages that a read passes over are not checked: index pages, a dictionary page that is
-/// not first, and, in `columnBatches` without `read_ahead`, pages past the rows that the footer
-/// gives a row group.
+/// not first, the pages that `readRowsFiltered` skips, and, in `columnBatches` without
+/// `read_ahead`, pages past the rows that the footer gives a row group.
 pub const ChecksumOptions = struct {
     /// Whether to validate page CRC32 checksums when reading.
     /// Default: false (for performance; checksums verified on-demand)
