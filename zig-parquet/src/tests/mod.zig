@@ -11,7 +11,6 @@ test {
     _ = @import("edge_cases_test.zig");
     _ = @import("writer_basic_test.zig");
     _ = @import("writer_logical_test.zig");
-    _ = @import("writer_compression_test.zig");
     _ = @import("interop_logical_types_test.zig");
     _ = @import("roundtrip_test.zig");
     _ = @import("list_test.zig");

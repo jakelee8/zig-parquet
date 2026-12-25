@@ -17,14 +17,7 @@ pub const EdgeInterpolationAlgorithm = enum(u8) {
     karney = 4,
 
     pub fn fromInt(value: i32) !EdgeInterpolationAlgorithm {
-        return switch (value) {
-            0 => .spherical,
-            1 => .vincenty,
-            2 => .thomas,
-            3 => .andoyer,
-            4 => .karney,
-            else => error.InvalidEdgeInterpolationAlgorithm,
-        };
+        return std.enums.fromInt(EdgeInterpolationAlgorithm, value) orelse error.InvalidEdgeInterpolationAlgorithm;
     }
 };
 
@@ -125,88 +118,28 @@ pub const LogicalType = union(enum) {
         errdefer if (result) |r| r.deinit(allocator);
 
         while (try reader.readFieldHeader()) |field| {
-            switch (field.field_id) {
-                1 => {
-                    // STRING - empty struct
-                    try reader.skip(.struct_);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .string;
-                },
-                4 => {
-                    // ENUM - empty struct
-                    try reader.skip(.struct_);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .enum_;
-                },
-                5 => {
-                    // DECIMAL - DecimalType struct
-                    const decimal_type = try parseDecimalType(reader);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .{ .decimal = decimal_type };
-                },
-                6 => {
-                    // DATE - empty struct
-                    try reader.skip(.struct_);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .date;
-                },
-                7 => {
-                    // TIME - TimeType struct
-                    const time_type = try parseTimeType(reader);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .{ .time = time_type };
-                },
-                8 => {
-                    // TIMESTAMP - TimestampType struct
-                    const ts_type = try parseTimestampType(reader);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .{ .timestamp = ts_type };
-                },
+            const member: Self = switch (field.field_id) {
+                1 => try emptyMember(reader, .string),
+                4 => try emptyMember(reader, .enum_),
+                5 => .{ .decimal = try parseDecimalType(reader) },
+                6 => try emptyMember(reader, .date),
+                7 => .{ .time = try parseTimeType(TimeType, reader) },
+                8 => .{ .timestamp = try parseTimeType(TimestampType, reader) },
                 // Field 9 is reserved for Interval
-                10 => {
-                    // INT - IntType struct
-                    const int_type = try parseIntType(reader);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .{ .int = int_type };
+                10 => .{ .int = try parseIntType(reader) },
+                12 => try emptyMember(reader, .json),
+                13 => try emptyMember(reader, .bson),
+                14 => try emptyMember(reader, .uuid),
+                15 => try emptyMember(reader, .float16),
+                17 => .{ .geometry = try parseGeoType(GeometryType, allocator, reader) },
+                18 => .{ .geography = try parseGeoType(GeographyType, allocator, reader) },
+                else => {
+                    try reader.skip(field.field_type);
+                    continue;
                 },
-                12 => {
-                    // JSON - empty struct
-                    try reader.skip(.struct_);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .json;
-                },
-                13 => {
-                    // BSON - empty struct
-                    try reader.skip(.struct_);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .bson;
-                },
-                14 => {
-                    // UUID - empty struct
-                    try reader.skip(.struct_);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .uuid;
-                },
-                15 => {
-                    // FLOAT16 - empty struct
-                    try reader.skip(.struct_);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .float16;
-                },
-                17 => {
-                    // GEOMETRY - GeometryType struct
-                    const geo_type = try parseGeometryType(allocator, reader);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .{ .geometry = geo_type };
-                },
-                18 => {
-                    // GEOGRAPHY - GeographyType struct
-                    const geo_type = try parseGeographyType(allocator, reader);
-                    if (result) |prev| prev.deinit(allocator);
-                    result = .{ .geography = geo_type };
-                },
-                else => try reader.skip(field.field_type),
-            }
+            };
+            if (result) |prev| prev.deinit(allocator);
+            result = member;
         }
 
         reader.last_field_id = saved_field_id;
@@ -219,70 +152,36 @@ pub const LogicalType = union(enum) {
         writer.resetFieldTracking();
 
         switch (self.*) {
-            .string => {
-                // Field 1: STRING (empty struct)
-                try writer.writeFieldHeader(1, .struct_);
-                try writer.writeStructEnd();
-            },
-            .enum_ => {
-                // Field 4: ENUM (empty struct)
-                try writer.writeFieldHeader(4, .struct_);
-                try writer.writeStructEnd();
-            },
+            .string => try writeEmptyStruct(writer, 1),
+            .enum_ => try writeEmptyStruct(writer, 4),
             .decimal => |d| {
-                // Field 5: DECIMAL (DecimalType struct)
                 try writer.writeFieldHeader(5, .struct_);
                 try serializeDecimalType(&d, writer);
             },
-            .date => {
-                // Field 6: DATE (empty struct)
-                try writer.writeFieldHeader(6, .struct_);
-                try writer.writeStructEnd();
-            },
+            .date => try writeEmptyStruct(writer, 6),
             .time => |t| {
-                // Field 7: TIME (TimeType struct)
                 try writer.writeFieldHeader(7, .struct_);
-                try serializeTimeType(&t, writer);
+                try serializeTimeType(t, writer);
             },
             .timestamp => |ts| {
-                // Field 8: TIMESTAMP (TimestampType struct)
                 try writer.writeFieldHeader(8, .struct_);
-                try serializeTimestampType(&ts, writer);
+                try serializeTimeType(ts, writer);
             },
             .int => |i| {
-                // Field 10: INT (IntType struct)
                 try writer.writeFieldHeader(10, .struct_);
                 try serializeIntType(&i, writer);
             },
-            .json => {
-                // Field 12: JSON (empty struct)
-                try writer.writeFieldHeader(12, .struct_);
-                try writer.writeStructEnd();
-            },
-            .bson => {
-                // Field 13: BSON (empty struct)
-                try writer.writeFieldHeader(13, .struct_);
-                try writer.writeStructEnd();
-            },
-            .uuid => {
-                // Field 14: UUID (empty struct)
-                try writer.writeFieldHeader(14, .struct_);
-                try writer.writeStructEnd();
-            },
-            .float16 => {
-                // Field 15: FLOAT16 (empty struct)
-                try writer.writeFieldHeader(15, .struct_);
-                try writer.writeStructEnd();
-            },
+            .json => try writeEmptyStruct(writer, 12),
+            .bson => try writeEmptyStruct(writer, 13),
+            .uuid => try writeEmptyStruct(writer, 14),
+            .float16 => try writeEmptyStruct(writer, 15),
             .geometry => |g| {
-                // Field 17: GEOMETRY (GeometryType struct)
                 try writer.writeFieldHeader(17, .struct_);
-                try serializeGeometryType(&g, writer);
+                try serializeGeoType(g, writer);
             },
             .geography => |g| {
-                // Field 18: GEOGRAPHY (GeographyType struct)
                 try writer.writeFieldHeader(18, .struct_);
-                try serializeGeographyType(&g, writer);
+                try serializeGeoType(g, writer);
             },
         }
 
@@ -312,71 +211,48 @@ pub const LogicalType = union(enum) {
     /// Get detailed string with parameters
     pub fn toDetailedString(self: Self, buf: []u8) []const u8 {
         return switch (self) {
-            .string => "STRING",
-            .enum_ => "ENUM",
-            .decimal => |d| blk: {
-                const result = std.fmt.bufPrint(buf, "DECIMAL({},{})", .{ d.precision, d.scale }) catch "DECIMAL(?)";
-                break :blk result;
-            },
-            .date => "DATE",
-            .time => |t| blk: {
-                const unit_str = switch (t.unit) {
-                    .millis => "MILLIS",
-                    .micros => "MICROS",
-                    .nanos => "NANOS",
-                };
-                const utc_str = if (t.is_adjusted_to_utc) "UTC" else "LOCAL";
-                const result = std.fmt.bufPrint(buf, "TIME({s}, {s})", .{ utc_str, unit_str }) catch "TIME(?)";
-                break :blk result;
-            },
-            .timestamp => |ts| blk: {
-                const unit_str = switch (ts.unit) {
-                    .millis => "MILLIS",
-                    .micros => "MICROS",
-                    .nanos => "NANOS",
-                };
-                const utc_str = if (ts.is_adjusted_to_utc) "UTC" else "LOCAL";
-                const result = std.fmt.bufPrint(buf, "TIMESTAMP({s}, {s})", .{ utc_str, unit_str }) catch "TIMESTAMP(?)";
-                break :blk result;
-            },
+            .string, .enum_, .date, .json, .bson, .uuid, .float16 => self.toString(),
+            .decimal => |d| std.fmt.bufPrint(buf, "DECIMAL({},{})", .{ d.precision, d.scale }) catch "DECIMAL(?)",
+            .time => |t| std.fmt.bufPrint(buf, "TIME({s}, {s})", .{ utcName(t.is_adjusted_to_utc), unitName(t.unit) }) catch "TIME(?)",
+            .timestamp => |ts| std.fmt.bufPrint(buf, "TIMESTAMP({s}, {s})", .{ utcName(ts.is_adjusted_to_utc), unitName(ts.unit) }) catch "TIMESTAMP(?)",
             .int => |i| blk: {
                 const signed_str = if (i.is_signed) "signed" else "unsigned";
-                const result = std.fmt.bufPrint(buf, "INT({},{s})", .{ i.bit_width, signed_str }) catch "INT(?)";
-                break :blk result;
+                break :blk std.fmt.bufPrint(buf, "INT({},{s})", .{ i.bit_width, signed_str }) catch "INT(?)";
             },
-            .json => "JSON",
-            .bson => "BSON",
-            .uuid => "UUID",
-            .float16 => "FLOAT16",
-            .geometry => |g| blk: {
-                if (g.crs) |crs| {
-                    const result = std.fmt.bufPrint(buf, "GEOMETRY({s})", .{crs}) catch "GEOMETRY(?)";
-                    break :blk result;
-                } else {
-                    break :blk "GEOMETRY";
-                }
-            },
+            .geometry => |g| if (g.crs) |crs|
+                std.fmt.bufPrint(buf, "GEOMETRY({s})", .{crs}) catch "GEOMETRY(?)"
+            else
+                "GEOMETRY",
             .geography => |g| blk: {
-                const algo_str = if (g.algorithm) |a| switch (a) {
-                    .spherical => "spherical",
-                    .vincenty => "vincenty",
-                    .thomas => "thomas",
-                    .andoyer => "andoyer",
-                    .karney => "karney",
-                } else "spherical";
-                if (g.crs) |crs| {
-                    const result = std.fmt.bufPrint(buf, "GEOGRAPHY({s}, {s})", .{ crs, algo_str }) catch "GEOGRAPHY(?)";
-                    break :blk result;
-                } else {
-                    const result = std.fmt.bufPrint(buf, "GEOGRAPHY({s})", .{algo_str}) catch "GEOGRAPHY(?)";
-                    break :blk result;
-                }
+                const algo_str = @tagName(g.algorithm orelse .spherical);
+                break :blk if (g.crs) |crs|
+                    std.fmt.bufPrint(buf, "GEOGRAPHY({s}, {s})", .{ crs, algo_str }) catch "GEOGRAPHY(?)"
+                else
+                    std.fmt.bufPrint(buf, "GEOGRAPHY({s})", .{algo_str}) catch "GEOGRAPHY(?)";
             },
+        };
+    }
+
+    fn utcName(is_adjusted_to_utc: bool) []const u8 {
+        return if (is_adjusted_to_utc) "UTC" else "LOCAL";
+    }
+
+    fn unitName(unit: TimeUnit) []const u8 {
+        return switch (unit) {
+            .millis => "MILLIS",
+            .micros => "MICROS",
+            .nanos => "NANOS",
         };
     }
 };
 
 // Helper functions for parsing nested types
+
+/// Reads a member of the union that is an empty struct.
+fn emptyMember(reader: *thrift.CompactReader, member: LogicalType) !LogicalType {
+    try reader.skip(.struct_);
+    return member;
+}
 
 fn parseTimeUnit(reader: *thrift.CompactReader) !TimeUnit {
     const saved = reader.last_field_id;
@@ -406,32 +282,12 @@ fn parseTimeUnit(reader: *thrift.CompactReader) !TimeUnit {
     return unit;
 }
 
-fn parseTimestampType(reader: *thrift.CompactReader) !TimestampType {
+/// TIME and TIMESTAMP have the same fields.
+fn parseTimeType(comptime T: type, reader: *thrift.CompactReader) !T {
     const saved = reader.last_field_id;
     reader.resetFieldTracking();
 
-    var ts = TimestampType{
-        .is_adjusted_to_utc = false,
-        .unit = .millis,
-    };
-
-    while (try reader.readFieldHeader()) |field| {
-        switch (field.field_id) {
-            1 => ts.is_adjusted_to_utc = field.field_type == .bool_true,
-            2 => ts.unit = try parseTimeUnit(reader),
-            else => try reader.skip(field.field_type),
-        }
-    }
-
-    reader.last_field_id = saved;
-    return ts;
-}
-
-fn parseTimeType(reader: *thrift.CompactReader) !TimeType {
-    const saved = reader.last_field_id;
-    reader.resetFieldTracking();
-
-    var t = TimeType{
+    var t = T{
         .is_adjusted_to_utc = false,
         .unit = .millis,
     };
@@ -490,11 +346,12 @@ fn parseIntType(reader: *thrift.CompactReader) !IntType {
     return i;
 }
 
-fn parseGeometryType(allocator: std.mem.Allocator, reader: *thrift.CompactReader) !GeometryType {
+/// GEOMETRY and GEOGRAPHY have a CRS; only GEOGRAPHY has an algorithm.
+fn parseGeoType(comptime T: type, allocator: std.mem.Allocator, reader: *thrift.CompactReader) !T {
     const saved = reader.last_field_id;
     reader.resetFieldTracking();
 
-    var g = GeometryType{};
+    var g = T{};
     errdefer if (g.crs) |c| allocator.free(c);
 
     while (try reader.readFieldHeader()) |field| {
@@ -504,29 +361,9 @@ fn parseGeometryType(allocator: std.mem.Allocator, reader: *thrift.CompactReader
                 if (g.crs) |prev| allocator.free(prev);
                 g.crs = crs;
             },
-            else => try reader.skip(field.field_type),
-        }
-    }
-
-    reader.last_field_id = saved;
-    return g;
-}
-
-fn parseGeographyType(allocator: std.mem.Allocator, reader: *thrift.CompactReader) !GeographyType {
-    const saved = reader.last_field_id;
-    reader.resetFieldTracking();
-
-    var g = GeographyType{};
-    errdefer if (g.crs) |c| allocator.free(c);
-
-    while (try reader.readFieldHeader()) |field| {
-        switch (field.field_id) {
-            1 => {
-                const crs = try allocator.dupe(u8, try reader.readString());
-                if (g.crs) |prev| allocator.free(prev);
-                g.crs = crs;
-            },
-            2 => g.algorithm = try EdgeInterpolationAlgorithm.fromInt(try reader.readI32()),
+            2 => if (@hasField(T, "algorithm")) {
+                g.algorithm = try EdgeInterpolationAlgorithm.fromInt(try reader.readI32());
+            } else try reader.skip(field.field_type),
             else => try reader.skip(field.field_type),
         }
     }
@@ -537,52 +374,26 @@ fn parseGeographyType(allocator: std.mem.Allocator, reader: *thrift.CompactReade
 
 // Helper functions for serializing nested types
 
+/// Writes a field that holds an empty struct.
+fn writeEmptyStruct(writer: *thrift.CompactWriter, field_id: i16) !void {
+    try writer.writeFieldHeader(field_id, .struct_);
+    try writer.writeStructEnd();
+}
+
 fn serializeTimeUnit(unit: TimeUnit, writer: *thrift.CompactWriter) !void {
     const saved = writer.saveFieldId();
     writer.resetFieldTracking();
-
-    switch (unit) {
-        .millis => {
-            try writer.writeFieldHeader(1, .struct_);
-            try writer.writeStructEnd();
-        },
-        .micros => {
-            try writer.writeFieldHeader(2, .struct_);
-            try writer.writeStructEnd();
-        },
-        .nanos => {
-            try writer.writeFieldHeader(3, .struct_);
-            try writer.writeStructEnd();
-        },
-    }
-
+    try writeEmptyStruct(writer, unit.thriftFieldId());
     try writer.writeStructEnd();
     writer.restoreFieldId(saved);
 }
 
-fn serializeTimestampType(ts: *const TimestampType, writer: *thrift.CompactWriter) !void {
+/// TIME and TIMESTAMP have the same fields: `isAdjustedToUTC` and `unit`, both required.
+fn serializeTimeType(t: anytype, writer: *thrift.CompactWriter) !void {
     const saved = writer.saveFieldId();
     writer.resetFieldTracking();
 
-    // Field 1: isAdjustedToUTC (required bool)
-    try writer.writeBoolField(1, ts.is_adjusted_to_utc);
-
-    // Field 2: unit (required TimeUnit)
-    try writer.writeFieldHeader(2, .struct_);
-    try serializeTimeUnit(ts.unit, writer);
-
-    try writer.writeStructEnd();
-    writer.restoreFieldId(saved);
-}
-
-fn serializeTimeType(t: *const TimeType, writer: *thrift.CompactWriter) !void {
-    const saved = writer.saveFieldId();
-    writer.resetFieldTracking();
-
-    // Field 1: isAdjustedToUTC (required bool)
     try writer.writeBoolField(1, t.is_adjusted_to_utc);
-
-    // Field 2: unit (required TimeUnit)
     try writer.writeFieldHeader(2, .struct_);
     try serializeTimeUnit(t.unit, writer);
 
@@ -594,13 +405,9 @@ fn serializeDecimalType(d: *const DecimalType, writer: *thrift.CompactWriter) !v
     const saved = writer.saveFieldId();
     writer.resetFieldTracking();
 
-    // Field 1: scale (required i32)
-    try writer.writeFieldHeader(1, .i32);
-    try writer.writeI32(d.scale);
+    try writer.writeI32Field(1, d.scale);
 
-    // Field 2: precision (required i32)
-    try writer.writeFieldHeader(2, .i32);
-    try writer.writeI32(d.precision);
+    try writer.writeI32Field(2, d.precision);
 
     try writer.writeStructEnd();
     writer.restoreFieldId(saved);
@@ -621,34 +428,15 @@ fn serializeIntType(i: *const IntType, writer: *thrift.CompactWriter) !void {
     writer.restoreFieldId(saved);
 }
 
-fn serializeGeometryType(g: *const GeometryType, writer: *thrift.CompactWriter) !void {
+fn serializeGeoType(g: anytype, writer: *thrift.CompactWriter) !void {
     const saved = writer.saveFieldId();
     writer.resetFieldTracking();
 
     // Field 1: crs (optional string)
-    if (g.crs) |crs| {
-        try writer.writeFieldHeader(1, .binary);
-        try writer.writeString(crs);
-    }
-
-    try writer.writeStructEnd();
-    writer.restoreFieldId(saved);
-}
-
-fn serializeGeographyType(g: *const GeographyType, writer: *thrift.CompactWriter) !void {
-    const saved = writer.saveFieldId();
-    writer.resetFieldTracking();
-
-    // Field 1: crs (optional string)
-    if (g.crs) |crs| {
-        try writer.writeFieldHeader(1, .binary);
-        try writer.writeString(crs);
-    }
-
-    // Field 2: algorithm (optional enum)
-    if (g.algorithm) |algo| {
-        try writer.writeFieldHeader(2, .i32);
-        try writer.writeI32(@intFromEnum(algo));
+    if (g.crs) |crs| try writer.writeBinaryField(1, crs);
+    // Field 2: algorithm (optional enum), of GEOGRAPHY
+    if (@hasField(@TypeOf(g), "algorithm")) {
+        if (g.algorithm) |algo| try writer.writeI32Field(2, @intFromEnum(algo));
     }
 
     try writer.writeStructEnd();

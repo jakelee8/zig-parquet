@@ -77,7 +77,6 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("\nWriting batches...\n", .{});
     const timer_start = std.Io.Timestamp.now(io, .awake);
 
-    var samples_written: usize = 0;
     for (0..num_batches) |batch_idx| {
         const batch_start = batch_idx * batch_size;
         const this_batch_size = @min(batch_size, total_samples - batch_start);
@@ -87,7 +86,7 @@ pub fn main(init: std.process.Init) !void {
             const t: f64 = @as(f64, @floatFromInt(sample_idx)) * 0.004; // time in seconds
 
             // Grid frequency with slow mean-reverting drift (+/-0.05 Hz)
-            freq_drift += (@as(f64, @floatFromInt(random.int(i32))) / @as(f64, @floatFromInt(std.math.maxInt(i32)))) * 0.00001;
+            freq_drift += unitNoise(random) * 0.00001;
             freq_drift *= 0.9999;
             const inst_freq = grid_freq_hz + freq_drift;
             const omega = 2.0 * std.math.pi * inst_freq;
@@ -99,7 +98,7 @@ pub fn main(init: std.process.Init) !void {
                 const fundamental = @sin(angle);
                 const third_harmonic = 0.02 * @sin(3.0 * angle);
                 const fifth_harmonic = 0.01 * @sin(5.0 * angle);
-                const noise = (@as(f64, @floatFromInt(random.int(i32))) / @as(f64, @floatFromInt(std.math.maxInt(i32)))) * 0.005;
+                const noise = unitNoise(random) * 0.005;
                 const v = (fundamental + third_harmonic + fifth_harmonic + noise) * voltage_peak_mv;
                 voltages[ph] = @intFromFloat(std.math.clamp(v, -200_000.0, 200_000.0));
             }
@@ -112,7 +111,7 @@ pub fn main(init: std.process.Init) !void {
                 const fundamental = @sin(angle);
                 const third_harmonic = 0.05 * @sin(3.0 * angle);
                 const fifth_harmonic = 0.03 * @sin(5.0 * angle);
-                const noise = (@as(f64, @floatFromInt(random.int(i32))) / @as(f64, @floatFromInt(std.math.maxInt(i32)))) * 0.01;
+                const noise = unitNoise(random) * 0.01;
                 const c = (fundamental + third_harmonic + fifth_harmonic + noise) * current_peak_ma * load_variation;
                 currents[ph] = @intFromFloat(std.math.clamp(c, -50_000.0, 50_000.0));
             }
@@ -121,7 +120,7 @@ pub fn main(init: std.process.Init) !void {
             const freq_uhz: i32 = @intFromFloat(inst_freq * 1_000_000.0);
 
             // Power factor: slowly varying around 0.95, clamped to realistic range
-            current_lag += (@as(f64, @floatFromInt(random.int(i32))) / @as(f64, @floatFromInt(std.math.maxInt(i32)))) * 0.000001;
+            current_lag += unitNoise(random) * 0.000001;
             current_lag = std.math.clamp(current_lag, 0.05, 0.6); // PF ~ 0.83 to 0.998
             const pf: i32 = @intFromFloat(@cos(current_lag) * 1_000_000.0);
 
@@ -139,20 +138,12 @@ pub fn main(init: std.process.Init) !void {
         }
 
         try writer.flush();
-
-        samples_written += this_batch_size;
-
-        if (batch_idx == num_batches - 1) {
-            const elapsed_ns = timer_start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
-    const elapsed_s = @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / 1_000_000_000.0;
-            const rate = @as(f64, @floatFromInt(samples_written)) / elapsed_s;
-            std.debug.print("  {} samples written ({d:.0} samples/sec)\n", .{ samples_written, rate });
-        }
     }
 
+    std.debug.print("  {} samples written ({d:.0} samples/sec)\n", .{ total_samples, @as(f64, @floatFromInt(total_samples)) / secondsSince(io, timer_start) });
+
     try writer.close();
-    const elapsed_ns = timer_start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
-    const elapsed_s = @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / 1_000_000_000.0;
+    const elapsed_s = secondsSince(io, timer_start);
 
     const stat = try std.Io.Dir.cwd().statFile(io, "grid_data.parquet", .{});
     const size_mb = @as(f64, @floatFromInt(stat.size)) / (1024.0 * 1024.0);
@@ -169,4 +160,14 @@ pub fn main(init: std.process.Init) !void {
     const compression_ratio = @as(f64, @floatFromInt(raw_size)) / @as(f64, @floatFromInt(stat.size));
     std.debug.print("  Raw size would be: {d:.2} MB\n", .{@as(f64, @floatFromInt(raw_size)) / (1024.0 * 1024.0)});
     std.debug.print("  Compression ratio: {d:.1}x\n", .{compression_ratio});
+}
+
+/// A random number from -1 to 1.
+fn unitNoise(random: std.Random) f64 {
+    return @as(f64, @floatFromInt(random.int(i32))) / @as(f64, @floatFromInt(std.math.maxInt(i32)));
+}
+
+fn secondsSince(io: std.Io, start: std.Io.Timestamp) f64 {
+    const elapsed_ns = start.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
+    return @as(f64, @floatFromInt(@as(i64, @intCast(elapsed_ns)))) / 1_000_000_000.0;
 }

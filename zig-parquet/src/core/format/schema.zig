@@ -34,15 +34,9 @@ pub const SchemaElement = struct {
 
         while (try reader.readFieldHeader()) |field| {
             switch (field.field_id) {
-                1 => { // type
-                    const v = try reader.readI32();
-                    elem.type_ = try PhysicalType.fromInt(v);
-                },
+                1 => elem.type_ = try PhysicalType.fromInt(try reader.readI32()), // type
                 2 => elem.type_length = try reader.readI32(), // type_length
-                3 => { // repetition_type
-                    const v = try reader.readI32();
-                    elem.repetition_type = try RepetitionType.fromInt(v);
-                },
+                3 => elem.repetition_type = try RepetitionType.fromInt(try reader.readI32()), // repetition_type
                 4 => elem.name = try allocator.dupe(u8, try reader.readString()), // name
                 5 => elem.num_children = try reader.readI32(), // num_children
                 6 => elem.converted_type = try reader.readI32(), // converted_type
@@ -67,47 +61,26 @@ pub const SchemaElement = struct {
         writer.resetFieldTracking();
 
         if (self.type_) |t| {
-            try writer.writeFieldHeader(1, .i32);
-            try writer.writeI32(@intFromEnum(t));
+            try writer.writeI32Field(1, @intFromEnum(t));
         }
 
-        if (self.type_length) |len| {
-            try writer.writeFieldHeader(2, .i32);
-            try writer.writeI32(len);
-        }
+        if (self.type_length) |len| try writer.writeI32Field(2, len);
 
         if (self.repetition_type) |rt| {
-            try writer.writeFieldHeader(3, .i32);
-            try writer.writeI32(@intFromEnum(rt));
+            try writer.writeI32Field(3, @intFromEnum(rt));
         }
 
-        try writer.writeFieldHeader(4, .binary);
-        try writer.writeString(self.name);
+        try writer.writeBinaryField(4, self.name);
 
-        if (self.num_children) |nc| {
-            try writer.writeFieldHeader(5, .i32);
-            try writer.writeI32(nc);
-        }
+        if (self.num_children) |nc| try writer.writeI32Field(5, nc);
 
-        if (self.converted_type) |ct| {
-            try writer.writeFieldHeader(6, .i32);
-            try writer.writeI32(ct);
-        }
+        if (self.converted_type) |ct| try writer.writeI32Field(6, ct);
 
-        if (self.scale) |s| {
-            try writer.writeFieldHeader(7, .i32);
-            try writer.writeI32(s);
-        }
+        if (self.scale) |s| try writer.writeI32Field(7, s);
 
-        if (self.precision) |p| {
-            try writer.writeFieldHeader(8, .i32);
-            try writer.writeI32(p);
-        }
+        if (self.precision) |p| try writer.writeI32Field(8, p);
 
-        if (self.field_id) |fid| {
-            try writer.writeFieldHeader(9, .i32);
-            try writer.writeI32(fid);
-        }
+        if (self.field_id) |fid| try writer.writeI32Field(9, fid);
 
         if (self.logical_type) |*lt| {
             try writer.writeFieldHeader(10, .struct_);

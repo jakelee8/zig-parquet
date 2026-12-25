@@ -15,9 +15,7 @@
 const std = @import("std");
 const safe = @import("safe.zig");
 const format = @import("format.zig");
-const thrift = @import("thrift/mod.zig");
 const page_writer = @import("page_writer.zig");
-const compress = @import("compress/mod.zig");
 const rle_encoder = @import("encoding/rle_encoder.zig");
 const statistics = @import("statistics.zig");
 const page_index_writer = @import("page_index_writer.zig");
@@ -121,16 +119,7 @@ pub fn writeLeafChunk(
         if (d == levels.max_def) present += 1;
     }
     if (present != values.len) return error.WriteError;
-    if (levels.max_rep > 0) {
-        if (levels.rep.len != levels.def.len) return error.WriteError;
-        if (levels.rep.len > 0 and levels.rep[0] != 0) return error.WriteError;
-        var row_start: usize = 0;
-        for (levels.rep, 0..) |r, i| {
-            if (r > levels.max_rep) return error.WriteError;
-            if (r == 0) row_start = i;
-            if (i - row_start >= max_page_entries) return error.ValueTooLarge;
-        }
-    }
+    try checkRows(levels, max_page_entries);
 
     const chunk: Chunk(kind) = .{
         .allocator = allocator,
@@ -142,8 +131,23 @@ pub fn writeLeafChunk(
         .codec = codec,
         .bounds = bounds,
         .opts = opts,
+        .max_entries = max_page_entries,
     };
     return chunk.write();
+}
+
+/// The checks of the repetition levels: one per definition level, none above the maximum,
+/// the first starts a row, and no row has more than `max_entries` entries.
+fn checkRows(levels: Levels, max_entries: usize) error{ WriteError, ValueTooLarge }!void {
+    if (levels.max_rep == 0) return;
+    if (levels.rep.len != levels.def.len) return error.WriteError;
+    if (levels.rep.len > 0 and levels.rep[0] != 0) return error.WriteError;
+    var row_start: usize = 0;
+    for (levels.rep, 0..) |r, i| {
+        if (r > levels.max_rep) return error.WriteError;
+        if (r == 0) row_start = i;
+        if (i - row_start >= max_entries) return error.ValueTooLarge;
+    }
 }
 
 fn physicalType(comptime kind: Kind) format.PhysicalType {
@@ -192,116 +196,17 @@ fn Dictionary(comptime kind: Kind) type {
                 if (dict.exceedsCardinality(limits.cardinality_threshold, i)) return null;
             }
 
-            const n = dict.entries.items.len;
-            const bit_width: u5 = if (n <= 1) 0 else try safe.castTo(u5, std.math.log2_int(usize, n - 1) + 1);
+            const bit_width = try dict.bitWidth();
             const page = try page_writer.encodeValues(comptime physicalType(kind), allocator, dict.entries.items, 0, .plain);
             errdefer allocator.free(page);
             return .{
                 .indices = try dict.indices.toOwnedSlice(allocator),
                 .page = page,
-                .count = n,
+                .count = dict.entries.items.len,
                 .bit_width = bit_width,
             };
         }
     };
-}
-
-/// Writes compressed pages and counts the bytes written.
-const PageOutput = struct {
-    allocator: Allocator,
-    output: *std.Io.Writer,
-    codec: format.CompressionCodec,
-    write_page_checksum: bool,
-    compressed_bytes: usize = 0,
-    uncompressed_bytes: usize = 0,
-
-    const Page = union(enum) {
-        data: struct { num_values: usize, encoding: format.Encoding },
-        dictionary: usize,
-    };
-
-    /// Compresses and writes one page. Returns its size in the file, header included.
-    fn write(self: *PageOutput, data: []const u8, page: Page) ColumnWriteError!usize {
-        const compressed: []const u8 = if (self.codec == .uncompressed)
-            data
-        else
-            compress.compress(self.allocator, data, self.codec) catch |err| return switch (err) {
-                error.UnsupportedCompression => error.UnsupportedCompression,
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.CompressionError,
-            };
-        defer if (self.codec != .uncompressed) self.allocator.free(compressed);
-
-        const header: format.PageHeader = .{
-            .type_ = switch (page) {
-                .data => .data_page,
-                .dictionary => .dictionary_page,
-            },
-            .uncompressed_page_size = try safe.castTo(i32, data.len),
-            .compressed_page_size = try safe.castTo(i32, compressed.len),
-            .crc = if (self.write_page_checksum) column_writer.computePageCrc(compressed) else null,
-            .data_page_header = switch (page) {
-                .data => |d| .{
-                    .num_values = try safe.castTo(i32, d.num_values),
-                    .encoding = d.encoding,
-                    .definition_level_encoding = .rle,
-                    .repetition_level_encoding = .rle,
-                    .statistics = null,
-                },
-                .dictionary => null,
-            },
-            .dictionary_page_header = switch (page) {
-                .data => null,
-                .dictionary => |n| .{
-                    .num_values = try safe.castTo(i32, n),
-                    .encoding = .plain,
-                    .is_sorted = false,
-                },
-            },
-        };
-        var tw = thrift.CompactWriter.init(self.allocator);
-        defer tw.deinit();
-        header.serialize(&tw) catch return error.OutOfMemory;
-        const header_bytes = tw.getWritten();
-
-        self.output.writeAll(header_bytes) catch return error.WriteError;
-        self.output.writeAll(compressed) catch return error.WriteError;
-
-        const page_bytes = std.math.add(usize, header_bytes.len, compressed.len) catch return error.IntegerOverflow;
-        self.compressed_bytes = std.math.add(usize, self.compressed_bytes, page_bytes) catch return error.IntegerOverflow;
-        const uncompressed = std.math.add(usize, header_bytes.len, data.len) catch return error.IntegerOverflow;
-        self.uncompressed_bytes = std.math.add(usize, self.uncompressed_bytes, uncompressed) catch return error.IntegerOverflow;
-        return page_bytes;
-    }
-};
-
-/// Repetition levels, definition levels and `value_bytes` of entries `[e0, e1)`, as a data
-/// page v1 body.
-fn pageBody(allocator: Allocator, levels: Levels, e0: usize, e1: usize, value_bytes: []const []const u8) ColumnWriteError![]u8 {
-    const rep: []const u8 = if (levels.max_rep > 0)
-        try rle_encoder.encodeLevelsWithLength(allocator, levels.rep[e0..e1], levels.max_rep)
-    else
-        &.{};
-    defer if (levels.max_rep > 0) allocator.free(rep);
-    const def: []const u8 = if (levels.max_def > 0)
-        try rle_encoder.encodeLevelsWithLength(allocator, levels.def[e0..e1], levels.max_def)
-    else
-        &.{};
-    defer if (levels.max_def > 0) allocator.free(def);
-
-    var len = rep.len + def.len;
-    for (value_bytes) |part| len += part.len;
-    const body = try allocator.alloc(u8, len);
-    var at: usize = 0;
-    for ([_][]const u8{ rep, def }) |part| {
-        @memcpy(body[at..][0..part.len], part);
-        at += part.len;
-    }
-    for (value_bytes) |part| {
-        @memcpy(body[at..][0..part.len], part);
-        at += part.len;
-    }
-    return body;
 }
 
 /// One column chunk being written.
@@ -317,6 +222,8 @@ fn Chunk(comptime kind: Kind) type {
         codec: format.CompressionCodec,
         bounds: ChunkBounds,
         opts: NestedEncodingOpts,
+        /// The most entries of a page. No row of `levels` has more.
+        max_entries: usize,
 
         fn write(self: *const @This()) ColumnWriteError!ColumnChunkResult {
             const allocator = self.allocator;
@@ -340,20 +247,20 @@ fn Chunk(comptime kind: Kind) type {
                 },
             };
 
-            var out: PageOutput = .{
+            var pages: column_writer.ChunkPages = .{
                 .allocator = allocator,
                 .output = self.output,
                 .codec = self.codec,
                 .write_page_checksum = self.opts.write_page_checksum,
+                .start_offset = self.start_offset,
             };
-            if (dict) |d| _ = try out.write(d.page, .{ .dictionary = d.count });
-            const data_page_offset = self.start_offset + try safe.castTo(i64, out.compressed_bytes);
+            if (dict) |d| _ = try pages.write(d.page, .{ .dictionary = d.count });
 
             var chunk_stats: statistics.StatisticsBuilder(Elem(kind)) = .init(self.bounds.order);
 
             // Pages are cut before a row once the page's values reach this many bits, before a
             // row that alone exceeds it, and, for the levels of entries without a value, at
-            // this many entries. No row has more than `max_page_entries` entries.
+            // this many entries.
             const limit_bits: u64 = if (self.opts.max_page_size) |m| @as(u64, m) *| 8 else std.math.maxInt(u64);
 
             var e0: usize = 0;
@@ -377,7 +284,7 @@ fn Chunk(comptime kind: Kind) type {
                         row_end += 1;
                         if (row_end == num_entries or self.levels.max_rep == 0 or self.levels.rep[row_end] == 0) break;
                     }
-                    if (e > e0 and (bits >= limit_bits or row_bits > limit_bits or e - e0 >= limit_bits or row_end - e0 > max_page_entries)) break;
+                    if (e > e0 and (bits >= limit_bits or row_bits > limit_bits or e - e0 >= limit_bits or row_end - e0 > self.max_entries)) break;
                     bits +|= row_bits;
                     e = row_end;
                     v = row_values_end;
@@ -385,21 +292,20 @@ fn Chunk(comptime kind: Kind) type {
                 }
 
                 const page_vals = vals[v0..v];
-                var value_bytes: []u8 = undefined;
-                var bit_width_byte: [1]u8 = undefined;
-                if (dict) |d| {
-                    bit_width_byte[0] = d.bit_width;
-                    value_bytes = rle_encoder.encode(allocator, d.indices[v0..v], d.bit_width) catch return error.OutOfMemory;
-                } else {
-                    value_bytes = try page_writer.encodeValues(comptime physicalType(kind), allocator, page_vals, fixed_len, value_encoding);
-                }
+                const value_bytes = if (dict) |d|
+                    rle_encoder.encode(allocator, d.indices[v0..v], d.bit_width) catch return error.OutOfMemory
+                else
+                    try page_writer.encodeValues(comptime physicalType(kind), allocator, page_vals, fixed_len, value_encoding);
                 defer allocator.free(value_bytes);
-                const parts: []const []const u8 = if (dict != null) &.{ &bit_width_byte, value_bytes } else &.{value_bytes};
-                const body = try pageBody(allocator, self.levels, e0, e, parts);
+                // Dictionary indices follow their bit width.
+                const bit_width: [1]u8 = .{if (dict) |d| d.bit_width else 0};
+                // `levels.rep` is not read, and may be empty, when `max_rep` is 0.
+                const rep = if (self.levels.max_rep > 0) self.levels.rep[e0..e] else &.{};
+                const body = try page_writer.levelledPage(allocator, rep, self.levels.max_rep, self.levels.def[e0..e], self.levels.max_def, bit_width[0..@intFromBool(dict != null)], value_bytes);
                 defer allocator.free(body);
 
-                const page_offset = self.start_offset + try safe.castTo(i64, out.compressed_bytes);
-                const page_bytes = try out.write(body, .{ .data = .{ .num_values = e - e0, .encoding = value_encoding } });
+                const page_offset = try pages.nextOffset();
+                const page_bytes = try pages.write(body, .{ .data = .{ .num_values = e - e0, .encoding = value_encoding } });
 
                 var page_stats: statistics.StatisticsBuilder(Elem(kind)) = .init(self.bounds.order);
                 page_stats.update(page_vals);
@@ -412,59 +318,39 @@ fn Chunk(comptime kind: Kind) type {
                 if (e0 >= num_entries) break;
             }
 
-            const path = try column_writer.dupePath(allocator, self.path_in_schema);
-            errdefer column_writer.freePath(allocator, path);
-            const encodings = if (dict != null)
-                try allocator.dupe(format.Encoding, &.{ .plain, .rle, .rle_dictionary })
-            else
-                try allocator.dupe(format.Encoding, &.{ .rle, value_encoding });
-            errdefer allocator.free(encodings);
-
-            return .{
-                .metadata = .{
-                    .type_ = physicalType(kind),
-                    .encodings = encodings,
-                    .path_in_schema = path,
-                    .codec = self.codec,
-                    .num_values = try safe.castTo(i64, num_entries),
-                    .total_uncompressed_size = try safe.castTo(i64, out.uncompressed_bytes),
-                    .total_compressed_size = try safe.castTo(i64, out.compressed_bytes),
-                    .data_page_offset = data_page_offset,
-                    .index_page_offset = null,
-                    .dictionary_page_offset = if (dict != null) self.start_offset else null,
-                    .statistics = chunk_stats.build(allocator, self.bounds.max_bound_len) catch return error.OutOfMemory,
-                },
-                .file_offset = self.start_offset,
-                .total_bytes = out.compressed_bytes,
-            };
+            return pages.finish(Elem(kind), self.path_in_schema, physicalType(kind), value_encoding, num_entries, &chunk_stats, self.bounds.max_bound_len);
         }
     };
 }
 
-test "a page of a nested column ends at the most entries that the reader takes" {
+test "a page of a nested column ends after the most entries it may have, and no row has more" {
     const allocator = std.testing.allocator;
-    // Null or empty lists, so there are no values. One slice serves as both levels.
-    const zeros = try allocator.alloc(u32, max_page_entries + 1);
-    defer allocator.free(zeros);
-    @memset(zeros, 0);
+    // Five null lists, a row each. One slice serves as both levels.
+    const zeros: [5]u32 = @splat(0);
     var pages = page_index_writer.PageIndexBuilder.init(allocator, .int32);
     defer pages.deinit();
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    const bounds: ChunkBounds = .{ .order = .int32, .max_bound_len = null };
-    const opts: NestedEncodingOpts = .{ .page_index = &pages };
-    var two_pages = try writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = zeros, .rep = zeros, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, opts);
-    defer two_pages.deinit(allocator);
+    const chunk: Chunk(.int32) = .{
+        .allocator = allocator,
+        .output = &discard.writer,
+        .path_in_schema = &.{"l"},
+        .vals = &.{},
+        .levels = .{ .def = &zeros, .rep = &zeros, .max_def = 3, .max_rep = 1 },
+        .start_offset = 4,
+        .codec = .uncompressed,
+        .bounds = .{ .order = .int32, .max_bound_len = null },
+        .opts = .{ .page_index = &pages },
+        .max_entries = 4,
+    };
+    var result = try chunk.write();
+    defer result.deinit(allocator);
     try std.testing.expectEqual(2, pages.entries.items.len);
-    try std.testing.expectEqual(@as(i64, max_page_entries), pages.entries.items[0].num_rows);
+    try std.testing.expectEqual(4, pages.entries.items[0].num_rows);
     try std.testing.expectEqual(1, pages.entries.items[1].num_rows);
 
-    // One row of all entries: a page takes the most entries, and not one more.
-    const one_row = zeros;
-    @memset(one_row[1..], 1);
-    const written = discard.fullCount();
-    try std.testing.expectError(error.ValueTooLarge, writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = one_row, .rep = one_row, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, .{}));
-    try std.testing.expectEqual(written, discard.fullCount());
-    const most = one_row[0..max_page_entries];
-    var one_page = try writeLeafChunk(.int32, allocator, &discard.writer, &.{"l"}, &.{}, .{ .def = most, .rep = most, .max_def = 3, .max_rep = 1 }, 4, .uncompressed, bounds, .{});
-    defer one_page.deinit(allocator);
+    // One row of five entries.
+    const one_row: [5]u32 = .{ 0, 1, 1, 1, 1 };
+    const levels: Levels = .{ .def = &one_row, .rep = &one_row, .max_def = 3, .max_rep = 1 };
+    try checkRows(levels, 5);
+    try std.testing.expectError(error.ValueTooLarge, checkRows(levels, 4));
 }

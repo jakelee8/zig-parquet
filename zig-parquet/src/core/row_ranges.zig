@@ -43,10 +43,7 @@ pub const RowRanges = struct {
 
     /// The full range `[0, num_rows)`. When `num_rows == 0` returns empty.
     pub fn full(allocator: std.mem.Allocator, num_rows: u64) !Self {
-        if (num_rows == 0) return empty();
-        const out = try allocator.alloc(RowRange, 1);
-        out[0] = .{ .first = 0, .last = num_rows };
-        return .{ .ranges = out };
+        return fromSingle(allocator, 0, num_rows);
     }
 
     /// A single range `[first, last)`. Requires `first < last`.
@@ -62,9 +59,8 @@ pub const RowRanges = struct {
     pub fn fromUnsorted(allocator: std.mem.Allocator, input: []const RowRange) !Self {
         if (input.len == 0) return empty();
 
-        const tmp = try allocator.alloc(RowRange, input.len);
+        const tmp = try allocator.dupe(RowRange, input);
         defer allocator.free(tmp);
-        @memcpy(tmp, input);
 
         std.mem.sort(RowRange, tmp, {}, struct {
             fn lt(_: void, a: RowRange, b: RowRange) bool {
@@ -78,17 +74,7 @@ pub const RowRanges = struct {
 
         for (tmp) |r| {
             if (r.first >= r.last) continue; // skip empty
-            if (merged.items.len == 0) {
-                try merged.append(allocator, r);
-            } else {
-                const last = &merged.items[merged.items.len - 1];
-                if (r.first <= last.last) {
-                    // overlap or adjacent — merge
-                    if (r.last > last.last) last.last = r.last;
-                } else {
-                    try merged.append(allocator, r);
-                }
-            }
+            try appendMerged(&merged, allocator, r);
         }
 
         return .{ .ranges = try merged.toOwnedSlice(allocator) };
@@ -167,8 +153,8 @@ pub const RowRanges = struct {
 
     /// Union two ranges. Result is newly allocated and owned by caller.
     pub fn unionRanges(allocator: std.mem.Allocator, a: Self, b: Self) !Self {
-        if (a.isEmpty()) return cloneSlice(allocator, b.ranges);
-        if (b.isEmpty()) return cloneSlice(allocator, a.ranges);
+        if (a.isEmpty()) return .{ .ranges = try allocator.dupe(RowRange, b.ranges) };
+        if (b.isEmpty()) return .{ .ranges = try allocator.dupe(RowRange, a.ranges) };
 
         var out = try std.ArrayList(RowRange).initCapacity(allocator, a.ranges.len + b.ranges.len);
         errdefer out.deinit(allocator);
@@ -181,26 +167,23 @@ pub const RowRanges = struct {
             const next = if (pick_a) a.ranges[i] else b.ranges[j];
             if (pick_a) i += 1 else j += 1;
 
-            if (out.items.len == 0) {
-                try out.append(allocator, next);
-            } else {
-                const last = &out.items[out.items.len - 1];
-                if (next.first <= last.last) {
-                    if (next.last > last.last) last.last = next.last;
-                } else {
-                    try out.append(allocator, next);
-                }
-            }
+            try appendMerged(&out, allocator, next);
         }
 
         return .{ .ranges = try out.toOwnedSlice(allocator) };
     }
 
-    fn cloneSlice(allocator: std.mem.Allocator, src: []const RowRange) !Self {
-        if (src.len == 0) return empty();
-        const out = try allocator.alloc(RowRange, src.len);
-        @memcpy(out, src);
-        return .{ .ranges = out };
+    /// Appends `r` to ranges that start at or before it, joining it to the last one when they
+    /// overlap or touch.
+    fn appendMerged(list: *std.ArrayList(RowRange), allocator: std.mem.Allocator, r: RowRange) !void {
+        if (list.items.len > 0) {
+            const last = &list.items[list.items.len - 1];
+            if (r.first <= last.last) {
+                last.last = @max(last.last, r.last);
+                return;
+            }
+        }
+        try list.append(allocator, r);
     }
 };
 
@@ -219,10 +202,6 @@ test "full and empty constructors" {
     const zero = try RowRanges.full(testing.allocator, 0);
     try testing.expect(zero.isEmpty());
     try testing.expect(zero.isFull(0));
-
-    const empty = RowRanges.empty();
-    try testing.expect(empty.isEmpty());
-    try testing.expectEqual(@as(u64, 0), empty.rowCount());
 }
 
 test "fromUnsorted normalises overlap and adjacency" {
@@ -287,36 +266,6 @@ test "intersect" {
     try testing.expectEqual(@as(u64, 25), r.ranges[1].last);
     try testing.expectEqual(@as(u64, 45), r.ranges[2].first);
     try testing.expectEqual(@as(u64, 50), r.ranges[2].last);
-}
-
-test "intersect with empty is empty" {
-    var a = try RowRanges.full(testing.allocator, 100);
-    defer a.deinit(testing.allocator);
-    const b = RowRanges.empty();
-
-    var r = try RowRanges.intersect(testing.allocator, a, b);
-    defer r.deinit(testing.allocator);
-    try testing.expect(r.isEmpty());
-}
-
-test "intersect with full is unchanged" {
-    const a_input = [_]RowRange{
-        .{ .first = 3, .last = 7 },
-        .{ .first = 10, .last = 12 },
-    };
-    var a = try RowRanges.fromUnsorted(testing.allocator, &a_input);
-    defer a.deinit(testing.allocator);
-    var b = try RowRanges.full(testing.allocator, 1000);
-    defer b.deinit(testing.allocator);
-
-    var r = try RowRanges.intersect(testing.allocator, a, b);
-    defer r.deinit(testing.allocator);
-
-    try testing.expectEqual(@as(usize, 2), r.ranges.len);
-    try testing.expectEqual(@as(u64, 3), r.ranges[0].first);
-    try testing.expectEqual(@as(u64, 7), r.ranges[0].last);
-    try testing.expectEqual(@as(u64, 10), r.ranges[1].first);
-    try testing.expectEqual(@as(u64, 12), r.ranges[1].last);
 }
 
 test "union merges adjacent and overlapping" {

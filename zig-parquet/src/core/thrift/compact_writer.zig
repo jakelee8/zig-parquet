@@ -122,6 +122,36 @@ pub const CompactWriter = struct {
         try self.writeFieldHeader(field_id, field_type);
     }
 
+    /// Write a field header and its value
+    pub fn writeI32Field(self: *Self, field_id: i16, value: i32) !void {
+        try self.writeFieldHeader(field_id, .i32);
+        try self.writeI32(value);
+    }
+
+    /// Write a field header and its value
+    pub fn writeI64Field(self: *Self, field_id: i16, value: i64) !void {
+        try self.writeFieldHeader(field_id, .i64);
+        try self.writeI64(value);
+    }
+
+    /// Write a field header and its value
+    pub fn writeDoubleField(self: *Self, field_id: i16, value: f64) !void {
+        try self.writeFieldHeader(field_id, .double);
+        try self.writeDouble(value);
+    }
+
+    /// Write a field header and its value, a binary or a string
+    pub fn writeBinaryField(self: *Self, field_id: i16, data: []const u8) !void {
+        try self.writeFieldHeader(field_id, .binary);
+        try self.writeBinary(data);
+    }
+
+    /// Write a field header and a list header. The caller writes the `size` elements.
+    pub fn writeListField(self: *Self, field_id: i16, element_type: Type, size: usize) !void {
+        try self.writeFieldHeader(field_id, .list);
+        try self.writeListHeader(element_type, safe.castTo(u32, size) catch return error.IntegerOverflow);
+    }
+
     /// Write a struct end marker (STOP field)
     pub fn writeStructEnd(self: *Self) !void {
         try self.writeByte(0x00);
@@ -159,71 +189,27 @@ pub const CompactWriter = struct {
 };
 
 // Tests
-test "varint encoding" {
+test "writes the bytes of the compact protocol" {
     var writer = CompactWriter.init(std.testing.allocator);
     defer writer.deinit();
 
-    // Test value: 300 = 0b100101100 encoded as 0xAC 0x02
     try writer.writeVarInt(300);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xAC, 0x02 }, writer.getWritten());
-}
-
-test "zigzag encoding" {
-    // 0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, 2 -> 4
-    try std.testing.expectEqual(@as(u64, 0), CompactWriter.zigzagEncode(0));
-    try std.testing.expectEqual(@as(u64, 1), CompactWriter.zigzagEncode(-1));
-    try std.testing.expectEqual(@as(u64, 2), CompactWriter.zigzagEncode(1));
-    try std.testing.expectEqual(@as(u64, 3), CompactWriter.zigzagEncode(-2));
-    try std.testing.expectEqual(@as(u64, 4), CompactWriter.zigzagEncode(2));
-}
-
-test "field header with delta" {
-    var writer = CompactWriter.init(std.testing.allocator);
-    defer writer.deinit();
-
-    // Field ID 1 with type i32 (5): delta=1, so byte = 0x15
+    for ([_]i32{ 0, -1, 1, -2, 2 }) |value| try writer.writeI32(value);
     try writer.writeFieldHeader(1, .i32);
-    try std.testing.expectEqualSlices(u8, &[_]u8{0x15}, writer.getWritten());
-}
-
-test "struct end" {
-    var writer = CompactWriter.init(std.testing.allocator);
-    defer writer.deinit();
-
     try writer.writeStructEnd();
-    try std.testing.expectEqualSlices(u8, &[_]u8{0x00}, writer.getWritten());
-}
-
-test "list header small" {
-    var writer = CompactWriter.init(std.testing.allocator);
-    defer writer.deinit();
-
-    // List of 3 i32s: size=3 in high nibble, type=5 in low nibble = 0x35
     try writer.writeListHeader(.i32, 3);
-    try std.testing.expectEqualSlices(u8, &[_]u8{0x35}, writer.getWritten());
-}
-
-test "binary encoding" {
-    var writer = CompactWriter.init(std.testing.allocator);
-    defer writer.deinit();
-
     try writer.writeBinary("hello");
-    // Length 5 as varint (0x05), then "hello"
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x05, 'h', 'e', 'l', 'l', 'o' }, writer.getWritten());
+
+    try std.testing.expectEqualSlices(u8, &.{ 0xAC, 0x02, 0, 1, 2, 3, 4, 0x15, 0x00, 0x35, 0x05, 'h', 'e', 'l', 'l', 'o' }, writer.getWritten());
 }
 
 test "round-trip zigzag" {
     const compact_reader = @import("compact.zig");
-
-    // Write a signed value
     var writer = CompactWriter.init(std.testing.allocator);
     defer writer.deinit();
 
     try writer.writeI32(-12345);
-
-    // Read it back
     var reader = compact_reader.CompactReader.init(writer.getWritten());
     const value = try reader.readI32();
-
     try std.testing.expectEqual(@as(i32, -12345), value);
 }

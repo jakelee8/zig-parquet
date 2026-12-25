@@ -32,6 +32,18 @@ pub const ChecksumOptions = struct {
     strict_checksum: bool = false,
 };
 
+/// Checks `body`, the page body as stored (compressed), against the page header's `crc` as
+/// `options` ask.
+pub fn checkPageCrc(options: ChecksumOptions, crc: ?i32, body: []const u8) error{ PageChecksumMismatch, MissingPageChecksum }!void {
+    if (!options.validate_page_checksum) return;
+    if (crc) |expected| {
+        const actual: i32 = @bitCast(std.hash.Crc32.hash(body));
+        if (actual != expected) return error.PageChecksumMismatch;
+    } else if (options.strict_checksum) {
+        return error.MissingPageChecksum;
+    }
+}
+
 /// Allocation limits for reading untrusted Parquet files.
 ///
 /// These limits help prevent denial-of-service attacks where a malicious
@@ -215,10 +227,8 @@ pub fn columnChunkRange(chunk: *const format.ColumnChunk) ReaderError!struct { s
     const meta = chunk.meta_data orelse return error.InvalidArgument;
     // Some writers set dictionary_page_offset=0 to mean "no dictionary" (0 is before the
     // PAR1 magic bytes).
-    const start: u64 = if (meta.dictionary_page_offset) |dict_off|
-        if (dict_off > 0) try safe.cast(dict_off) else try safe.cast(meta.data_page_offset)
-    else
-        try safe.cast(meta.data_page_offset);
+    const dict_off = meta.dictionary_page_offset orelse 0;
+    const start: u64 = try safe.cast(if (dict_off > 0) dict_off else meta.data_page_offset);
     const size: u64 = try safe.cast(meta.total_compressed_size);
     return .{ .start = start, .size = size };
 }
@@ -279,19 +289,10 @@ pub const PageIterator = struct {
 
     const Self = @This();
 
-    /// Compute CRC32 checksum for page data (per Parquet spec, covers compressed data)
-    fn computePageCrc(data: []const u8) i32 {
-        return @bitCast(std.hash.Crc32.hash(data));
-    }
-
     /// Initialize a page iterator
     pub fn init(allocator: std.mem.Allocator, page_data: []const u8) Self {
-        return .{
-            .page_data = page_data,
-            .pos = 0,
-            .allocator = allocator,
-            .checksum_options = .{}, // Default: no validation
-        };
+        // The default options validate no checksum.
+        return initWithOptions(allocator, page_data, .{});
     }
 
     /// Initialize a page iterator with checksum options
@@ -313,9 +314,7 @@ pub const PageIterator = struct {
 
         // Parse page header using Thrift
         var thrift_reader = thrift.CompactReader.init(self.page_data[self.pos..]);
-        const header = format.PageHeader.parse(self.allocator, &thrift_reader) catch |e| {
-            return e;
-        };
+        const header = try format.PageHeader.parse(self.allocator, &thrift_reader);
         errdefer freePageHeaderContents(self.allocator, &header);
 
         const header_end = std.math.add(usize, self.pos, thrift_reader.pos) catch return error.IntegerOverflow;
@@ -324,18 +323,10 @@ pub const PageIterator = struct {
         const compressed_size = safe.cast(header.compressed_page_size) catch return error.IntegerOverflow;
         if (compressed_size > self.page_data.len - header_end) return error.InvalidPageData;
 
-        const body = try safe.slice(self.page_data, header_end, compressed_size);
         const next_pos = header_end + compressed_size;
+        const body = self.page_data[header_end..next_pos];
 
-        // Validate CRC32 checksum if enabled
-        if (self.checksum_options.validate_page_checksum) {
-            if (header.crc) |expected_crc| {
-                const actual_crc = computePageCrc(body);
-                if (actual_crc != expected_crc) return error.PageChecksumMismatch;
-            } else if (self.checksum_options.strict_checksum) {
-                return error.MissingPageChecksum;
-            }
-        }
+        try checkPageCrc(self.checksum_options, header.crc, body);
 
         // Determine page type
         const is_dictionary = header.dictionary_page_header != null;
@@ -371,11 +362,7 @@ pub const PageIterator = struct {
         }
 
         var thrift_reader = thrift.CompactReader.init(self.page_data[self.pos..]);
-        const header = format.PageHeader.parse(self.allocator, &thrift_reader) catch |e| {
-            return e;
-        };
-
-        return header;
+        return try format.PageHeader.parse(self.allocator, &thrift_reader);
     }
 
     /// Check if there are more pages
@@ -461,79 +448,50 @@ pub const DictionarySet = struct {
         }
 
         // Decompress dictionary page if needed
-        const dict_data = if (codec != .uncompressed) blk: {
-            break :blk decompressData(self.allocator, dict_page_body, codec, uncompressed_size) catch
-                return error.DecompressionError;
-        } else dict_page_body;
+        const dict_data = if (codec != .uncompressed)
+            compress.decompress(self.allocator, dict_page_body, codec, uncompressed_size) catch
+                return error.DecompressionError
+        else
+            dict_page_body;
         defer if (codec != .uncompressed) self.allocator.free(dict_data);
 
         // Build appropriate dictionary based on physical type.
-        // Guard against re-initialization which would leak the existing dictionary.
-        if (physical_type) |pt| {
-            switch (pt) {
-                .byte_array => {
-                    if (self.string_dict != null) return error.InvalidPageData;
-                    self.string_dict = dictionary.StringDictionary.fromPlain(
+        switch (physical_type orelse return) {
+            .byte_array => try self.load(dictionary.StringDictionary, &self.string_dict, dict_data, num_values),
+            .fixed_len_byte_array => {
+                // type_length == 0 is valid but meaningless for FLBA; skip silently
+                const fixed_len = safe.cast(type_length orelse 0) catch return error.IntegerOverflow;
+                if (fixed_len > 0) {
+                    if (self.fixed_byte_array_dict != null) return error.InvalidPageData;
+                    self.fixed_byte_array_dict = dictionary.FixedByteArrayDictionary.fromPlain(
                         self.allocator,
                         dict_data,
                         num_values,
+                        fixed_len,
                     ) catch |e| return dictionaryError(e);
-                },
-                .fixed_len_byte_array => {
-                    // type_length == 0 is valid but meaningless for FLBA; skip silently
-                    const fixed_len = safe.cast(type_length orelse 0) catch return error.IntegerOverflow;
-                    if (fixed_len > 0) {
-                        if (self.fixed_byte_array_dict != null) return error.InvalidPageData;
-                        self.fixed_byte_array_dict = dictionary.FixedByteArrayDictionary.fromPlain(
-                            self.allocator,
-                            dict_data,
-                            num_values,
-                            fixed_len,
-                        ) catch |e| return dictionaryError(e);
-                    }
-                },
-                .int32 => {
-                    if (self.int32_dict != null) return error.InvalidPageData;
-                    self.int32_dict = dictionary.Int32Dictionary.fromPlain(
-                        self.allocator,
-                        dict_data,
-                        num_values,
-                    ) catch |e| return dictionaryError(e);
-                },
-                .int64 => {
-                    if (self.int64_dict != null) return error.InvalidPageData;
-                    self.int64_dict = dictionary.Int64Dictionary.fromPlain(
-                        self.allocator,
-                        dict_data,
-                        num_values,
-                    ) catch |e| return dictionaryError(e);
-                },
-                .float => {
-                    if (self.float32_dict != null) return error.InvalidPageData;
-                    self.float32_dict = dictionary.Float32Dictionary.fromPlain(
-                        self.allocator,
-                        dict_data,
-                        num_values,
-                    ) catch |e| return dictionaryError(e);
-                },
-                .double => {
-                    if (self.float64_dict != null) return error.InvalidPageData;
-                    self.float64_dict = dictionary.Float64Dictionary.fromPlain(
-                        self.allocator,
-                        dict_data,
-                        num_values,
-                    ) catch |e| return dictionaryError(e);
-                },
-                .int96 => {
-                    self.int96_dict = dictionary.Int96Dictionary.fromPlain(
-                        self.allocator,
-                        dict_data,
-                        num_values,
-                    ) catch |e| return dictionaryError(e);
-                },
-                else => {},
-            }
+                }
+            },
+            .int32 => try self.load(dictionary.Int32Dictionary, &self.int32_dict, dict_data, num_values),
+            .int64 => try self.load(dictionary.Int64Dictionary, &self.int64_dict, dict_data, num_values),
+            .float => try self.load(dictionary.Float32Dictionary, &self.float32_dict, dict_data, num_values),
+            .double => try self.load(dictionary.Float64Dictionary, &self.float64_dict, dict_data, num_values),
+            .int96 => {
+                // Unlike `load`, replaces a dictionary that is already set.
+                self.int96_dict = dictionary.Int96Dictionary.fromPlain(
+                    self.allocator,
+                    dict_data,
+                    num_values,
+                ) catch |e| return dictionaryError(e);
+            },
+            else => {},
         }
+    }
+
+    /// Builds the dictionary of `slot` from a PLAIN page. A second page for the slot is
+    /// rejected, as it would leak the first dictionary.
+    fn load(self: *Self, comptime Dictionary: type, slot: *?Dictionary, data: []const u8, num_values: usize) ReaderError!void {
+        if (slot.* != null) return error.InvalidPageData;
+        slot.* = Dictionary.fromPlain(self.allocator, data, num_values) catch |e| return dictionaryError(e);
     }
 
     /// Free all dictionaries
@@ -547,14 +505,3 @@ pub const DictionarySet = struct {
         if (self.fixed_byte_array_dict) |*d| d.deinit();
     }
 };
-
-/// Decompress data using the specified codec
-fn decompressData(
-    allocator: std.mem.Allocator,
-    compressed: []const u8,
-    codec: format.CompressionCodec,
-    uncompressed_size: usize,
-) ![]u8 {
-    if (codec == .uncompressed) return error.InvalidCompressionState;
-    return compress.decompress(allocator, compressed, codec, uncompressed_size);
-}

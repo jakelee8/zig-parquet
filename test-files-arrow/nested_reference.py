@@ -1,5 +1,5 @@
 """Write PyArrow's reading of nested columns as canonical text, for the nested-column test in
-zig-parquet/src/core/arrow_batch.zig.
+zig-parquet/src/core/arrow_batch/compare_test.zig.
 
 generate.py calls write("nested_reference.json") after generating the test files. To run it on
 its own (from test-files-arrow, with uv):

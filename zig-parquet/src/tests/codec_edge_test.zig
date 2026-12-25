@@ -64,7 +64,8 @@ test "codecs round-trip a page larger than 8 MiB" {
 }
 
 test "codecs round-trip a page of zeros" {
-    const data = try allocator.alloc(u8, 16 * 1024 * 1024);
+    // Zeros compress more than 1000 times, at any size from a few MiB.
+    const data = try allocator.alloc(u8, 4 * 1024 * 1024);
     defer allocator.free(data);
     @memset(data, 0);
     for (codecs) |codec| if (compress.isSupported(codec)) try expectRoundTrip(codec, data);

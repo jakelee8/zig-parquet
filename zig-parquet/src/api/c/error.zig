@@ -92,6 +92,28 @@ pub const ErrorContext = struct {
         self.message_len = slice.len;
     }
 
+    /// Records the error and returns its code, for an entry point to return.
+    pub fn fail(self: *ErrorContext, code: c_int, msg: []const u8) c_int {
+        self.setError(code, msg);
+        return code;
+    }
+
+    /// `fail` with a formatted message.
+    pub fn failFmt(self: *ErrorContext, code: c_int, comptime fmt: []const u8, args: anytype) c_int {
+        self.setErrorFmt(code, fmt, args);
+        return code;
+    }
+
+    /// `fail` with the code and name of `e`.
+    pub fn failWith(self: *ErrorContext, e: anyerror) c_int {
+        return self.fail(mapError(e), errorMessage(e));
+    }
+
+    /// `failWith`, with the message "<what> failed: <error name>".
+    pub fn failIn(self: *ErrorContext, comptime what: []const u8, e: anyerror) c_int {
+        return self.failFmt(mapError(e), what ++ " failed: {s}", .{errorMessage(e)});
+    }
+
     /// Return a null-terminated C string pointer into the message buffer.
     pub fn message(self: *const ErrorContext) [*:0]const u8 {
         if (self.message_len == 0) return "";

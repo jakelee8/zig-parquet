@@ -3,46 +3,33 @@
 //! Tests for edge cases: empty tables, single values, large strings, nulls, etc.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 test "read single_value.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/edge_cases/single_value.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/edge_cases/single_value.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata - single row
     try std.testing.expectEqual(@as(i64, 1), reader.metadata.num_rows);
 
     // Read the single value (42)
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqual(@as(i32, 42), rows[0].getColumn(0).?.asInt32().?);
 }
 
 test "read empty_table.parquet" {
-    const allocator = std.testing.allocator;
-
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/edge_cases/empty_table.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/edge_cases/empty_table.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata - zero rows (may still have 1 empty row group)
     try std.testing.expectEqual(@as(i64, 0), reader.metadata.num_rows);
@@ -56,23 +43,15 @@ test "read empty_table.parquet" {
 test "read large_strings.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/edge_cases/large_strings.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/edge_cases/large_strings.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata
     try std.testing.expectEqual(@as(i64, 10), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 10), rows.len);
 
@@ -95,23 +74,15 @@ test "read large_strings.parquet" {
 test "read nulls_and_empties.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/nulls_and_empties.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/basic/nulls_and_empties.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata
     try std.testing.expectEqual(@as(i64, 100), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 100), rows.len);
 
@@ -149,23 +120,15 @@ test "read nulls_and_empties.parquet" {
 test "read boundary_values.parquet" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/boundary_values.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/basic/boundary_values.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata
     try std.testing.expectEqual(@as(i64, 3), reader.metadata.num_rows);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 

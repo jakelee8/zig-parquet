@@ -9,31 +9,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
-    var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
-    const stderr = &stderr_writer.interface;
-
-    // Open the file
-    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err| {
-        try stderr.print("Error: Cannot open file '{s}': {}\n", .{ file_path, err });
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    const file = try helpers.openFile(io, file_path);
     defer file.close(io);
 
-    var reader = parquet.openFileDynamic(allocator, file, io, .{}) catch |err| {
-        try stderr.print("Error: Cannot read parquet file: {}\n", .{err});
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    var reader = try helpers.openReader(allocator, io, file, .{});
     defer reader.deinit();
 
     const schema = reader.getSchema();
-    if (schema.len == 0) {
-        try stderr.writeAll("Error: The file has an empty schema\n");
-        try stderr.flush();
-        std.process.exit(1);
-    }
+    if (schema.len == 0) try helpers.fail(io, "Error: The file has an empty schema\n", .{});
 
     // Print root
     const root = schema[0];
@@ -42,22 +25,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     // Print the leaf columns
     var leaves = try helpers.Leaves.init(allocator, schema, &.{});
     defer leaves.deinit();
-    var logical_type_buf: [64]u8 = undefined;
     for (leaves.columns, 0..) |leaf, i| {
         const elem = leaf.element;
         const prefix = if (i + 1 == leaves.columns.len) "└── " else "├── ";
 
-        const type_name = helpers.physicalTypeToString(leaf.physicalType());
-        const repetition = helpers.repetitionToString(elem.repetition_type);
-
-        try stdout.print("{s}{f}: {s}", .{ prefix, leaves.path(i), type_name });
-
-        if (elem.logical_type) |lt| {
-            const lt_str = lt.toDetailedString(&logical_type_buf);
-            try stdout.print("/{f}", .{helpers.text(lt_str)});
-        }
-
-        try stdout.print(" ({s})", .{repetition});
+        try stdout.print("{s}{f}: ", .{ prefix, leaves.path(i) });
+        try helpers.printColumnType(stdout, leaf);
 
         if (elem.type_ == .fixed_len_byte_array) {
             if (elem.type_length) |len| {

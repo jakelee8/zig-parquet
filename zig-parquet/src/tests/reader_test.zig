@@ -3,22 +3,18 @@
 //! Tests that read actual Parquet files and verify the data.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const format = parquet.format;
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
+
+const basic_types = "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet";
 
 test "read basic_types_plain_uncompressed.parquet" {
-    const allocator = std.testing.allocator;
-
-    // Open the test file
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file (run from zig-parquet dir): {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Verify metadata
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
@@ -27,52 +23,41 @@ test "read basic_types_plain_uncompressed.parquet" {
     // Schema should have 9 elements (1 root + 8 columns)
     try std.testing.expectEqual(@as(usize, 9), reader.metadata.schema.len);
 
-    // Check column names
-    try std.testing.expectEqual(@as(usize, 8), reader.getNumColumns());
-    try std.testing.expectEqualStrings("bool_col", reader.getLeafSchemaElement(0).?.name);
-    try std.testing.expectEqualStrings("int32_col", reader.getLeafSchemaElement(1).?.name);
-    try std.testing.expectEqualStrings("int64_col", reader.getLeafSchemaElement(2).?.name);
-    try std.testing.expectEqualStrings("float_col", reader.getLeafSchemaElement(3).?.name);
-    try std.testing.expectEqualStrings("double_col", reader.getLeafSchemaElement(4).?.name);
-    try std.testing.expectEqualStrings("string_col", reader.getLeafSchemaElement(5).?.name);
-    try std.testing.expectEqualStrings("binary_col", reader.getLeafSchemaElement(6).?.name);
-    try std.testing.expectEqualStrings("fixed_binary_col", reader.getLeafSchemaElement(7).?.name);
+    const columns = [_]struct { name: []const u8, type_: format.PhysicalType }{
+        .{ .name = "bool_col", .type_ = .boolean },
+        .{ .name = "int32_col", .type_ = .int32 },
+        .{ .name = "int64_col", .type_ = .int64 },
+        .{ .name = "float_col", .type_ = .float },
+        .{ .name = "double_col", .type_ = .double },
+        .{ .name = "string_col", .type_ = .byte_array },
+        .{ .name = "binary_col", .type_ = .byte_array },
+        .{ .name = "fixed_binary_col", .type_ = .fixed_len_byte_array },
+    };
+    try std.testing.expectEqual(columns.len, reader.getNumColumns());
 
     // Verify row group metadata
     const rg = reader.metadata.row_groups[0];
     try std.testing.expectEqual(@as(i64, 5), rg.num_rows);
-    try std.testing.expectEqual(@as(usize, 8), rg.columns.len);
+    try std.testing.expectEqual(columns.len, rg.columns.len);
 
-    // Verify column metadata
-    try std.testing.expectEqual(format.PhysicalType.boolean, rg.columns[0].meta_data.?.type_);
-    try std.testing.expectEqual(format.PhysicalType.int32, rg.columns[1].meta_data.?.type_);
-    try std.testing.expectEqual(format.PhysicalType.int64, rg.columns[2].meta_data.?.type_);
-    try std.testing.expectEqual(format.PhysicalType.float, rg.columns[3].meta_data.?.type_);
-    try std.testing.expectEqual(format.PhysicalType.double, rg.columns[4].meta_data.?.type_);
-    try std.testing.expectEqual(format.PhysicalType.byte_array, rg.columns[5].meta_data.?.type_);
-    try std.testing.expectEqual(format.PhysicalType.byte_array, rg.columns[6].meta_data.?.type_);
-    try std.testing.expectEqual(format.PhysicalType.fixed_len_byte_array, rg.columns[7].meta_data.?.type_);
+    for (columns, rg.columns, 0..) |column, chunk, i| {
+        errdefer std.debug.print("column {s}\n", .{column.name});
+        try std.testing.expectEqualStrings(column.name, reader.getLeafSchemaElement(i).?.name);
+        try std.testing.expectEqual(column.type_, chunk.meta_data.?.type_);
+    }
 }
 
 test "read int32 column values" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Read int32_col (column index 1)
     // Expected: [1, -2, 2147483647, -2147483648, None]
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -87,22 +72,14 @@ test "read int32 column values" {
 test "read int64 column values" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Read int64_col (column index 2)
     // Expected: [1, -2, 9223372036854775807, None, 0]
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -116,22 +93,14 @@ test "read int64 column values" {
 test "read float column values" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Read float_col (column index 3)
     // Expected: [1.5, -2.5, inf, -inf, None]
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -145,22 +114,14 @@ test "read float column values" {
 test "read double column values" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Read double_col (column index 4)
     // Expected: [1.5, -2.5, 1.7976931348623157e308, None, 0.0]
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -174,22 +135,14 @@ test "read double column values" {
 test "read string column values" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Read string_col (column index 5)
     // Expected: ["hello", "world", "", None, "🎉 unicode"]
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -203,22 +156,14 @@ test "read string column values" {
 test "read bool column values" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Read bool_col (column index 0)
     // Expected: [True, False, True, None, False]
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -232,22 +177,14 @@ test "read bool column values" {
 test "read binary column values" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Read binary_col (column index 6)
     // Expected: [b"\x00\x01\x02", b"", None, b"\xff" * 100, b"test"]
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -262,21 +199,13 @@ test "read binary column values" {
 test "read fixed_len_byte_array column values" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/basic/basic_types_plain_uncompressed.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open(basic_types);
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     // Read fixed_binary_col (column index 7) - 16-byte fixed length
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 

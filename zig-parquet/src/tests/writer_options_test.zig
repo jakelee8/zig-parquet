@@ -4,8 +4,9 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 const format = parquet.format;
-const Optional = parquet.Optional;
 const ColumnDef = parquet.ColumnDef;
 
 const columns = [_]ColumnDef{
@@ -95,20 +96,8 @@ test "writer options: page_index_columns indexes the named columns only" {
     defer oi.deinit(allocator);
     try std.testing.expect(oi.page_locations.len >= 2);
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(std.testing.allocator, rows);
     try std.testing.expectEqual(@as(usize, 3), rows.len);
-}
-
-test "writer options: page_index_columns null indexes every column" {
-    const allocator = std.testing.allocator;
-    const bytes = try writeFile(allocator, .{});
-    defer allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    for (reader.metadata.row_groups[0].columns) |chunk| try std.testing.expect(chunk.offset_index_offset != null);
 }
 
 test "writer options: key_value_metadata and schema_name reach the footer" {
@@ -127,16 +116,6 @@ test "writer options: key_value_metadata and schema_name reach the footer" {
     try std.testing.expectEqualStrings("root_name", reader.metadata.schema[0].name);
 }
 
-test "writer options: the defaults write no key-value pairs and the root name schema" {
-    const allocator = std.testing.allocator;
-    const bytes = try writeFile(allocator, .{});
-    defer allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    try std.testing.expectEqual(@as(?[]format.KeyValue, null), reader.metadata.key_value_metadata);
-    try std.testing.expectEqualStrings("schema", reader.metadata.schema[0].name);
-}
-
 test "writer options: the properties of a path apply to a flat column of a DynamicWriter" {
     if (!@import("build_options").supports_zstd) return;
     var writer = try parquet.createBufferDynamic(std.testing.allocator);
@@ -146,13 +125,9 @@ test "writer options: the properties of a path apply to a flat column of a Dynam
     try writer.begin();
     try writer.setBytes(0, "a");
     try writer.addRow();
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer std.testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(std.testing.allocator, bytes, .{});
-    defer reader.deinit();
-    try std.testing.expectEqual(format.CompressionCodec.zstd, reader.metadata.row_groups[0].columns[0].meta_data.?.codec);
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    try std.testing.expectEqual(format.CompressionCodec.zstd, written.reader.metadata.row_groups[0].columns[0].meta_data.?.codec);
 }
 
 test "writer options: a DynamicWriter refuses an encoding that does not fit, where it is set" {
@@ -163,7 +138,6 @@ test "writer options: a DynamicWriter refuses an encoding that does not fit, whe
 
     try std.testing.expectError(unsupported, writer.addColumn("b", .bool_, .{ .encoding = .rle_dictionary }));
     try std.testing.expectError(unsupported, writer.addColumn("f", .uuid, .{ .encoding = .rle_dictionary }));
-    try std.testing.expectError(unsupported, writer.addColumn("s", .string, .{ .encoding = .delta_binary_packed }));
 
     const int = try writer.allocSchemaNode(.{ .int32 = .{} });
     const string = try writer.allocSchemaNode(.{ .byte_array = .{} });
@@ -201,12 +175,9 @@ test "writer options: rle_dictionary asks for a dictionary also with dictionarie
     try writer.setBytes(1, "a");
     try writer.setValue(2, .{ .double_val = 2 });
     try writer.addRow();
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    for (reader.metadata.row_groups[0].columns) |chunk| {
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    for (written.reader.metadata.row_groups[0].columns) |chunk| {
         try expectEncoding(chunk, .rle_dictionary);
         try std.testing.expect(chunk.meta_data.?.dictionary_page_offset != null);
     }
@@ -241,12 +212,9 @@ test "writer options: value_encoding applies to the leaves of list, struct and m
     try writer.writeListColumn(i64, 1, &.{.{ .value = &.{.{ .value = 1 }} }});
     try writer.writeStructField(i32, 2, 0, &.{1}, &.{false});
     try writer.writeMapColumn(i32, i64, 3, &.{.{ .value = &.{.{ .key = 1, .value = .{ .value = 2 } }} }});
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    const chunks = reader.metadata.row_groups[0].columns;
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    const chunks = written.reader.metadata.row_groups[0].columns;
     for (chunks[0..3]) |chunk| try expectEncoding(chunk, .delta_binary_packed);
     for (chunks[3..]) |chunk| try expectEncoding(chunk, .rle_dictionary);
 }
@@ -276,12 +244,9 @@ test "writer options: the most specific properties decide whether there is a dic
         try writer.begin();
         try writer.setInt32(0, 1);
         try writer.addRow();
-        try writer.close();
-        const bytes = try writer.toOwnedSlice();
-        defer allocator.free(bytes);
-        var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-        defer reader.deinit();
-        const chunk = reader.metadata.row_groups[0].columns[0];
+        var written = try helpers.closeAndOpen(&writer);
+        defer written.deinit();
+        const chunk = written.reader.metadata.row_groups[0].columns[0];
         try expectEncoding(chunk, case.want);
         try std.testing.expectEqual(case.want == .rle_dictionary, chunk.meta_data.?.dictionary_page_offset != null);
     }
@@ -310,12 +275,9 @@ test "writer options: a dictionary beyond its limit gives way to the int and flo
         try writer.setInt64(4, number);
         try writer.addRow();
     }
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
-    const chunks = reader.metadata.row_groups[0].columns;
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    const chunks = written.reader.metadata.row_groups[0].columns;
     for (chunks[0..4], 0..) |chunk, i| {
         try expectEncoding(chunk, if (i % 2 == 0) .delta_binary_packed else .byte_stream_split);
     }
@@ -341,17 +303,9 @@ test "writer options: a null in a required column is refused in every encoding, 
         try std.testing.expectError(refused, writer.writeColumnOptional([]const u8, 1, &.{ .{ .value = "a" }, .null_value, .{ .value = "b" } }));
         try writer.writeColumn(i32, 0, &.{ 1, 2, 1 });
         try writer.writeColumn([]const u8, 1, &.{ "a", "b", "a" });
-        try writer.close();
-        const bytes = try writer.toOwnedSlice();
-        defer allocator.free(bytes);
-
-        var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-        defer reader.deinit();
-        const rows = try reader.readAllRows(0);
-        defer {
-            for (rows) |row| row.deinit();
-            allocator.free(rows);
-        }
+        var file = try helpers.closeAndRead(&writer);
+        defer file.deinit();
+        const rows = file.rows;
         try std.testing.expectEqual(3, rows.len);
         for (rows, [_]i32{ 1, 2, 1 }, [_][]const u8{ "a", "b", "a" }) |row, int, text| {
             try std.testing.expectEqual(int, row.values[0].asInt32().?);

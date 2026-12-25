@@ -16,18 +16,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
     const stderr = &stderr_writer.interface;
 
-    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err| {
-        try stderr.print("Error: Cannot open file '{s}': {}\n", .{ file_path, err });
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    const file = try helpers.openFile(io, file_path);
     defer file.close(io);
 
-    var reader = parquet.openFileDynamic(allocator, file, io, .{}) catch |err| {
-        try stderr.print("Error: Cannot read parquet file: {}\n", .{err});
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    var reader = try helpers.openReader(allocator, io, file, .{});
     defer reader.deinit();
 
     var leaves = try helpers.Leaves.init(allocator, reader.getSchema(), reader.metadata.row_groups);
@@ -69,8 +61,6 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
             total_pages += oi.page_locations.len;
 
             if (chunk.meta_data == null) continue;
-            const rg_num_rows = rg.num_rows;
-
             const boundary_str = if (ci_holder) |ci| boundaryOrderString(ci.boundary_order) else "n/a";
             try stdout.print(
                 "rg={d} col={d} ({f}): pages={d} boundary={s}\n",
@@ -81,7 +71,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
                 const end_row: i64 = if (i + 1 < oi.page_locations.len)
                     oi.page_locations[i + 1].first_row_index
                 else
-                    rg_num_rows;
+                    rg.num_rows;
                 try stdout.print("  page {d}: rows {d}..{d} offset={d} sz={d}", .{
                     i, loc.first_row_index, end_row, loc.offset, loc.compressed_page_size,
                 });

@@ -54,17 +54,13 @@ pub const DataPageHeader = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .i32);
-        try writer.writeI32(self.num_values);
+        try writer.writeI32Field(1, self.num_values);
 
-        try writer.writeFieldHeader(2, .i32);
-        try writer.writeI32(@intFromEnum(self.encoding));
+        try writer.writeI32Field(2, @intFromEnum(self.encoding));
 
-        try writer.writeFieldHeader(3, .i32);
-        try writer.writeI32(@intFromEnum(self.definition_level_encoding));
+        try writer.writeI32Field(3, @intFromEnum(self.definition_level_encoding));
 
-        try writer.writeFieldHeader(4, .i32);
-        try writer.writeI32(@intFromEnum(self.repetition_level_encoding));
+        try writer.writeI32Field(4, @intFromEnum(self.repetition_level_encoding));
 
         if (self.statistics) |*stats| {
             try writer.writeFieldHeader(5, .struct_);
@@ -128,18 +124,12 @@ pub const DataPageHeaderV2 = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        const fields = [_]i32{
-            self.num_values,
-            self.num_nulls,
-            self.num_rows,
-            @intFromEnum(self.encoding),
-            self.definition_levels_byte_length,
-            self.repetition_levels_byte_length,
-        };
-        for (fields, 1..) |value, id| {
-            try writer.writeFieldHeader(@intCast(id), .i32); // 1 to 6
-            try writer.writeI32(value);
-        }
+        try writer.writeI32Field(1, self.num_values);
+        try writer.writeI32Field(2, self.num_nulls);
+        try writer.writeI32Field(3, self.num_rows);
+        try writer.writeI32Field(4, @intFromEnum(self.encoding));
+        try writer.writeI32Field(5, self.definition_levels_byte_length);
+        try writer.writeI32Field(6, self.repetition_levels_byte_length);
         try writer.writeBoolField(7, self.is_compressed);
         if (self.statistics) |*stats| {
             try writer.writeFieldHeader(8, .struct_);
@@ -182,11 +172,9 @@ pub const DictionaryPageHeader = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .i32);
-        try writer.writeI32(self.num_values);
+        try writer.writeI32Field(1, self.num_values);
 
-        try writer.writeFieldHeader(2, .i32);
-        try writer.writeI32(@intFromEnum(self.encoding));
+        try writer.writeI32Field(2, @intFromEnum(self.encoding));
 
         if (self.is_sorted) {
             try writer.writeBoolField(3, true);
@@ -251,19 +239,13 @@ pub const PageHeader = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .i32);
-        try writer.writeI32(@intFromEnum(self.type_));
+        try writer.writeI32Field(1, @intFromEnum(self.type_));
 
-        try writer.writeFieldHeader(2, .i32);
-        try writer.writeI32(self.uncompressed_page_size);
+        try writer.writeI32Field(2, self.uncompressed_page_size);
 
-        try writer.writeFieldHeader(3, .i32);
-        try writer.writeI32(self.compressed_page_size);
+        try writer.writeI32Field(3, self.compressed_page_size);
 
-        if (self.crc) |c| {
-            try writer.writeFieldHeader(4, .i32);
-            try writer.writeI32(c);
-        }
+        if (self.crc) |c| try writer.writeI32Field(4, c);
 
         if (self.data_page_header) |*dph| {
             try writer.writeFieldHeader(5, .struct_);

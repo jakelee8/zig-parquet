@@ -14,6 +14,7 @@
 const std = @import("std");
 const parquet = @import("parquet");
 const build_options = @import("build_options");
+const helpers = @import("helpers.zig");
 
 const version = build_options.version;
 
@@ -35,40 +36,82 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
 
-    const command = args[1];
+    const name = args[1];
 
-    if (std.mem.eql(u8, command, "schema")) {
-        try runSchema(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "head")) {
-        try runHead(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "cat")) {
-        try runCat(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "stats")) {
-        try runStats(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "count")) {
-        try runCount(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "rowgroups")) {
-        try runRowgroups(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "size")) {
-        try runSize(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "column")) {
-        try runColumn(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "validate")) {
-        try runValidate(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "page-index")) {
-        try runPageIndex(allocator, io, args[2..]);
-    } else if (std.mem.eql(u8, command, "version") or std.mem.eql(u8, command, "--version")) {
+    if (std.meta.stringToEnum(Command, name)) |command| {
+        if (args.len < 3) try helpers.fail(io, "Error: {s} command requires a file path\n", .{name});
+        try runCommand(allocator, io, command, args[2..]);
+    } else if (std.mem.eql(u8, name, "version") or std.mem.eql(u8, name, "--version")) {
         try printVersion(io);
-    } else if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h")) {
+    } else if (std.mem.eql(u8, name, "--help") or std.mem.eql(u8, name, "-h")) {
         try printUsage(io);
     } else {
         var buf: [4096]u8 = undefined;
         var file_writer = std.Io.File.stderr().writerStreaming(io, &buf);
-        try file_writer.interface.print("Unknown command: {s}\n\n", .{command});
+        try file_writer.interface.print("Unknown command: {s}\n\n", .{name});
         try file_writer.interface.flush();
         try printUsage(io);
         std.process.exit(1);
     }
+}
+
+/// The commands that read a file.
+const Command = enum { schema, head, cat, stats, count, rowgroups, size, column, validate, @"page-index" };
+
+/// Runs `command` on `args`, the arguments after it, of which there is at least one.
+fn runCommand(allocator: std.mem.Allocator, io: std.Io, command: Command, args: []const [:0]const u8) !void {
+    const file_path = args[0];
+    const options = args[1..];
+    switch (command) {
+        .schema => try @import("commands/schema.zig").run(allocator, io, file_path),
+        .head => {
+            const num_rows = try numberOption(io, options, "-n") orelse 5;
+            try @import("commands/head.zig").run(allocator, io, file_path, num_rows);
+        },
+        .cat => {
+            var json_mode = false;
+            for (options) |arg| {
+                if (std.mem.eql(u8, arg, "--json")) json_mode = true;
+            }
+            const cat_cmd = @import("commands/cat.zig");
+            const max_values = try numberOption(io, options, "--max-values") orelse cat_cmd.default_max_values;
+            try cat_cmd.run(allocator, io, file_path, json_mode, max_values);
+        },
+        .stats => try @import("commands/stats.zig").run(allocator, io, file_path),
+        .count => try @import("commands/count.zig").run(allocator, io, file_path),
+        .rowgroups => try @import("commands/rowgroups.zig").run(allocator, io, file_path),
+        .size => try @import("commands/size.zig").run(allocator, io, file_path),
+        .column => try @import("commands/column.zig").run(allocator, io, file_path, options),
+        .validate => {
+            // The file is the last argument that is no option, wherever it stands.
+            var path: []const u8 = "";
+            var validate_checksum = true;
+            for (args) |arg| {
+                if (std.mem.eql(u8, arg, "--no-checksum")) {
+                    validate_checksum = false;
+                } else if (!std.mem.startsWith(u8, arg, "-")) {
+                    path = arg;
+                }
+            }
+            if (path.len == 0) try helpers.fail(io, "Error: validate command requires a file path\n", .{});
+            try @import("commands/validate.zig").run(allocator, io, path, .{ .validate_checksum = validate_checksum });
+        },
+        .@"page-index" => try @import("commands/page_index.zig").run(allocator, io, file_path),
+    }
+}
+
+/// The number after option `name`, or null when the option is absent or ends the arguments.
+/// Exits with an error when it is not a number.
+fn numberOption(io: std.Io, args: []const [:0]const u8, name: []const u8) !?usize {
+    var number: ?usize = null;
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 1) {
+        if (!std.mem.eql(u8, args[i], name)) continue;
+        i += 1;
+        number = std.fmt.parseInt(usize, args[i], 10) catch
+            try helpers.fail(io, "Error: invalid number '{s}'\n", .{args[i]});
+    }
+    return number;
 }
 
 fn printUsage(io: std.Io) !void {
@@ -124,144 +167,4 @@ fn printVersion(io: std.Io) !void {
     var file_writer = std.Io.File.stdout().writerStreaming(io, &buf);
     try file_writer.interface.print("pqi {s}\n", .{version});
     try file_writer.interface.flush();
-}
-
-fn runSchema(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: schema command requires a file path\n");
-    }
-    const schema_cmd = @import("commands/schema.zig");
-    try schema_cmd.run(allocator, io, args[0]);
-}
-
-fn runHead(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: head command requires a file path\n");
-    }
-
-    const file_path = args[0];
-    const num_rows = try numberOption(io, args[1..], "-n") orelse 5;
-
-    const head_cmd = @import("commands/head.zig");
-    try head_cmd.run(allocator, io, file_path, num_rows);
-}
-
-fn runCat(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: cat command requires a file path\n");
-    }
-
-    const file_path = args[0];
-    var json_mode = false;
-
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        }
-    }
-
-    const cat_cmd = @import("commands/cat.zig");
-    const max_values = try numberOption(io, args[1..], "--max-values") orelse cat_cmd.default_max_values;
-    try cat_cmd.run(allocator, io, file_path, json_mode, max_values);
-}
-
-/// The number after option `name`, or null when the option is absent or ends the arguments.
-/// Exits with an error when it is not a number.
-fn numberOption(io: std.Io, args: []const [:0]const u8, name: []const u8) !?usize {
-    var number: ?usize = null;
-    var i: usize = 0;
-    while (i + 1 < args.len) : (i += 1) {
-        if (!std.mem.eql(u8, args[i], name)) continue;
-        i += 1;
-        number = std.fmt.parseInt(usize, args[i], 10) catch {
-            var buf: [4096]u8 = undefined;
-            var file_writer = std.Io.File.stderr().writerStreaming(io, &buf);
-            try file_writer.interface.print("Error: invalid number '{s}'\n", .{args[i]});
-            try file_writer.interface.flush();
-            std.process.exit(1);
-        };
-    }
-    return number;
-}
-
-fn runStats(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: stats command requires a file path\n");
-    }
-    const stats_cmd = @import("commands/stats.zig");
-    try stats_cmd.run(allocator, io, args[0]);
-}
-
-fn runCount(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: count command requires a file path\n");
-    }
-    const count_cmd = @import("commands/count.zig");
-    try count_cmd.run(allocator, io, args[0]);
-}
-
-fn runRowgroups(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: rowgroups command requires a file path\n");
-    }
-    const rowgroups_cmd = @import("commands/rowgroups.zig");
-    try rowgroups_cmd.run(allocator, io, args[0]);
-}
-
-fn runSize(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: size command requires a file path\n");
-    }
-    const size_cmd = @import("commands/size.zig");
-    try size_cmd.run(allocator, io, args[0]);
-}
-
-fn runColumn(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: column command requires a file path\n");
-    }
-    const column_cmd = @import("commands/column.zig");
-    try column_cmd.run(allocator, io, args[0], args[1..]);
-}
-
-fn runPageIndex(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: page-index command requires a file path\n");
-    }
-    const page_index_cmd = @import("commands/page_index.zig");
-    try page_index_cmd.run(allocator, io, args[0]);
-}
-
-fn runValidate(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
-    if (args.len < 1) {
-        try stderrExit(io, "Error: validate command requires a file path\n");
-    }
-
-    var file_path: []const u8 = "";
-    var validate_checksum = true;
-
-    for (args) |arg| {
-        if (std.mem.eql(u8, arg, "--no-checksum")) {
-            validate_checksum = false;
-        } else if (!std.mem.startsWith(u8, arg, "-")) {
-            file_path = arg;
-        }
-    }
-
-    if (file_path.len == 0) {
-        try stderrExit(io, "Error: validate command requires a file path\n");
-    }
-
-    const validate_cmd = @import("commands/validate.zig");
-    try validate_cmd.runWithOptions(allocator, io, file_path, .{
-        .validate_checksum = validate_checksum,
-    });
-}
-
-fn stderrExit(io: std.Io, msg: []const u8) !noreturn {
-    var buf: [4096]u8 = undefined;
-    var file_writer = std.Io.File.stderr().writerStreaming(io, &buf);
-    try file_writer.interface.writeAll(msg);
-    try file_writer.interface.flush();
-    std.process.exit(1);
 }

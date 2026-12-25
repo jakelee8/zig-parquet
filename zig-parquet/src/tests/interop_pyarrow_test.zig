@@ -9,6 +9,9 @@ const parquet = @import("../lib.zig");
 const format = parquet.format;
 const Optional = parquet.Optional;
 const Interval = parquet.types.Interval;
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 const output_dir = "../test-files-arrow/interop";
 
@@ -19,6 +22,12 @@ fn ensureOutputDir() !void {
     };
 }
 
+/// Creates a file for test_interop.py in `output_dir`.
+fn createOutput(comptime name: []const u8) !std.Io.File {
+    try ensureOutputDir();
+    return std.Io.Dir.cwd().createFile(io, output_dir ++ "/" ++ name, .{});
+}
+
 // =============================================================================
 // Direction 1: Read PyArrow-generated files
 // =============================================================================
@@ -26,14 +35,9 @@ fn ensureOutputDir() !void {
 test "PyArrow interop: read UUID" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/uuid.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file (run from zig-parquet dir): {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/uuid.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
@@ -44,10 +48,7 @@ test "PyArrow interop: read UUID" {
     try std.testing.expectEqual(@as(?i32, 16), uuid_schema.type_length);
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -71,23 +72,15 @@ test "PyArrow interop: read UUID" {
 test "PyArrow interop: read ENUM" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/enum.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/enum.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     try std.testing.expectEqual(@as(i64, 5), reader.metadata.num_rows);
 
     // Read first column (dictionary-encoded strings)
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
     try std.testing.expectEqualStrings("RED", rows[0].getColumn(0).?.asBytes().?);
@@ -100,14 +93,9 @@ test "PyArrow interop: read ENUM" {
 test "PyArrow interop: read INT96 timestamp" {
     const allocator = std.testing.allocator;
 
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-arrow/logical_types/int96_timestamp.parquet", .{}) catch |err| {
-        std.debug.print("Could not open test file: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/logical_types/int96_timestamp.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     const expected_nanos = [_]?i64{
         1705314600000000000, // 2024-01-15 10:30:00 UTC
@@ -118,10 +106,7 @@ test "PyArrow interop: read INT96 timestamp" {
     };
 
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -143,9 +128,7 @@ test "PyArrow interop: read INT96 timestamp" {
 test "PyArrow interop: write ENUM" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/enum.parquet", .{});
+    const file = try createOutput("enum.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -169,9 +152,7 @@ test "PyArrow interop: write ENUM" {
 test "PyArrow interop: write BSON" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/bson.parquet", .{});
+    const file = try createOutput("bson.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -199,13 +180,11 @@ test "PyArrow interop: write BSON" {
 test "PyArrow interop: write UUID" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
     const uuid1 = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x56, 0x78, 0x12, 0x34, 0x56, 0x78 };
     const uuid2 = [_]u8{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
     const uuid3 = [_]u8{ 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x78, 0x90, 0xab, 0xcd, 0xef, 0x12, 0x34, 0x56, 0x78, 0x90 };
 
-    var file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/uuid.parquet", .{});
+    var file = try createOutput("uuid.parquet");
     defer file.close(io);
 
     var dw = try parquet.createFileDynamic(allocator, file, io);
@@ -229,9 +208,7 @@ test "PyArrow interop: write UUID" {
 test "PyArrow interop: write Interval" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    var file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/interval.parquet", .{});
+    var file = try createOutput("interval.parquet");
     defer file.close(io);
 
     var dw = try parquet.createFileDynamic(allocator, file, io);
@@ -259,9 +236,7 @@ test "PyArrow interop: write Interval" {
 test "PyArrow interop: write TimestampInt96" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    var file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/int96_timestamp.parquet", .{});
+    var file = try createOutput("int96_timestamp.parquet");
     defer file.close(io);
 
     // INT96 is a special physical type not exposed through the high-level Writer.
@@ -285,7 +260,14 @@ test "PyArrow interop: write TimestampInt96" {
     };
 
     const result = try column_writer.writeColumnChunkInt96OptionalWithPathArray(
-        allocator, writer, &.{"ts"}, &nano_vals, true, 4, .uncompressed, true,
+        allocator,
+        writer,
+        &.{"ts"},
+        &nano_vals,
+        true,
+        4,
+        .uncompressed,
+        true,
     );
     try ft.flush();
 
@@ -348,9 +330,7 @@ test "PyArrow interop: write TimestampInt96" {
 test "PyArrow interop: write Geometry" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/geometry.parquet", .{});
+    const file = try createOutput("geometry.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -383,9 +363,7 @@ test "PyArrow interop: write Geometry" {
 test "PyArrow interop: write Geography" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/geography.parquet", .{});
+    const file = try createOutput("geography.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -421,9 +399,7 @@ test "PyArrow interop: write Geography" {
 test "PyArrow interop: write primitives" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/primitives.parquet", .{});
+    const file = try createOutput("primitives.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -501,9 +477,7 @@ test "PyArrow interop: write primitives" {
 test "PyArrow interop: write small ints" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/small_ints.parquet", .{});
+    const file = try createOutput("small_ints.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -578,9 +552,7 @@ test "PyArrow interop: write small ints" {
 test "PyArrow interop: write temporal" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/temporal.parquet", .{});
+    const file = try createOutput("temporal.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -645,9 +617,7 @@ test "PyArrow interop: write temporal" {
 test "PyArrow interop: write decimal" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/decimal.parquet", .{});
+    const file = try createOutput("decimal.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -682,9 +652,7 @@ test "PyArrow interop: write decimal" {
 test "PyArrow interop: write float16" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/float16.parquet", .{});
+    const file = try createOutput("float16.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -713,17 +681,14 @@ test "PyArrow interop: write float16" {
 test "PyArrow interop: write nested" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    var file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/nested.parquet", .{});
+    var file = try createOutput("nested.parquet");
     defer file.close(io);
 
     var dw = try parquet.createFileDynamic(allocator, file, io);
     defer dw.deinit();
 
     // int_list: optional list of int32
-    const list_node = try dw.allocSchemaNode(.{ .optional =
-        try dw.allocSchemaNode(.{ .list = try dw.allocSchemaNode(.{ .int32 = .{} }) }) });
+    const list_node = try dw.allocSchemaNode(.{ .optional = try dw.allocSchemaNode(.{ .list = try dw.allocSchemaNode(.{ .int32 = .{} }) }) });
     try dw.addColumnNested("int_list", list_node, .{});
 
     // point: struct { x: i32, y: i32 }
@@ -781,9 +746,7 @@ test "PyArrow interop: write nested" {
 test "PyArrow interop: write bounds" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/bounds.parquet", .{});
+    const file = try createOutput("bounds.parquet");
     defer file.close(io);
 
     const columns = [_]parquet.ColumnDef{
@@ -826,9 +789,7 @@ test "PyArrow interop: write bounds" {
 test "PyArrow interop: unused bytes between column chunks" {
     const allocator = std.testing.allocator;
 
-    try ensureOutputDir();
-
-    const file = try std.Io.Dir.cwd().createFile(io, output_dir ++ "/unused_bytes.parquet", .{});
+    const file = try createOutput("unused_bytes.parquet");
     defer file.close(io);
 
     var writer = try parquet.writeToFile(allocator, file, io, &.{
@@ -963,10 +924,7 @@ fn expectEncodedRows(bytes: []const u8, all_null: bool) !void {
     var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
     defer reader.deinit();
     const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
+    defer freeRows(allocator, rows);
     try std.testing.expectEqual(encoded_rows, rows.len);
     for (rows, 0..) |row, i| {
         for (encoded_pairs, 0..) |pair, column| {

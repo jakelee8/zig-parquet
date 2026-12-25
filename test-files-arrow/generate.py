@@ -10,13 +10,19 @@ Usage:
     python generate.py --p0     # Generate only P0 (MVP) files
 """
 
+import argparse
+import hashlib
+import json
+import os
+import random
+import uuid as uuid_mod
+from datetime import date, datetime, time, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
-import os
-import json
-import hashlib
-import argparse
-from pathlib import Path
 
 # Output directory (same directory as this script)
 OUTPUT_DIR = Path(__file__).parent
@@ -25,14 +31,18 @@ OUTPUT_DIR = Path(__file__).parent
 def write_with_options(table: pa.Table, category: str, name: str, **kwargs) -> dict:
     """
     Write a table to a Parquet file with specified options.
-    
+
+    Without other options the file has no dictionary, no compression and
+    version 1.0 data pages.
+
     Returns metadata dict for manifest.
     """
     dir_path = OUTPUT_DIR / category
     dir_path.mkdir(exist_ok=True)
     
     file_path = dir_path / f"{name}.parquet"
-    pq.write_table(table, file_path, **kwargs)
+    options = {"use_dictionary": False, "compression": None, "data_page_version": "1.0", **kwargs}
+    pq.write_table(table, file_path, **options)
     
     # Read back metadata
     meta = pq.read_metadata(file_path)
@@ -94,12 +104,7 @@ def generate_basic_types_plain_uncompressed() -> dict:
         "binary_col": pa.array([b"\x00\x01\x02", b"", None, b"\xff" * 100, b"test"]),
         "fixed_binary_col": pa.array([uuid1, uuid2, uuid3, None, uuid4], type=uuid_type),
     })
-    return write_with_options(
-        table, "basic", "basic_types_plain_uncompressed",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "basic", "basic_types_plain_uncompressed")
 
 
 def generate_boundary_values() -> dict:
@@ -114,12 +119,7 @@ def generate_boundary_values() -> dict:
         "u32": pa.array([0, 4294967295, 2147483648], type=pa.uint32()),
         "u64": pa.array([0, 18446744073709551615, 9223372036854775808], type=pa.uint64()),
     })
-    return write_with_options(
-        table, "basic", "boundary_values",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "basic", "boundary_values")
 
 
 def generate_nulls_and_empties() -> dict:
@@ -130,12 +130,7 @@ def generate_nulls_and_empties() -> dict:
         "mixed": pa.array([None, "", "x", None, ""] * 20),
         "no_nulls": pa.array(["a", "b", "c"] * 33 + ["d"]),
     })
-    return write_with_options(
-        table, "basic", "nulls_and_empties",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "basic", "nulls_and_empties")
 
 
 # =============================================================================
@@ -151,8 +146,6 @@ def generate_dictionary_low_cardinality() -> dict:
     return write_with_options(
         table, "encodings", "dictionary_low_cardinality",
         use_dictionary=True,
-        compression=None,
-        data_page_version="1.0",
     )
 
 
@@ -164,8 +157,6 @@ def generate_dictionary_high_cardinality() -> dict:
     return write_with_options(
         table, "encodings", "dictionary_high_cardinality",
         use_dictionary=True,
-        compression=None,
-        data_page_version="1.0",
     )
 
 
@@ -180,7 +171,6 @@ def generate_delta_binary_packed_int32() -> dict:
     # - Random (varying deltas)
     # - Repeated (zero deltas)
     # - Boundary values
-    import random
     random.seed(42)
     
     sequential = list(range(1000))
@@ -196,16 +186,12 @@ def generate_delta_binary_packed_int32() -> dict:
     })
     return write_with_options(
         table, "encodings", "delta_binary_packed_int32",
-        use_dictionary=False,
-        compression=None,
         column_encoding="DELTA_BINARY_PACKED",
-        data_page_version="1.0",
     )
 
 
 def generate_delta_binary_packed_int64() -> dict:
     """DELTA_BINARY_PACKED encoding for INT64 values."""
-    import random
     random.seed(43)
     
     # Timestamps-like sequential values
@@ -220,17 +206,13 @@ def generate_delta_binary_packed_int64() -> dict:
     })
     return write_with_options(
         table, "encodings", "delta_binary_packed_int64",
-        use_dictionary=False,
-        compression=None,
         column_encoding="DELTA_BINARY_PACKED",
-        data_page_version="1.0",
     )
 
 
 def generate_delta_length_byte_array() -> dict:
     """DELTA_LENGTH_BYTE_ARRAY encoding for variable-length byte arrays."""
     # Lengths are delta-encoded, values are concatenated
-    import random
     random.seed(44)
     
     # Various string patterns
@@ -247,10 +229,7 @@ def generate_delta_length_byte_array() -> dict:
     })
     return write_with_options(
         table, "encodings", "delta_length_byte_array",
-        use_dictionary=False,
-        compression=None,
         column_encoding="DELTA_LENGTH_BYTE_ARRAY",
-        data_page_version="1.0",
     )
 
 
@@ -280,17 +259,12 @@ def generate_delta_byte_array() -> dict:
     })
     return write_with_options(
         table, "encodings", "delta_byte_array",
-        use_dictionary=False,
-        compression=None,
         column_encoding="DELTA_BYTE_ARRAY",
-        data_page_version="1.0",
     )
 
 
 def generate_byte_stream_split_float() -> dict:
     """BYTE_STREAM_SPLIT encoding for FLOAT values."""
-    import random
-    import math
     random.seed(45)
     
     # Various float patterns
@@ -307,16 +281,12 @@ def generate_byte_stream_split_float() -> dict:
     })
     return write_with_options(
         table, "encodings", "byte_stream_split_float",
-        use_dictionary=False,
-        compression=None,
         column_encoding="BYTE_STREAM_SPLIT",
-        data_page_version="1.0",
     )
 
 
 def generate_byte_stream_split_double() -> dict:
     """BYTE_STREAM_SPLIT encoding for DOUBLE values."""
-    import random
     random.seed(46)
     
     # Various double patterns  
@@ -331,16 +301,12 @@ def generate_byte_stream_split_double() -> dict:
     })
     return write_with_options(
         table, "encodings", "byte_stream_split_double",
-        use_dictionary=False,
-        compression=None,
         column_encoding="BYTE_STREAM_SPLIT",
-        data_page_version="1.0",
     )
 
 
 def generate_delta_with_nulls() -> dict:
     """Delta encodings with null values interspersed."""
-    import random
     random.seed(47)
     
     # INT32 with nulls - DELTA_BINARY_PACKED
@@ -351,10 +317,7 @@ def generate_delta_with_nulls() -> dict:
     })
     return write_with_options(
         table, "encodings", "delta_with_nulls_int",
-        use_dictionary=False,
-        compression=None,
         column_encoding="DELTA_BINARY_PACKED",
-        data_page_version="1.0",
     )
 
 
@@ -368,16 +331,12 @@ def generate_delta_strings_with_nulls() -> dict:
     })
     return write_with_options(
         table, "encodings", "delta_with_nulls_string",
-        use_dictionary=False,
-        compression=None,
         column_encoding="DELTA_LENGTH_BYTE_ARRAY",
-        data_page_version="1.0",
     )
 
 
 def generate_byte_stream_split_with_nulls() -> dict:
     """BYTE_STREAM_SPLIT with null values."""
-    import random
     random.seed(48)
     
     float_vals = [random.uniform(-100, 100) if i % 3 != 0 else None for i in range(1000)]
@@ -387,16 +346,12 @@ def generate_byte_stream_split_with_nulls() -> dict:
     })
     return write_with_options(
         table, "encodings", "byte_stream_split_with_nulls",
-        use_dictionary=False,
-        compression=None,
         column_encoding="BYTE_STREAM_SPLIT",
-        data_page_version="1.0",
     )
 
 
 def generate_byte_stream_split_int32() -> dict:
     """BYTE_STREAM_SPLIT encoding for INT32 values (Parquet 2024+)."""
-    import random
     random.seed(49)
     
     # Various int32 patterns
@@ -411,16 +366,12 @@ def generate_byte_stream_split_int32() -> dict:
     })
     return write_with_options(
         table, "encodings", "byte_stream_split_int32",
-        use_dictionary=False,
-        compression=None,
         column_encoding="BYTE_STREAM_SPLIT",
-        data_page_version="1.0",
     )
 
 
 def generate_byte_stream_split_int64() -> dict:
     """BYTE_STREAM_SPLIT encoding for INT64 values (Parquet 2024+)."""
-    import random
     random.seed(50)
     
     # Various int64 patterns
@@ -435,17 +386,12 @@ def generate_byte_stream_split_int64() -> dict:
     })
     return write_with_options(
         table, "encodings", "byte_stream_split_int64",
-        use_dictionary=False,
-        compression=None,
         column_encoding="BYTE_STREAM_SPLIT",
-        data_page_version="1.0",
     )
 
 
 def generate_byte_stream_split_float16() -> dict:
     """BYTE_STREAM_SPLIT encoding for FLOAT16 values (Parquet 2024+)."""
-    import random
-    import numpy as np
     random.seed(51)
     
     # Various float16 patterns
@@ -458,16 +404,12 @@ def generate_byte_stream_split_float16() -> dict:
     })
     return write_with_options(
         table, "encodings", "byte_stream_split_float16",
-        use_dictionary=False,
-        compression=None,
         column_encoding="BYTE_STREAM_SPLIT",
-        data_page_version="1.0",
     )
 
 
 def generate_byte_stream_split_flba() -> dict:
     """BYTE_STREAM_SPLIT encoding for FIXED_LEN_BYTE_ARRAY values (Parquet 2024+)."""
-    import random
     random.seed(52)
     
     # Fixed 8-byte arrays (like UUIDs first 8 bytes)
@@ -479,95 +421,47 @@ def generate_byte_stream_split_flba() -> dict:
     })
     return write_with_options(
         table, "encodings", "byte_stream_split_flba",
-        use_dictionary=False,
-        compression=None,
         column_encoding="BYTE_STREAM_SPLIT",
-        data_page_version="1.0",
     )
+
+
+def write_compression_sample(name: str, compression: str | None) -> dict:
+    """The same data under each codec."""
+    table = pa.table({
+        "repeated": pa.array(["AAAAAAAAAA"] * 10000),
+        "sequence": pa.array(list(range(10000))),
+    })
+    return write_with_options(table, "compression", name, compression=compression)
 
 
 def generate_compression_none() -> dict:
     """Baseline uncompressed data for compression comparison."""
-    table = pa.table({
-        "repeated": pa.array(["AAAAAAAAAA"] * 10000),
-        "sequence": pa.array(list(range(10000))),
-    })
-    return write_with_options(
-        table, "compression", "compression_none",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_compression_sample("compression_none", None)
 
 
 def generate_compression_zstd() -> dict:
     """zstd compressed data."""
-    table = pa.table({
-        "repeated": pa.array(["AAAAAAAAAA"] * 10000),
-        "sequence": pa.array(list(range(10000))),
-    })
-    return write_with_options(
-        table, "compression", "compression_zstd",
-        use_dictionary=False,
-        compression="zstd",
-        data_page_version="1.0",
-    )
+    return write_compression_sample("compression_zstd", "zstd")
 
 
 def generate_compression_gzip() -> dict:
     """gzip compressed data."""
-    table = pa.table({
-        "repeated": pa.array(["AAAAAAAAAA"] * 10000),
-        "sequence": pa.array(list(range(10000))),
-    })
-    return write_with_options(
-        table, "compression", "compression_gzip",
-        use_dictionary=False,
-        compression="gzip",
-        data_page_version="1.0",
-    )
+    return write_compression_sample("compression_gzip", "gzip")
 
 
 def generate_compression_snappy() -> dict:
     """Snappy compressed data."""
-    table = pa.table({
-        "repeated": pa.array(["AAAAAAAAAA"] * 10000),
-        "sequence": pa.array(list(range(10000))),
-    })
-    return write_with_options(
-        table, "compression", "compression_snappy",
-        use_dictionary=False,
-        compression="snappy",
-        data_page_version="1.0",
-    )
+    return write_compression_sample("compression_snappy", "snappy")
 
 
 def generate_compression_lz4() -> dict:
     """LZ4 compressed data."""
-    table = pa.table({
-        "repeated": pa.array(["AAAAAAAAAA"] * 10000),
-        "sequence": pa.array(list(range(10000))),
-    })
-    return write_with_options(
-        table, "compression", "compression_lz4",
-        use_dictionary=False,
-        compression="lz4",
-        data_page_version="1.0",
-    )
+    return write_compression_sample("compression_lz4", "lz4")
 
 
 def generate_compression_brotli() -> dict:
     """Brotli compressed data."""
-    table = pa.table({
-        "repeated": pa.array(["AAAAAAAAAA"] * 10000),
-        "sequence": pa.array(list(range(10000))),
-    })
-    return write_with_options(
-        table, "compression", "compression_brotli",
-        use_dictionary=False,
-        compression="brotli",
-        data_page_version="1.0",
-    )
+    return write_compression_sample("compression_brotli", "brotli")
 
 
 # =============================================================================
@@ -582,10 +476,7 @@ def generate_multiple_row_groups() -> dict:
     })
     return write_with_options(
         table, "structure", "multiple_row_groups",
-        use_dictionary=False,
-        compression=None,
         row_group_size=10000,  # 10 row groups
-        data_page_version="1.0",
     )
 
 
@@ -594,12 +485,7 @@ def generate_single_value() -> dict:
     table = pa.table({
         "col": pa.array([42], type=pa.int32()),
     })
-    return write_with_options(
-        table, "edge_cases", "single_value",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "edge_cases", "single_value")
 
 
 def generate_empty_table() -> dict:
@@ -607,12 +493,7 @@ def generate_empty_table() -> dict:
     table = pa.table({
         "col": pa.array([], type=pa.int32()),
     })
-    return write_with_options(
-        table, "edge_cases", "empty_table",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "edge_cases", "empty_table")
 
 
 def generate_large_strings() -> dict:
@@ -622,12 +503,7 @@ def generate_large_strings() -> dict:
         "medium": pa.array(["y" * 1000] * 10),
         "large": pa.array(["z" * 100000] * 10),
     })
-    return write_with_options(
-        table, "edge_cases", "large_strings",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "edge_cases", "large_strings")
 
 
 # =============================================================================
@@ -636,24 +512,15 @@ def generate_large_strings() -> dict:
 
 def generate_logical_string() -> dict:
     """STRING logical type (UTF8 annotation on BYTE_ARRAY)."""
-    from datetime import date, datetime, time, timezone
-    
     table = pa.table({
         "str_col": pa.array(["hello", "world", "", "unicode: 🎉", None], type=pa.string()),
         "str_required": pa.array(["a", "b", "c", "d", "e"], type=pa.string()),
     })
-    return write_with_options(
-        table, "logical_types", "string",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "logical_types", "string")
 
 
 def generate_logical_date() -> dict:
     """DATE logical type (days since epoch as INT32)."""
-    from datetime import date
-    
     table = pa.table({
         "date_col": pa.array([
             date(2024, 1, 15),
@@ -670,18 +537,11 @@ def generate_logical_date() -> dict:
             date(2024, 5, 5),
         ], type=pa.date32()),
     })
-    return write_with_options(
-        table, "logical_types", "date",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "logical_types", "date")
 
 
 def generate_logical_timestamp() -> dict:
     """TIMESTAMP logical types (millis/micros/nanos, with/without UTC)."""
-    from datetime import datetime, timezone
-    
     # Timestamps as microseconds since epoch (default for PyArrow)
     ts1 = datetime(2024, 1, 15, 10, 30, 0, tzinfo=timezone.utc)
     ts2 = datetime(1970, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -703,18 +563,11 @@ def generate_logical_timestamp() -> dict:
             datetime(2024, 1, 15, 10, 30, 0),
         ], type=pa.timestamp("us")),
     })
-    return write_with_options(
-        table, "logical_types", "timestamp",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "logical_types", "timestamp")
 
 
 def generate_logical_time() -> dict:
     """TIME logical types (millis/micros/nanos)."""
-    from datetime import time
-    
     t1 = time(10, 30, 0)
     t2 = time(0, 0, 0)
     t3 = time(23, 59, 59)
@@ -728,18 +581,11 @@ def generate_logical_time() -> dict:
         # TIME with nanoseconds
         "time_nanos": pa.array([t1, t2, t3, None, t4], type=pa.time64("ns")),
     })
-    return write_with_options(
-        table, "logical_types", "time",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "logical_types", "time")
 
 
 def generate_logical_decimal() -> dict:
     """DECIMAL logical type with various precisions."""
-    from decimal import Decimal
-    
     table = pa.table({
         # DECIMAL(9,2) - fits in INT32
         "decimal_9_2": pa.array([
@@ -766,18 +612,11 @@ def generate_logical_decimal() -> dict:
             Decimal("0.0000000000"),
         ], type=pa.decimal128(38, 10)),
     })
-    return write_with_options(
-        table, "logical_types", "decimal",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "logical_types", "decimal")
 
 
 def generate_logical_uuid() -> dict:
     """UUID logical type (FIXED_LEN_BYTE_ARRAY(16) with UUID annotation)."""
-    import uuid as uuid_mod
-    
     uuid1 = uuid_mod.UUID("12345678-1234-5678-1234-567812345678")
     uuid2 = uuid_mod.UUID("00000000-0000-0000-0000-000000000000")
     uuid3 = uuid_mod.UUID("ffffffff-ffff-ffff-ffff-ffffffffffff")
@@ -794,12 +633,7 @@ def generate_logical_uuid() -> dict:
         ], type=pa.uuid()),
     })
     
-    return write_with_options(
-        table, "logical_types", "uuid",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "logical_types", "uuid")
 
 
 def generate_logical_int_types() -> dict:
@@ -818,27 +652,12 @@ def generate_logical_int_types() -> dict:
         "uint32_col": pa.array([0, 2147483648, 4294967295, 1, None], type=pa.uint32()),
         "uint64_col": pa.array([0, 9223372036854775808, 18446744073709551615, 1, None], type=pa.uint64()),
     })
-    return write_with_options(
-        table, "logical_types", "int_types",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "logical_types", "int_types")
 
 
 def generate_logical_float16() -> dict:
     """FLOAT16 (half-precision float) logical type."""
-    import numpy as np
-    
-    # Create float16 values
-    f16_values = np.array([1.5, -2.25, 0.0, 65504.0, None], dtype=object)
-    # Convert to float16 where not None
-    f16_array = []
-    for v in f16_values:
-        if v is None:
-            f16_array.append(None)
-        else:
-            f16_array.append(np.float16(v))
+    f16_array = [None if v is None else np.float16(v) for v in [1.5, -2.25, 0.0, 65504.0, None]]
     
     # PyArrow 12+ has float16 type
     try:
@@ -848,22 +667,12 @@ def generate_logical_float16() -> dict:
     except AttributeError:
         # Fallback: store as fixed binary(2)
         print("  Note: PyArrow doesn't support float16, using binary(2)")
-        binary_values = []
-        for v in f16_array:
-            if v is None:
-                binary_values.append(None)
-            else:
-                binary_values.append(np.float16(v).tobytes())
+        binary_values = [None if v is None else v.tobytes() for v in f16_array]
         table = pa.table({
             "float16_col": pa.array(binary_values, type=pa.binary(2)),
         })
     
-    return write_with_options(
-        table, "logical_types", "float16",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "logical_types", "float16")
 
 
 def generate_logical_enum() -> dict:
@@ -881,8 +690,6 @@ def generate_logical_enum() -> dict:
     return write_with_options(
         table, "logical_types", "enum",
         use_dictionary=True,  # Use dictionary encoding for enum
-        compression=None,
-        data_page_version="1.0",
     )
 
 
@@ -901,12 +708,7 @@ def generate_logical_json() -> dict:
     table = pa.table({
         "json_col": pa.array(json_values, type=pa.large_string()),
     })
-    return write_with_options(
-        table, "logical_types", "json",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "logical_types", "json")
 
 
 # =============================================================================
@@ -919,8 +721,6 @@ def generate_interop_int96() -> dict:
     PyArrow writes timestamps as INT96 when use_deprecated_int96_timestamps=True.
     Each value is 12 bytes: 8-byte nanoseconds-of-day + 4-byte Julian day number.
     """
-    from datetime import datetime, timezone
-
     ts1 = datetime(2024, 1, 15, 10, 30, 0, tzinfo=timezone.utc)
     ts2 = datetime(1970, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
     ts3 = datetime(2000, 6, 15, 12, 0, 0, tzinfo=timezone.utc)
@@ -931,9 +731,6 @@ def generate_interop_int96() -> dict:
     })
     return write_with_options(
         table, "logical_types", "int96_timestamp",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
         use_deprecated_int96_timestamps=True,
     )
 
@@ -953,12 +750,7 @@ def generate_list_int() -> dict:
             [7, 8, 9, 10],
         ], type=pa.list_(pa.int32())),
     })
-    return write_with_options(
-        table, "nested", "list_int",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "list_int")
 
 
 def generate_list_nullable() -> dict:
@@ -972,12 +764,7 @@ def generate_list_nullable() -> dict:
             [None, None],
         ], type=pa.list_(pa.int32())),
     })
-    return write_with_options(
-        table, "nested", "list_nullable",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "list_nullable")
 
 
 def generate_list_of_list() -> dict:
@@ -991,12 +778,7 @@ def generate_list_of_list() -> dict:
             [[8], [9], [10]],
         ], type=pa.list_(pa.list_(pa.int32()))),
     })
-    return write_with_options(
-        table, "nested", "list_of_list",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "list_of_list")
 
 
 def generate_struct_simple() -> dict:
@@ -1016,12 +798,7 @@ def generate_struct_simple() -> dict:
             {"x": 7, "y": 8, "name": None},  # null field
         ], type=struct_type),
     })
-    return write_with_options(
-        table, "nested", "struct_simple",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "struct_simple")
 
 
 def generate_struct_nested() -> dict:
@@ -1044,12 +821,7 @@ def generate_struct_nested() -> dict:
             {"inner": {"a": 5, "b": 6}, "value": None},
         ], type=outer_type),
     })
-    return write_with_options(
-        table, "nested", "struct_nested",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "struct_nested")
 
 
 def generate_map_string_int() -> dict:
@@ -1063,12 +835,7 @@ def generate_map_string_int() -> dict:
             [("d", 4), ("e", 5), ("f", 6)],
         ], type=pa.map_(pa.string(), pa.int32())),
     })
-    return write_with_options(
-        table, "nested", "map_string_int",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "map_string_int")
 
 
 def generate_list_int64() -> dict:
@@ -1082,12 +849,7 @@ def generate_list_int64() -> dict:
             [0, 1],
         ], type=pa.list_(pa.int64())),
     })
-    return write_with_options(
-        table, "nested", "list_int64",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "list_int64")
 
 
 def generate_list_f32() -> dict:
@@ -1101,12 +863,7 @@ def generate_list_f32() -> dict:
             [3.14],
         ], type=pa.list_(pa.float32())),
     })
-    return write_with_options(
-        table, "nested", "list_f32",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "list_f32")
 
 
 def generate_map_string_string() -> dict:
@@ -1120,12 +877,7 @@ def generate_map_string_string() -> dict:
             [("a", ""), ("b", "test"), ("c", "unicode: 🎉")],
         ], type=pa.map_(pa.string(), pa.string())),
     })
-    return write_with_options(
-        table, "nested", "map_string_string",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "map_string_string")
 
 
 def generate_map_int_int() -> dict:
@@ -1139,12 +891,7 @@ def generate_map_int_int() -> dict:
             [(10, 1000), (20, 2000), (30, 3000)],
         ], type=pa.map_(pa.int32(), pa.int32())),
     })
-    return write_with_options(
-        table, "nested", "map_int_int",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "map_int_int")
 
 
 def generate_list_string() -> dict:
@@ -1158,12 +905,7 @@ def generate_list_string() -> dict:
             ["unicode: 🎉"],
         ], type=pa.list_(pa.string())),
     })
-    return write_with_options(
-        table, "nested", "list_string",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "list_string")
 
 
 def generate_list_float() -> dict:
@@ -1177,12 +919,7 @@ def generate_list_float() -> dict:
             [3.14159],
         ], type=pa.list_(pa.float64())),
     })
-    return write_with_options(
-        table, "nested", "list_float",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "list_float")
 
 
 def generate_list_bool() -> dict:
@@ -1196,12 +933,7 @@ def generate_list_bool() -> dict:
             [True, None, False],
         ], type=pa.list_(pa.bool_())),
     })
-    return write_with_options(
-        table, "nested", "list_bool",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "list_bool")
 
 
 def generate_list_struct() -> dict:
@@ -1216,12 +948,7 @@ def generate_list_struct() -> dict:
             [{"x": 7, "y": 8}, None],  # list with null struct element
         ], type=pa.list_(point_type)),
     })
-    return write_with_options(
-        table, "nested", "list_struct",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "list_struct")
 
 
 def generate_struct_with_list() -> dict:
@@ -1236,18 +963,11 @@ def generate_struct_with_list() -> dict:
             ["d", "e", "f"],
         ], type=pa.list_(pa.string())),
     })
-    return write_with_options(
-        table, "nested", "struct_with_list",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "struct_with_list")
 
 
 def generate_struct_with_temporal() -> dict:
     """Struct with temporal fields."""
-    from datetime import date, datetime, timezone
-    
     ts1 = datetime(2024, 1, 15, 10, 30, 0, tzinfo=timezone.utc)
     ts2 = datetime(2024, 2, 20, 14, 45, 30, tzinfo=timezone.utc)
     ts3 = datetime(2024, 3, 25, 8, 0, 0, tzinfo=timezone.utc)
@@ -1265,12 +985,7 @@ def generate_struct_with_temporal() -> dict:
             date(2024, 5, 5),
         ], type=pa.date32()),
     })
-    return write_with_options(
-        table, "nested", "struct_with_temporal",
-        use_dictionary=False,
-        compression=None,
-        data_page_version="1.0",
-    )
+    return write_with_options(table, "nested", "struct_with_temporal")
 
 
 # =============================================================================
@@ -1288,9 +1003,7 @@ def generate_dict_integers_flat() -> dict:
     return write_with_options(
         table, "encodings", "dict_integers_flat",
         use_dictionary=True,
-        compression=None,
         write_statistics=False,
-        data_page_version="1.0",
     )
 
 
@@ -1305,9 +1018,7 @@ def generate_dict_integers_list() -> dict:
     return write_with_options(
         table, "encodings", "dict_integers_list",
         use_dictionary=True,
-        compression=None,
         write_statistics=False,
-        data_page_version="1.0",
     )
 
 
@@ -1322,9 +1033,7 @@ def generate_dict_integers_mixed() -> dict:
     return write_with_options(
         table, "encodings", "dict_integers_mixed",
         use_dictionary=["category"],
-        compression=None,
         write_statistics=False,
-        data_page_version="1.0",
     )
 
 
@@ -1341,11 +1050,8 @@ def generate_multipage_large_column() -> dict:
     })
     return write_with_options(
         table, "multipage", "large_column",
-        use_dictionary=False,
-        compression=None,
         write_statistics=False,
         data_page_size=64 * 1024,
-        data_page_version="1.0",
     )
 
 
@@ -1364,12 +1070,9 @@ def generate_multipage_with_page_index() -> dict:
     })
     return write_with_options(
         table, "multipage", "with_page_index",
-        use_dictionary=False,
-        compression=None,
         write_statistics=True,
         row_group_size=num_rows,
         data_page_size=1024,
-        data_page_version="1.0",
         write_page_index=True,
     )
 
@@ -1381,19 +1084,15 @@ def generate_multipage_filter_bounds() -> dict:
     positive big-endian bytes, a page of `dbl` holds a NaN, and the low four
     bytes of the bounds of `i64` do not order as the values do.
     """
-    import decimal
-
     table = pa.table({
         "u32": pa.array([1, 5, 4294967294, 2, 10, 11, 12, 13], type=pa.uint32()),
-        "dec": pa.array([decimal.Decimal(v) for v in (-5, 3, 7, -9, 100, 101, 102, 103)],
+        "dec": pa.array([Decimal(v) for v in (-5, 3, 7, -9, 100, 101, 102, 103)],
                         type=pa.decimal128(25, 0)),
         "dbl": pa.array([1.0, float("nan"), 1.0, 1.0, 2.0, 2.0, 2.0, 2.0], type=pa.float64()),
         "i64": pa.array([5, 4294967296, 6, 7, 100, 101, 102, 103], type=pa.int64()),
     })
     return write_with_options(
         table, "multipage", "filter_bounds",
-        use_dictionary=False,
-        compression=None,
         data_page_size=1,
         write_batch_size=4,
         write_page_index=True,
@@ -1419,6 +1118,14 @@ def generate_manifest(files: list[dict]) -> None:
     print(f"\nManifest written to: {manifest_path}")
 
 
+def add_if_available(files: list[dict], what: str, generate) -> None:
+    """Add the file of `generate`, unless this PyArrow lacks `what`."""
+    try:
+        files.append(generate())
+    except Exception as e:
+        print(f"  Skipping {what} (not available): {e}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Generate Parquet test files")
     parser.add_argument("--p0", action="store_true", help="Generate only P0 (MVP) files")
@@ -1428,55 +1135,56 @@ def main():
     
     # P0: Basic files (always generated)
     print("Generating P0 files (basic)...")
-    files.append(generate_basic_types_plain_uncompressed())
-    files.append(generate_boundary_values())
-    files.append(generate_nulls_and_empties())
+    files += [
+        generate_basic_types_plain_uncompressed(),
+        generate_boundary_values(),
+        generate_nulls_and_empties(),
+    ]
     
     if not args.p0:
         # P1: Encodings
         print("\nGenerating P1 files (encodings)...")
-        files.append(generate_dictionary_low_cardinality())
-        files.append(generate_dictionary_high_cardinality())
+        files += [
+            generate_dictionary_low_cardinality(),
+            generate_dictionary_high_cardinality(),
+        ]
         
         # Delta encodings
         print("\nGenerating delta encoding files...")
-        files.append(generate_delta_binary_packed_int32())
-        files.append(generate_delta_binary_packed_int64())
-        files.append(generate_delta_length_byte_array())
-        files.append(generate_delta_byte_array())
-        files.append(generate_byte_stream_split_float())
-        files.append(generate_byte_stream_split_double())
-        files.append(generate_byte_stream_split_int32())
-        files.append(generate_byte_stream_split_int64())
-        files.append(generate_byte_stream_split_float16())
-        files.append(generate_byte_stream_split_flba())
-        files.append(generate_delta_with_nulls())
-        files.append(generate_delta_strings_with_nulls())
-        files.append(generate_byte_stream_split_with_nulls())
+        files += [
+            generate_delta_binary_packed_int32(),
+            generate_delta_binary_packed_int64(),
+            generate_delta_length_byte_array(),
+            generate_delta_byte_array(),
+            generate_byte_stream_split_float(),
+            generate_byte_stream_split_double(),
+            generate_byte_stream_split_int32(),
+            generate_byte_stream_split_int64(),
+            generate_byte_stream_split_float16(),
+            generate_byte_stream_split_flba(),
+            generate_delta_with_nulls(),
+            generate_delta_strings_with_nulls(),
+            generate_byte_stream_split_with_nulls(),
+        ]
         
         # Dictionary-encoded integers
         print("\nGenerating dictionary integer files...")
-        files.append(generate_dict_integers_flat())
-        files.append(generate_dict_integers_list())
-        files.append(generate_dict_integers_mixed())
+        files += [
+            generate_dict_integers_flat(),
+            generate_dict_integers_list(),
+            generate_dict_integers_mixed(),
+        ]
         
         # P1: Compression
         print("\nGenerating P1 files (compression)...")
-        files.append(generate_compression_none())
-        files.append(generate_compression_zstd())
-        files.append(generate_compression_gzip())
-        try:
-            files.append(generate_compression_snappy())
-        except Exception as e:
-            print(f"  Skipping snappy (not available): {e}")
-        try:
-            files.append(generate_compression_lz4())
-        except Exception as e:
-            print(f"  Skipping lz4 (not available): {e}")
-        try:
-            files.append(generate_compression_brotli())
-        except Exception as e:
-            print(f"  Skipping brotli (not available): {e}")
+        files += [
+            generate_compression_none(),
+            generate_compression_zstd(),
+            generate_compression_gzip(),
+        ]
+        add_if_available(files, "snappy", generate_compression_snappy)
+        add_if_available(files, "lz4", generate_compression_lz4)
+        add_if_available(files, "brotli", generate_compression_brotli)
         
         # P1: Structure
         print("\nGenerating P1 files (structure)...")
@@ -1484,34 +1192,41 @@ def main():
         
         # Multipage
         print("\nGenerating multipage files...")
-        files.append(generate_multipage_large_column())
-        files.append(generate_multipage_with_page_index())
-        files.append(generate_multipage_filter_bounds())
+        files += [
+            generate_multipage_large_column(),
+            generate_multipage_with_page_index(),
+            generate_multipage_filter_bounds(),
+        ]
         
         # Edge cases
         print("\nGenerating edge case files...")
-        files.append(generate_single_value())
-        files.append(generate_empty_table())
-        files.append(generate_large_strings())
+        files += [
+            generate_single_value(),
+            generate_empty_table(),
+            generate_large_strings(),
+        ]
         
         # Logical types (core)
         print("\nGenerating logical type files (core)...")
-        files.append(generate_logical_string())
-        files.append(generate_logical_date())
-        files.append(generate_logical_timestamp())
-        files.append(generate_logical_time())
+        files += [
+            generate_logical_string(),
+            generate_logical_date(),
+            generate_logical_timestamp(),
+            generate_logical_time(),
+        ]
         
         # Logical types (extended)
         print("\nGenerating logical type files (extended)...")
-        files.append(generate_logical_decimal())
-        files.append(generate_logical_uuid())
-        files.append(generate_logical_int_types())
-        try:
-            files.append(generate_logical_float16())
-        except Exception as e:
-            print(f"  Skipping float16 (not available): {e}")
-        files.append(generate_logical_enum())
-        files.append(generate_logical_json())
+        files += [
+            generate_logical_decimal(),
+            generate_logical_uuid(),
+            generate_logical_int_types(),
+        ]
+        add_if_available(files, "float16", generate_logical_float16)
+        files += [
+            generate_logical_enum(),
+            generate_logical_json(),
+        ]
         
         # Interop types (Phase 14)
         print("\nGenerating interop type files...")
@@ -1519,22 +1234,24 @@ def main():
         
         # Nested types (Phase 3 prep)
         print("\nGenerating nested type files...")
-        files.append(generate_list_int())
-        files.append(generate_list_nullable())
-        files.append(generate_list_of_list())
-        files.append(generate_list_int64())
-        files.append(generate_list_f32())
-        files.append(generate_list_string())
-        files.append(generate_list_float())
-        files.append(generate_list_bool())
-        files.append(generate_list_struct())
-        files.append(generate_struct_simple())
-        files.append(generate_struct_nested())
-        files.append(generate_struct_with_list())
-        files.append(generate_struct_with_temporal())
-        files.append(generate_map_string_int())
-        files.append(generate_map_string_string())
-        files.append(generate_map_int_int())
+        files += [
+            generate_list_int(),
+            generate_list_nullable(),
+            generate_list_of_list(),
+            generate_list_int64(),
+            generate_list_f32(),
+            generate_list_string(),
+            generate_list_float(),
+            generate_list_bool(),
+            generate_list_struct(),
+            generate_struct_simple(),
+            generate_struct_nested(),
+            generate_struct_with_list(),
+            generate_struct_with_temporal(),
+            generate_map_string_int(),
+            generate_map_string_string(),
+            generate_map_int_int(),
+        ]
     
     # Generate manifest
     generate_manifest(files)

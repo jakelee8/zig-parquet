@@ -231,6 +231,31 @@ pub fn writeDataPage(
     };
 }
 
+/// A data page v1 body: the repetition levels, the definition levels, `prefix` and
+/// `value_bytes`. Levels with a maximum of 0 are not read and not stored.
+pub fn levelledPage(
+    allocator: std.mem.Allocator,
+    rep_levels: []const u32,
+    max_rep_level: u8,
+    def_levels: []const u32,
+    max_def_level: u8,
+    prefix: []const u8,
+    value_bytes: []const u8,
+) PageWriteError![]u8 {
+    const rep: []const u8 = if (max_rep_level > 0)
+        try rle_encoder.encodeLevelsWithLength(allocator, rep_levels, max_rep_level)
+    else
+        &.{};
+    defer allocator.free(rep);
+    const def: []const u8 = if (max_def_level > 0)
+        try rle_encoder.encodeLevelsWithLength(allocator, def_levels, max_def_level)
+    else
+        &.{};
+    defer allocator.free(def);
+
+    return std.mem.concat(allocator, u8, &.{ rep, def, prefix, value_bytes });
+}
+
 /// Write a PLAIN data page with definition and repetition levels.
 pub fn writeDataPageWithLevels(
     allocator: std.mem.Allocator,
@@ -244,46 +269,8 @@ pub fn writeDataPageWithLevels(
     const encoded_values = try encodeValues(comptime physicalTypeOf(T), allocator, values, 0, .plain);
     defer allocator.free(encoded_values);
 
-    // Encode repetition levels with length prefix (if max_rep_level > 0)
-    var rep_level_data: ?[]u8 = null;
-    if (max_rep_level > 0) {
-        rep_level_data = try rle_encoder.encodeLevelsWithLength(allocator, rep_levels, max_rep_level);
-    }
-    defer if (rep_level_data) |d| allocator.free(d);
-
-    // Encode definition levels with length prefix (if max_def_level > 0)
-    // When max_def_level=0, all values are required and no def levels are stored
-    var def_level_data: ?[]u8 = null;
-    if (max_def_level > 0) {
-        def_level_data = try rle_encoder.encodeLevelsWithLength(allocator, def_levels, max_def_level);
-    }
-    defer if (def_level_data) |d| allocator.free(d);
-
-    // Calculate total size: rep_levels + def_levels + values
-    const rep_size = if (rep_level_data) |d| d.len else 0;
-    const def_size = if (def_level_data) |d| d.len else 0;
-    const total_size = rep_size + def_size + encoded_values.len;
-    const result = try allocator.alloc(u8, total_size);
-
-    var offset: usize = 0;
-
-    // Write repetition levels (if any)
-    if (rep_level_data) |d| {
-        @memcpy(result[offset..][0..d.len], d);
-        offset += d.len;
-    }
-
-    // Write definition levels (if any)
-    if (def_level_data) |d| {
-        @memcpy(result[offset..][0..d.len], d);
-        offset += d.len;
-    }
-
-    // Write values
-    @memcpy(result[offset..], encoded_values);
-
     return .{
-        .data = result,
+        .data = try levelledPage(allocator, rep_levels, max_rep_level, def_levels, max_def_level, "", encoded_values),
         .num_values = def_levels.len, // Total slots
         .num_non_null = values.len, // Actual values
     };

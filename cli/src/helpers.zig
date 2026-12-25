@@ -1,6 +1,27 @@
 const std = @import("std");
 const parquet = @import("parquet");
 
+/// Prints an error to stderr and ends the command with status 1.
+pub fn fail(io: std.Io, comptime format: []const u8, args: anytype) !noreturn {
+    var buf: [4096]u8 = undefined;
+    var file_writer = std.Io.File.stderr().writerStreaming(io, &buf);
+    try file_writer.interface.print(format, args);
+    try file_writer.interface.flush();
+    std.process.exit(1);
+}
+
+/// Opens the file of a command, or ends the command.
+pub fn openFile(io: std.Io, file_path: []const u8) !std.Io.File {
+    return std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err|
+        try fail(io, "Error: Cannot open file '{s}': {}\n", .{ file_path, err });
+}
+
+/// Reads the metadata of `file`, or ends the command.
+pub fn openReader(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, options: parquet.DynamicReaderOptions) !parquet.DynamicReader {
+    return parquet.openFileDynamic(allocator, file, io, options) catch |err|
+        try fail(io, "Error: Cannot read parquet file: {}\n", .{err});
+}
+
 /// Text that comes from a file, for `{f}`. Control characters and bytes that are not valid
 /// UTF-8 are written as escapes, so a file cannot send escape sequences to the terminal.
 pub fn text(bytes: []const u8) Text {
@@ -207,10 +228,8 @@ pub fn rowCount(row_groups: []const parquet.format.RowGroup) error{InvalidRowCou
 pub const limit_exceeded = "a page, a column or the row values exceed what pqi reads at once";
 
 /// Ends the command after a read met a limit.
-pub fn exitAtLimit(stderr: *std.Io.Writer) !noreturn {
-    try stderr.writeAll("Error: " ++ limit_exceeded ++ "\n");
-    try stderr.flush();
-    std.process.exit(1);
+pub fn exitAtLimit(io: std.Io) !noreturn {
+    try fail(io, "Error: " ++ limit_exceeded ++ "\n", .{});
 }
 
 /// Values that `ColumnReads` reads at once: they take about 800 MB.
@@ -257,19 +276,6 @@ pub const ColumnReads = struct {
     }
 };
 
-pub fn codecToString(codec: parquet.format.CompressionCodec) []const u8 {
-    return switch (codec) {
-        .uncompressed => "UNCOMPRESSED",
-        .snappy => "SNAPPY",
-        .gzip => "GZIP",
-        .lzo => "LZO",
-        .brotli => "BROTLI",
-        .lz4 => "LZ4",
-        .zstd => "ZSTD",
-        .lz4_raw => "LZ4_RAW",
-    };
-}
-
 pub fn physicalTypeToString(t: parquet.format.PhysicalType) []const u8 {
     return switch (t) {
         .boolean => "BOOLEAN",
@@ -284,14 +290,11 @@ pub fn physicalTypeToString(t: parquet.format.PhysicalType) []const u8 {
 }
 
 pub fn repetitionToString(r: ?parquet.format.RepetitionType) []const u8 {
-    if (r) |rep| {
-        return switch (rep) {
-            .required => "REQUIRED",
-            .optional => "OPTIONAL",
-            .repeated => "REPEATED",
-        };
-    }
-    return "REQUIRED";
+    return switch (r orelse .required) {
+        .required => "REQUIRED",
+        .optional => "OPTIONAL",
+        .repeated => "REPEATED",
+    };
 }
 
 pub fn encodingToString(e: parquet.format.Encoding) []const u8 {
@@ -306,6 +309,25 @@ pub fn encodingToString(e: parquet.format.Encoding) []const u8 {
         .rle_dictionary => "RLE_DICTIONARY",
         .byte_stream_split => "BYTE_STREAM_SPLIT",
     };
+}
+
+/// Writes the physical type, the logical type if any, and the repetition of a leaf column,
+/// such as `BYTE_ARRAY/STRING (OPTIONAL)`.
+pub fn printColumnType(writer: *std.Io.Writer, leaf: parquet.format.ColumnInfo) !void {
+    try writer.writeAll(physicalTypeToString(leaf.physicalType()));
+    if (leaf.element.logical_type) |lt| {
+        var buf: [64]u8 = undefined;
+        try writer.print("/{f}", .{text(lt.toDetailedString(&buf))});
+    }
+    try writer.print(" ({s})", .{repetitionToString(leaf.element.repetition_type)});
+}
+
+/// Writes the names of `encodings`, separated by commas.
+pub fn printEncodings(writer: *std.Io.Writer, encodings: []const parquet.format.Encoding) !void {
+    for (encodings, 0..) |encoding, i| {
+        if (i > 0) try writer.writeAll(", ");
+        try writer.writeAll(encodingToString(encoding));
+    }
 }
 
 pub fn printFileSize(writer: *std.Io.Writer, bytes: u64) !void {
@@ -342,56 +364,10 @@ pub fn printStatValue(writer: *std.Io.Writer, value: ?[]const u8, column: ?parqu
     const unsigned = parquet.format.isUnsigned(leaf.element.logical_type, leaf.element.converted_type);
 
     switch (leaf.physicalType()) {
-        .int32 => {
-            if (bytes.len >= 4) {
-                const val = std.mem.readInt(i32, bytes[0..4], .little);
-                if (unsigned) try writer.print("{}", .{@as(u32, @bitCast(val))}) else try writer.print("{}", .{val});
-            } else {
-                try printHex(writer, bytes);
-            }
-        },
-        .int64 => {
-            if (bytes.len >= 8) {
-                const val = std.mem.readInt(i64, bytes[0..8], .little);
-                if (unsigned) try writer.print("{}", .{@as(u64, @bitCast(val))}) else try writer.print("{}", .{val});
-            } else {
-                try printHex(writer, bytes);
-            }
-        },
-        .float => {
-            if (bytes.len >= 4) {
-                const bits = std.mem.readInt(u32, bytes[0..4], .little);
-                const val: f32 = @bitCast(bits);
-                if (std.math.isNan(val)) {
-                    try writer.writeAll("NaN");
-                } else if (std.math.isInf(val)) {
-                    try writer.writeAll(if (val < 0) "-inf" else "inf");
-                } else if (@abs(val) > 1e10 or (@abs(val) < 1e-4 and val != 0)) {
-                    try writer.print("{e:.4}", .{val});
-                } else {
-                    try writer.print("{d:.4}", .{val});
-                }
-            } else {
-                try printHex(writer, bytes);
-            }
-        },
-        .double => {
-            if (bytes.len >= 8) {
-                const bits = std.mem.readInt(u64, bytes[0..8], .little);
-                const val: f64 = @bitCast(bits);
-                if (std.math.isNan(val)) {
-                    try writer.writeAll("NaN");
-                } else if (std.math.isInf(val)) {
-                    try writer.writeAll(if (val < 0) "-inf" else "inf");
-                } else if (@abs(val) > 1e10 or (@abs(val) < 1e-4 and val != 0)) {
-                    try writer.print("{e:.4}", .{val});
-                } else {
-                    try writer.print("{d:.4}", .{val});
-                }
-            } else {
-                try printHex(writer, bytes);
-            }
-        },
+        .int32 => try printStatInt(i32, writer, bytes, unsigned),
+        .int64 => try printStatInt(i64, writer, bytes, unsigned),
+        .float => try printStatFloat(f32, writer, bytes),
+        .double => try printStatFloat(f64, writer, bytes),
         .boolean => {
             if (bytes.len >= 1) {
                 try writer.writeAll(if (bytes[0] != 0) "true" else "false");
@@ -414,11 +390,34 @@ pub fn printStatValue(writer: *std.Io.Writer, value: ?[]const u8, column: ?parqu
     }
 }
 
-pub fn printHex(writer: *std.Io.Writer, bytes: []const u8) !void {
-    try writer.writeAll("0x");
-    for (bytes) |b| {
-        try writer.print("{x:0>2}", .{b});
+/// An integer statistic, or its bytes in hex when there are too few.
+fn printStatInt(comptime T: type, writer: *std.Io.Writer, bytes: []const u8, unsigned: bool) !void {
+    if (bytes.len < @sizeOf(T)) return printHex(writer, bytes);
+    const val = std.mem.readInt(T, bytes[0..@sizeOf(T)], .little);
+    if (unsigned) {
+        try writer.print("{}", .{@as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(val))});
+    } else {
+        try writer.print("{}", .{val});
     }
+}
+
+/// A floating-point statistic, or its bytes in hex when there are too few.
+fn printStatFloat(comptime T: type, writer: *std.Io.Writer, bytes: []const u8) !void {
+    if (bytes.len < @sizeOf(T)) return printHex(writer, bytes);
+    const val: T = @bitCast(std.mem.readInt(@Int(.unsigned, @bitSizeOf(T)), bytes[0..@sizeOf(T)], .little));
+    if (std.math.isNan(val)) {
+        try writer.writeAll("NaN");
+    } else if (std.math.isInf(val)) {
+        try writer.writeAll(if (val < 0) "-inf" else "inf");
+    } else if (@abs(val) > 1e10 or (@abs(val) < 1e-4 and val != 0)) {
+        try writer.print("{e:.4}", .{val});
+    } else {
+        try writer.print("{d:.4}", .{val});
+    }
+}
+
+pub fn printHex(writer: *std.Io.Writer, bytes: []const u8) !void {
+    try writer.print("0x{x}", .{bytes});
 }
 
 pub fn isPrintableString(bytes: []const u8) bool {

@@ -58,18 +58,11 @@ pub const FileTarget = struct {
 
     fn fileWrite(ptr: *anyopaque, data: []const u8) WriteError!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        if (self.streaming_writer == null) {
-            self.streaming_writer = self.file.writerStreaming(self.io, &self.write_buffer);
-        }
-        if (self.streaming_writer) |*sw| {
-            sw.interface.writeAll(data) catch return error.WriteError;
-        }
+        self.writer().writeAll(data) catch return error.WriteError;
     }
 
     fn fileClose(ptr: *anyopaque) WriteError!void {
         const self: *Self = @ptrCast(@alignCast(ptr));
-        if (self.streaming_writer) |*sw| {
-            sw.interface.flush() catch return error.WriteError;
-        }
+        return self.flush();
     }
 };

@@ -13,25 +13,7 @@ pub fn build(b: *std.Build) void {
 
     const codecs = parseCodecs(codecs_str);
 
-    const build_options = b.addOptions();
-    build_options.addOption(bool, "enable_zstd", codecs.zstd);
-    build_options.addOption(bool, "enable_zig_zstd", codecs.zig_zstd);
-    build_options.addOption(bool, "supports_zstd", codecs.zstd or codecs.zig_zstd);
-    build_options.addOption(bool, "enable_snappy", codecs.snappy);
-    build_options.addOption(bool, "enable_zig_snappy", codecs.zig_snappy);
-    build_options.addOption(bool, "supports_snappy", codecs.snappy or codecs.zig_snappy);
-    build_options.addOption(bool, "enable_gzip", codecs.gzip);
-    build_options.addOption(bool, "enable_zig_gzip", codecs.zig_gzip);
-    build_options.addOption(bool, "supports_gzip", codecs.gzip or codecs.zig_gzip);
-    build_options.addOption(bool, "enable_lz4", codecs.lz4);
-    build_options.addOption(bool, "enable_zig_lz4", codecs.zig_lz4);
-    build_options.addOption(bool, "supports_lz4", codecs.lz4 or codecs.zig_lz4);
-    build_options.addOption(bool, "enable_brotli", codecs.brotli);
-    build_options.addOption(bool, "enable_zig_brotli", codecs.zig_brotli);
-    build_options.addOption(bool, "supports_brotli", codecs.brotli or codecs.zig_brotli);
-    build_options.addOption(bool, "wasm_exports", false);
-    build_options.addOption(bool, "enable_geospatial", true);
-    build_options.addOption([]const u8, "version", zon.version);
+    const build_options = buildOptions(b, codecs, .{});
 
     const deps = resolveDeps(b, codecs);
 
@@ -79,45 +61,7 @@ pub fn build(b: *std.Build) void {
     // WASM/WASI library (opt-in)
     const wasm_wasi = b.option(bool, "wasm_wasi", "Build WASM library for wasm32-wasi") orelse false;
     if (wasm_wasi) {
-        const wasi_target = b.resolveTargetQuery(.{
-            .cpu_arch = .wasm32,
-            .os_tag = .wasi,
-        });
-
-        const wasm_opts = b.addOptions();
-        wasm_opts.addOption(bool, "enable_zstd", codecs.zstd);
-        wasm_opts.addOption(bool, "enable_zig_zstd", codecs.zig_zstd);
-        wasm_opts.addOption(bool, "supports_zstd", codecs.zstd or codecs.zig_zstd);
-        wasm_opts.addOption(bool, "enable_snappy", codecs.snappy);
-        wasm_opts.addOption(bool, "enable_zig_snappy", codecs.zig_snappy);
-        wasm_opts.addOption(bool, "supports_snappy", codecs.snappy or codecs.zig_snappy);
-        wasm_opts.addOption(bool, "enable_gzip", codecs.gzip);
-        wasm_opts.addOption(bool, "enable_zig_gzip", codecs.zig_gzip);
-        wasm_opts.addOption(bool, "supports_gzip", codecs.gzip or codecs.zig_gzip);
-        wasm_opts.addOption(bool, "enable_lz4", codecs.lz4);
-        wasm_opts.addOption(bool, "enable_zig_lz4", codecs.zig_lz4);
-        wasm_opts.addOption(bool, "supports_lz4", codecs.lz4 or codecs.zig_lz4);
-        wasm_opts.addOption(bool, "enable_brotli", codecs.brotli);
-        wasm_opts.addOption(bool, "enable_zig_brotli", codecs.zig_brotli);
-        wasm_opts.addOption(bool, "supports_brotli", codecs.brotli or codecs.zig_brotli);
-        wasm_opts.addOption(bool, "wasm_exports", true);
-        wasm_opts.addOption(bool, "enable_geospatial", true);
-        wasm_opts.addOption([]const u8, "version", zon.version);
-
-        const wasi_mod = b.addModule("parquet_wasi", .{
-            .root_source_file = b.path("src/lib.zig"),
-            .target = wasi_target,
-            .optimize = optimize,
-        });
-        wasi_mod.addImport("build_options", wasm_opts.createModule());
-
-        const wasi_lib = b.addExecutable(.{
-            .name = "parquet_wasi",
-            .root_module = wasi_mod,
-        });
-
-        wasi_lib.entry = .disabled;
-        wasi_lib.rdynamic = true;
+        const wasi_lib = addWasm(b, "parquet_wasi", .wasi, optimize, codecs);
 
         configureCodecs(wasi_lib.root_module, deps, b);
 
@@ -127,47 +71,7 @@ pub fn build(b: *std.Build) void {
     // WASM freestanding library (opt-in, always no codecs)
     const wasm_freestanding = b.option(bool, "wasm_freestanding", "Build WASM library for wasm32-freestanding (no compression)") orelse false;
     if (wasm_freestanding) {
-        const freestanding_target = b.resolveTargetQuery(.{
-            .cpu_arch = .wasm32,
-            .os_tag = .freestanding,
-        });
-
-        const freestanding_opts = b.addOptions();
-        freestanding_opts.addOption(bool, "enable_zstd", false);
-        freestanding_opts.addOption(bool, "enable_zig_zstd", false);
-        freestanding_opts.addOption(bool, "supports_zstd", false);
-        freestanding_opts.addOption(bool, "enable_snappy", false);
-        freestanding_opts.addOption(bool, "enable_zig_snappy", false);
-        freestanding_opts.addOption(bool, "supports_snappy", false);
-        freestanding_opts.addOption(bool, "enable_gzip", false);
-        freestanding_opts.addOption(bool, "enable_zig_gzip", false);
-        freestanding_opts.addOption(bool, "supports_gzip", false);
-        freestanding_opts.addOption(bool, "enable_lz4", false);
-        freestanding_opts.addOption(bool, "enable_zig_lz4", false);
-        freestanding_opts.addOption(bool, "supports_lz4", false);
-        freestanding_opts.addOption(bool, "enable_brotli", false);
-        freestanding_opts.addOption(bool, "enable_zig_brotli", false);
-        freestanding_opts.addOption(bool, "supports_brotli", false);
-        freestanding_opts.addOption(bool, "wasm_exports", true);
-        freestanding_opts.addOption(bool, "enable_geospatial", true);
-        freestanding_opts.addOption([]const u8, "version", zon.version);
-
-        const freestanding_mod = b.addModule("parquet_freestanding", .{
-            .root_source_file = b.path("src/lib.zig"),
-            .target = freestanding_target,
-            .optimize = optimize,
-        });
-        freestanding_mod.addImport("build_options", freestanding_opts.createModule());
-
-        const freestanding_lib = b.addExecutable(.{
-            .name = "parquet_freestanding",
-            .root_module = freestanding_mod,
-        });
-
-        freestanding_lib.entry = .disabled;
-        freestanding_lib.rdynamic = true;
-
-        b.installArtifact(freestanding_lib);
+        b.installArtifact(addWasm(b, "parquet_freestanding", .freestanding, optimize, .none));
     }
 
     // Unit tests
@@ -214,15 +118,7 @@ pub fn build(b: *std.Build) void {
 
     // The library with `enable_geospatial` off: the writer keeps no geospatial statistics and writes no GeoParquet footer
     // (src/tests/no_geospatial_test.zig, which runs over this module only).
-    const no_geo_options = b.addOptions();
-    inline for (.{ "zstd", "snappy", "gzip", "lz4", "brotli" }) |codec| {
-        no_geo_options.addOption(bool, "enable_" ++ codec, false);
-        no_geo_options.addOption(bool, "enable_zig_" ++ codec, false);
-        no_geo_options.addOption(bool, "supports_" ++ codec, false);
-    }
-    no_geo_options.addOption(bool, "wasm_exports", false);
-    no_geo_options.addOption(bool, "enable_geospatial", false);
-    no_geo_options.addOption([]const u8, "version", zon.version);
+    const no_geo_options = buildOptions(b, .none, .{ .geospatial = false });
     const no_geo_lib = b.createModule(.{ .root_source_file = b.path("src/lib.zig"), .target = target, .optimize = optimize });
     no_geo_lib.addImport("build_options", no_geo_options.createModule());
     const no_geo_test_mod = b.createModule(.{ .root_source_file = b.path("src/tests/no_geospatial_test.zig"), .target = target, .optimize = optimize });
@@ -232,76 +128,50 @@ pub fn build(b: *std.Build) void {
 
     // WASM smoke test: compile both WASM targets (no codecs) to verify exports link
     const wasm_smoke_step = b.step("wasm-smoke", "Verify WASM targets compile and link");
-    {
-        const wasi_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
-        const wasi_opts = b.addOptions();
-        wasi_opts.addOption(bool, "enable_zstd", false);
-        wasi_opts.addOption(bool, "enable_zig_zstd", false);
-        wasi_opts.addOption(bool, "supports_zstd", false);
-        wasi_opts.addOption(bool, "enable_snappy", false);
-        wasi_opts.addOption(bool, "enable_zig_snappy", false);
-        wasi_opts.addOption(bool, "supports_snappy", false);
-        wasi_opts.addOption(bool, "enable_gzip", false);
-        wasi_opts.addOption(bool, "enable_zig_gzip", false);
-        wasi_opts.addOption(bool, "supports_gzip", false);
-        wasi_opts.addOption(bool, "enable_lz4", false);
-        wasi_opts.addOption(bool, "enable_zig_lz4", false);
-        wasi_opts.addOption(bool, "supports_lz4", false);
-        wasi_opts.addOption(bool, "enable_brotli", false);
-        wasi_opts.addOption(bool, "enable_zig_brotli", false);
-        wasi_opts.addOption(bool, "supports_brotli", false);
-        wasi_opts.addOption(bool, "wasm_exports", true);
-        wasi_opts.addOption(bool, "enable_geospatial", true);
-        wasi_opts.addOption([]const u8, "version", zon.version);
-        const wasi_mod = b.addModule("parquet_wasi_smoke", .{
-            .root_source_file = b.path("src/lib.zig"),
-            .target = wasi_target,
-            .optimize = optimize,
-        });
-        wasi_mod.addImport("build_options", wasi_opts.createModule());
-        const wasi_lib = b.addExecutable(.{
-            .name = "parquet_wasi_smoke",
-            .root_module = wasi_mod,
-        });
-        wasi_lib.entry = .disabled;
-        wasi_lib.rdynamic = true;
-        wasm_smoke_step.dependOn(&wasi_lib.step);
+    wasm_smoke_step.dependOn(&addWasm(b, "parquet_wasi_smoke", .wasi, optimize, .none).step);
+    wasm_smoke_step.dependOn(&addWasm(b, "parquet_free_smoke", .freestanding, optimize, .none).step);
+}
+
+/// The `build_options` import of one build of the library.
+fn buildOptions(
+    b: *std.Build,
+    codecs: Codecs,
+    features: struct { wasm_exports: bool = false, geospatial: bool = true },
+) *std.Build.Step.Options {
+    const options = b.addOptions();
+    inline for (codec_names) |codec| {
+        const c = @field(codecs, codec);
+        const zig = @field(codecs, "zig_" ++ codec);
+        options.addOption(bool, "enable_" ++ codec, c);
+        options.addOption(bool, "enable_zig_" ++ codec, zig);
+        options.addOption(bool, "supports_" ++ codec, c or zig);
     }
-    {
-        const free_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
-        const free_opts = b.addOptions();
-        free_opts.addOption(bool, "enable_zstd", false);
-        free_opts.addOption(bool, "enable_zig_zstd", false);
-        free_opts.addOption(bool, "supports_zstd", false);
-        free_opts.addOption(bool, "enable_snappy", false);
-        free_opts.addOption(bool, "enable_zig_snappy", false);
-        free_opts.addOption(bool, "supports_snappy", false);
-        free_opts.addOption(bool, "enable_gzip", false);
-        free_opts.addOption(bool, "enable_zig_gzip", false);
-        free_opts.addOption(bool, "supports_gzip", false);
-        free_opts.addOption(bool, "enable_lz4", false);
-        free_opts.addOption(bool, "enable_zig_lz4", false);
-        free_opts.addOption(bool, "supports_lz4", false);
-        free_opts.addOption(bool, "enable_brotli", false);
-        free_opts.addOption(bool, "enable_zig_brotli", false);
-        free_opts.addOption(bool, "supports_brotli", false);
-        free_opts.addOption(bool, "wasm_exports", true);
-        free_opts.addOption(bool, "enable_geospatial", true);
-        free_opts.addOption([]const u8, "version", zon.version);
-        const free_mod = b.addModule("parquet_free_smoke", .{
-            .root_source_file = b.path("src/lib.zig"),
-            .target = free_target,
-            .optimize = optimize,
-        });
-        free_mod.addImport("build_options", free_opts.createModule());
-        const free_lib = b.addExecutable(.{
-            .name = "parquet_free_smoke",
-            .root_module = free_mod,
-        });
-        free_lib.entry = .disabled;
-        free_lib.rdynamic = true;
-        wasm_smoke_step.dependOn(&free_lib.step);
-    }
+    options.addOption(bool, "wasm_exports", features.wasm_exports);
+    options.addOption(bool, "enable_geospatial", features.geospatial);
+    options.addOption([]const u8, "version", zon.version);
+    return options;
+}
+
+/// A wasm32 library with the C ABI exports. The module and the artifact are both `name`.
+/// The caller adds the C sources of `codecs`.
+fn addWasm(
+    b: *std.Build,
+    name: []const u8,
+    os_tag: std.Target.Os.Tag,
+    optimize: std.builtin.OptimizeMode,
+    codecs: Codecs,
+) *std.Build.Step.Compile {
+    const module = b.addModule(name, .{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = os_tag }),
+        .optimize = optimize,
+    });
+    module.addImport("build_options", buildOptions(b, codecs, .{ .wasm_exports = true }).createModule());
+
+    const exe = b.addExecutable(.{ .name = name, .root_module = module });
+    exe.entry = .disabled;
+    exe.rdynamic = true;
+    return exe;
 }
 
 // =========================================================================
@@ -320,28 +190,27 @@ const Codecs = struct {
     brotli: bool, // C brotli (opt-in via c-only or explicit codec name)
     zig_brotli: bool, // pure Zig brotli
 
+    const none: Codecs = .{ .zstd = false, .zig_zstd = false, .snappy = false, .zig_snappy = false, .gzip = false, .zig_gzip = false, .lz4 = false, .zig_lz4 = false, .brotli = false, .zig_brotli = false };
+
     fn anyC(self: Codecs) bool {
         return self.zstd or self.snappy or self.gzip or self.lz4 or self.brotli;
     }
 };
 
+const codec_names = .{ "zstd", "snappy", "gzip", "lz4", "brotli" };
+
+/// `all`, `c-only`, `zig-only`, or a list of names: `<codec>` for the Zig implementation,
+/// `c-<codec>` for the C one. Any other word selects nothing, as `none` does.
 fn parseCodecs(str: []const u8) Codecs {
-    if (std.mem.eql(u8, str, "all")) return .{ .zstd = true, .zig_zstd = true, .snappy = true, .zig_snappy = true, .gzip = true, .zig_gzip = true, .lz4 = true, .zig_lz4 = true, .brotli = true, .zig_brotli = true };
-    if (std.mem.eql(u8, str, "c-only")) return .{ .zstd = true, .zig_zstd = false, .snappy = true, .zig_snappy = false, .gzip = true, .zig_gzip = false, .lz4 = true, .zig_lz4 = false, .brotli = true, .zig_brotli = false };
-    if (std.mem.eql(u8, str, "none")) return .{ .zstd = false, .zig_zstd = false, .snappy = false, .zig_snappy = false, .gzip = false, .zig_gzip = false, .lz4 = false, .zig_lz4 = false, .brotli = false, .zig_brotli = false };
-    if (std.mem.eql(u8, str, "zig-only")) return .{ .zstd = false, .zig_zstd = true, .snappy = false, .zig_snappy = true, .gzip = false, .zig_gzip = true, .lz4 = false, .zig_lz4 = true, .brotli = false, .zig_brotli = true };
-    return .{
-        .zstd = containsCodec(str, "c-zstd"),
-        .zig_zstd = containsCodec(str, "zstd"),
-        .snappy = containsCodec(str, "c-snappy"),
-        .zig_snappy = containsCodec(str, "snappy"),
-        .gzip = containsCodec(str, "c-gzip"),
-        .zig_gzip = containsCodec(str, "gzip"),
-        .lz4 = containsCodec(str, "c-lz4"),
-        .zig_lz4 = containsCodec(str, "lz4"),
-        .brotli = containsCodec(str, "c-brotli"),
-        .zig_brotli = containsCodec(str, "brotli"),
-    };
+    const all = std.mem.eql(u8, str, "all");
+    const all_c = all or std.mem.eql(u8, str, "c-only");
+    const all_zig = all or std.mem.eql(u8, str, "zig-only");
+    var codecs: Codecs = .none;
+    inline for (codec_names) |codec| {
+        @field(codecs, codec) = all_c or containsCodec(str, "c-" ++ codec);
+        @field(codecs, "zig_" ++ codec) = all_zig or containsCodec(str, codec);
+    }
+    return codecs;
 }
 
 fn containsCodec(csv: []const u8, name: []const u8) bool {
@@ -405,13 +274,7 @@ fn configureCodecs(module: *std.Build.Module, deps: Deps, b: *std.Build) void {
     if (deps.brotli) |dep| {
         module.addIncludePath(dep.path("c/include"));
         addCImport(b, module, "brotli", &.{dep.path("c/include")});
-        for (brotli_common_sources) |src| {
-            module.addCSourceFile(.{ .file = dep.path(src), .flags = &.{} });
-        }
-        for (brotli_dec_sources) |src| {
-            module.addCSourceFile(.{ .file = dep.path(src), .flags = &.{} });
-        }
-        for (brotli_enc_sources) |src| {
+        for (brotli_common_sources ++ brotli_dec_sources ++ brotli_enc_sources) |src| {
             module.addCSourceFile(.{ .file = dep.path(src), .flags = &.{} });
         }
     }
@@ -432,13 +295,7 @@ fn configureCodecs(module: *std.Build.Module, deps: Deps, b: *std.Build) void {
     if (deps.zstd) |dep| {
         module.addIncludePath(dep.path("lib"));
         addCImport(b, module, "zstd", &.{dep.path("lib")});
-        for (zstd_common_sources) |src| {
-            module.addCSourceFile(.{ .file = dep.path(src), .flags = zstd_flags });
-        }
-        for (zstd_compress_sources) |src| {
-            module.addCSourceFile(.{ .file = dep.path(src), .flags = zstd_flags });
-        }
-        for (zstd_decompress_sources) |src| {
+        for (zstd_common_sources ++ zstd_compress_sources ++ zstd_decompress_sources) |src| {
             module.addCSourceFile(.{ .file = dep.path(src), .flags = zstd_flags });
         }
     }

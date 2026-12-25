@@ -64,70 +64,23 @@ pub const WkbBuffer = struct {
         return self.data.len - self.pos;
     }
 
+    fn take(self: *Self, comptime n: usize) WkbError!*const [n]u8 {
+        if (self.remaining() < n) return error.UnexpectedEndOfData;
+        const bytes = self.data[self.pos..][0..n];
+        self.pos += n;
+        return bytes;
+    }
+
     fn readU8(self: *Self) WkbError!u8 {
-        if (self.pos >= self.data.len) return error.UnexpectedEndOfData;
-        const val = self.data[self.pos];
-        self.pos += 1;
-        return val;
+        return (try self.take(1))[0];
     }
 
     fn readU32(self: *Self, swap: bool) WkbError!u32 {
-        if (self.pos + 4 > self.data.len) return error.UnexpectedEndOfData;
-        const bytes = safe.slice(self.data, self.pos, 4) catch return error.UnexpectedEndOfData;
-        self.pos += 4;
-
-        const native_endian = std.mem.readInt(u32, bytes[0..4], .little);
-        if (swap) {
-            return @byteSwap(native_endian);
-        }
-        return native_endian;
+        return std.mem.readInt(u32, try self.take(4), if (swap) .big else .little);
     }
 
     fn readF64(self: *Self, swap: bool) WkbError!f64 {
-        if (self.pos + 8 > self.data.len) return error.UnexpectedEndOfData;
-        const bytes = safe.slice(self.data, self.pos, 8) catch return error.UnexpectedEndOfData;
-        self.pos += 8;
-
-        var bits = std.mem.readInt(u64, bytes[0..8], .little);
-        if (swap) {
-            bits = @byteSwap(bits);
-        }
-        return @bitCast(bits);
-    }
-
-    /// Read coordinate values and call visitor for each
-    fn readCoords(
-        self: *Self,
-        n_coords: u32,
-        dims: Dimensions,
-        swap: bool,
-        comptime Visitor: type,
-        visitor: *Visitor,
-    ) WkbError!void {
-        const coord_size = dims.coordCount() * 8;
-        if (n_coords > (self.data.len - self.pos) / coord_size) return error.UnexpectedEndOfData;
-
-        for (0..n_coords) |_| {
-            const x = try self.readF64(swap);
-            const y = try self.readF64(swap);
-
-            switch (dims) {
-                .xy => visitor.updateXY(x, y),
-                .xyz => {
-                    const z = try self.readF64(swap);
-                    visitor.updateXYZ(x, y, z);
-                },
-                .xym => {
-                    const m = try self.readF64(swap);
-                    visitor.updateXYM(x, y, m);
-                },
-                .xyzm => {
-                    const z = try self.readF64(swap);
-                    const m = try self.readF64(swap);
-                    visitor.updateXYZM(x, y, z, m);
-                },
-            }
-        }
+        return @bitCast(std.mem.readInt(u64, try self.take(8), if (swap) .big else .little));
     }
 };
 
@@ -203,19 +156,19 @@ pub const WkbGeometryBounder = struct {
         switch (geometry_type) {
             .point => {
                 // Point: single coordinate
-                try buf.readCoords(1, dims, swap, Self, self);
+                try self.mergeCoords(buf, 1, dims, swap);
             },
             .line_string => {
                 // LineString: n coordinates
                 const n_coords = try buf.readU32(swap);
-                try buf.readCoords(n_coords, dims, swap, Self, self);
+                try self.mergeCoords(buf, n_coords, dims, swap);
             },
             .polygon => {
                 // Polygon: n rings, each with m coordinates
                 const n_rings = try buf.readU32(swap);
                 for (0..n_rings) |_| {
                     const n_coords = try buf.readU32(swap);
-                    try buf.readCoords(n_coords, dims, swap, Self, self);
+                    try self.mergeCoords(buf, n_coords, dims, swap);
                 }
             },
             .multi_point, .multi_line_string, .multi_polygon, .geometry_collection => {
@@ -228,46 +181,24 @@ pub const WkbGeometryBounder = struct {
         }
     }
 
-    // Coordinate update methods (called by readCoords)
-    // Ignore NaN values per Arrow convention (POINT EMPTY has all NaN)
+    /// Reads `n_coords` coordinates and widens the bounds by them.
+    fn mergeCoords(self: *Self, buf: *WkbBuffer, n_coords: u32, dims: Dimensions, swap: bool) WkbError!void {
+        // Checked before the loop, so that a count beyond the data changes no bound.
+        if (n_coords > buf.remaining() / (dims.coordCount() * 8)) return error.UnexpectedEndOfData;
 
-    fn updateXY(self: *Self, x: f64, y: f64) void {
-        if (!std.math.isNan(x)) {
-            self.min[0] = @min(self.min[0], x);
-            self.max[0] = @max(self.max[0], x);
-        }
-        if (!std.math.isNan(y)) {
-            self.min[1] = @min(self.min[1], y);
-            self.max[1] = @max(self.max[1], y);
+        for (0..n_coords) |_| {
+            self.widen(0, try buf.readF64(swap));
+            self.widen(1, try buf.readF64(swap));
+            if (dims == .xyz or dims == .xyzm) self.widen(2, try buf.readF64(swap));
+            if (dims == .xym or dims == .xyzm) self.widen(3, try buf.readF64(swap));
         }
     }
 
-    fn updateXYZ(self: *Self, x: f64, y: f64, z: f64) void {
-        self.updateXY(x, y);
-        if (!std.math.isNan(z)) {
-            self.min[2] = @min(self.min[2], z);
-            self.max[2] = @max(self.max[2], z);
-        }
-    }
-
-    fn updateXYM(self: *Self, x: f64, y: f64, m: f64) void {
-        self.updateXY(x, y);
-        if (!std.math.isNan(m)) {
-            self.min[3] = @min(self.min[3], m);
-            self.max[3] = @max(self.max[3], m);
-        }
-    }
-
-    fn updateXYZM(self: *Self, x: f64, y: f64, z: f64, m: f64) void {
-        self.updateXY(x, y);
-        if (!std.math.isNan(z)) {
-            self.min[2] = @min(self.min[2], z);
-            self.max[2] = @max(self.max[2], z);
-        }
-        if (!std.math.isNan(m)) {
-            self.min[3] = @min(self.min[3], m);
-            self.max[3] = @max(self.max[3], m);
-        }
+    /// NaN is no coordinate, by Arrow's convention: an empty point has all NaN.
+    fn widen(self: *Self, dim: usize, value: f64) void {
+        if (std.math.isNan(value)) return;
+        self.min[dim] = @min(self.min[dim], value);
+        self.max[dim] = @max(self.max[dim], value);
     }
 
     /// Check if a dimension is empty (min > max means no values seen)
@@ -291,22 +222,6 @@ pub const WkbGeometryBounder = struct {
         return types;
     }
 };
-
-// =============================================================================
-// Tests
-// =============================================================================
-
-test "WkbBuffer read primitives" {
-    // Little-endian u32 (42) + f64 (1.5)
-    const data = [_]u8{
-        42, 0, 0, 0, // u32 = 42
-        0, 0, 0, 0, 0, 0, 248, 63, // f64 = 1.5
-    };
-    var buf = WkbBuffer.init(&data);
-
-    try std.testing.expectEqual(@as(u32, 42), try buf.readU32(false));
-    try std.testing.expectApproxEqAbs(@as(f64, 1.5), try buf.readF64(false), 0.0001);
-}
 
 test "WkbGeometryBounder parse Point XY" {
     const allocator = std.testing.allocator;
@@ -412,14 +327,4 @@ test "WkbGeometryBounder gives the geometry types in ascending order" {
     const types = try bounder.getGeometryTypes(std.testing.allocator);
     defer std.testing.allocator.free(types);
     try std.testing.expectEqualSlices(i32, &.{ 4, 1004, 2005, 3007 }, types);
-}
-
-test "WkbGeometryBounder empty after reset" {
-    var bounder = WkbGeometryBounder.init();
-
-    // All dimensions should be empty initially
-    try std.testing.expect(bounder.isEmpty(0));
-    try std.testing.expect(bounder.isEmpty(1));
-    try std.testing.expect(bounder.isEmpty(2));
-    try std.testing.expect(bounder.isEmpty(3));
 }

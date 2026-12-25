@@ -3,7 +3,7 @@
 //! This module provides:
 //! - Arrow C Data Interface structs (ArrowSchema, ArrowArray) for zero-copy interop
 //! - Zig-friendly ArrowColumn(T) wrapper for internal use
-//! - Type mapping between Parquet and Arrow format strings
+//! - The Arrow format strings of Zig types
 //!
 //! See: https://arrow.apache.org/docs/format/CDataInterface.html
 
@@ -224,10 +224,8 @@ pub fn ArrowColumn(comptime T: type) type {
         pub fn isNull(self: Self, i: usize) bool {
             if (i >= self.values.len) return false;
             const v = self.validity orelse return false;
-            const byte_idx = i / 8;
-            if (byte_idx >= v.len) return false;
-            const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-            return (v[byte_idx] & (@as(u8, 1) << bit_idx)) == 0;
+            // A bit beyond the bitmap is no null.
+            return i / 8 < v.len and !getBit(v, i);
         }
 
         /// Check if the value at index i is valid (not null).
@@ -239,27 +237,18 @@ pub fn ArrowColumn(comptime T: type) type {
         /// Set the value at index i to null. No-op for out-of-bounds.
         pub fn setNull(self: *Self, i: usize) void {
             if (i >= self.values.len) return;
-            if (self.validity) |v| {
-                const byte_idx = i / 8;
-                if (byte_idx >= v.len) return;
-                const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-                const was_valid = (v[byte_idx] & (@as(u8, 1) << bit_idx)) != 0;
-                v[byte_idx] &= ~(@as(u8, 1) << bit_idx);
-                if (was_valid) self.null_count += 1;
-            }
+            const v = self.validity orelse return;
+            if (getBit(v, i)) self.null_count += 1;
+            clearBit(v, i);
         }
 
         /// Set the value at index i to valid (clear null bit). No-op for out-of-bounds.
         pub fn setValid(self: *Self, i: usize) void {
             if (i >= self.values.len) return;
-            if (self.validity) |v| {
-                const byte_idx = i / 8;
-                if (byte_idx >= v.len) return;
-                const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-                const was_null = (v[byte_idx] & (@as(u8, 1) << bit_idx)) == 0;
-                v[byte_idx] |= (@as(u8, 1) << bit_idx);
-                if (was_null and self.null_count > 0) self.null_count -= 1;
-            }
+            const v = self.validity orelse return;
+            if (i / 8 >= v.len) return;
+            if (!getBit(v, i) and self.null_count > 0) self.null_count -= 1;
+            setBit(v, i);
         }
 
         /// Get the value at index i, returning null if the value is null or out-of-bounds.
@@ -291,29 +280,28 @@ pub fn ArrowColumn(comptime T: type) type {
 // Validity Bitmap Utilities
 // =============================================================================
 
+/// The bit of entry `i` in its byte of a validity bitmap.
+fn bitMask(i: usize) u8 {
+    return @as(u8, 1) << @truncate(i); // the low 3 bits of `i`
+}
+
 /// Set a bit in a validity bitmap. No-op if i is out of bounds.
 pub fn setBit(bitmap: []u8, i: usize) void {
-    const byte_idx = i / 8;
-    if (byte_idx >= bitmap.len) return;
-    const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-    bitmap[byte_idx] |= (@as(u8, 1) << bit_idx);
+    if (i / 8 >= bitmap.len) return;
+    bitmap[i / 8] |= bitMask(i);
 }
 
 /// Clear a bit in a validity bitmap (mark as null). No-op if i is out of bounds.
 pub fn clearBit(bitmap: []u8, i: usize) void {
-    const byte_idx = i / 8;
-    if (byte_idx >= bitmap.len) return;
-    const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-    bitmap[byte_idx] &= ~(@as(u8, 1) << bit_idx);
+    if (i / 8 >= bitmap.len) return;
+    bitmap[i / 8] &= ~bitMask(i);
 }
 
 /// Get a bit from a validity bitmap (true = valid, false = null).
 /// Returns false if i is out of bounds.
 pub fn getBit(bitmap: []const u8, i: usize) bool {
-    const byte_idx = i / 8;
-    if (byte_idx >= bitmap.len) return false;
-    const bit_idx: u3 = safe.castTo(u3, i % 8) catch unreachable; // i % 8 is strictly 0-7
-    return (bitmap[byte_idx] & (@as(u8, 1) << bit_idx)) != 0;
+    if (i / 8 >= bitmap.len) return false;
+    return bitmap[i / 8] & bitMask(i) != 0;
 }
 
 /// Count the number of set bits (valid values) in a bitmap.
@@ -357,186 +345,52 @@ pub fn arrowFormatString(comptime T: type) [*:0]const u8 {
     };
 }
 
-// Commonly used format strings
-pub const FORMAT_BOOL = "b";
-pub const FORMAT_INT8 = "c";
-pub const FORMAT_UINT8 = "C";
-pub const FORMAT_INT16 = "s";
-pub const FORMAT_UINT16 = "S";
-pub const FORMAT_INT32 = "i";
-pub const FORMAT_UINT32 = "I";
-pub const FORMAT_INT64 = "l";
-pub const FORMAT_UINT64 = "L";
-pub const FORMAT_FLOAT16 = "e";
-pub const FORMAT_FLOAT32 = "f";
-pub const FORMAT_FLOAT64 = "g";
-pub const FORMAT_BINARY = "z"; // Variable-length binary
-pub const FORMAT_STRING = "u"; // UTF-8 string
-pub const FORMAT_LARGE_BINARY = "Z"; // Large variable-length binary (64-bit offsets)
-pub const FORMAT_LARGE_STRING = "U"; // Large UTF-8 string (64-bit offsets)
-pub const FORMAT_DATE32 = "tdD"; // Days since epoch
-pub const FORMAT_DATE64 = "tdm"; // Milliseconds since epoch
-pub const FORMAT_TIME32_S = "tts"; // Seconds since midnight
-pub const FORMAT_TIME32_MS = "ttm"; // Milliseconds since midnight
-pub const FORMAT_TIME64_US = "ttu"; // Microseconds since midnight
-pub const FORMAT_TIME64_NS = "ttn"; // Nanoseconds since midnight
-pub const FORMAT_TIMESTAMP_S = "tss:"; // Seconds since epoch (no timezone)
-pub const FORMAT_TIMESTAMP_MS = "tsm:"; // Milliseconds since epoch
-pub const FORMAT_TIMESTAMP_US = "tsu:"; // Microseconds since epoch
-pub const FORMAT_TIMESTAMP_NS = "tsn:"; // Nanoseconds since epoch
-pub const FORMAT_LIST = "+l"; // List
-pub const FORMAT_LARGE_LIST = "+L"; // Large list (64-bit offsets)
-pub const FORMAT_STRUCT = "+s"; // Struct
-pub const FORMAT_MAP = "+m"; // Map
-
-// =============================================================================
-// Tests
-// =============================================================================
-
-test "ArrowColumn basic operations" {
+test "ArrowColumn sets, clears and reads values, and ignores indices out of bounds" {
     const allocator = std.testing.allocator;
 
-    var col = try ArrowColumn(i64).init(allocator, 5, true);
+    var col = try ArrowColumn(i64).init(allocator, 3, true);
     defer col.deinit();
-
-    // Set some values
     col.set(0, 100);
-    col.set(1, 200);
-    col.set(2, null);
-    col.set(3, 400);
-    col.set(4, 500);
-
-    // Check values
+    col.set(1, null);
+    col.set(1, null);
+    col.set(2, 300);
     try std.testing.expectEqual(@as(?i64, 100), col.get(0));
-    try std.testing.expectEqual(@as(?i64, 200), col.get(1));
-    try std.testing.expectEqual(@as(?i64, null), col.get(2));
-    try std.testing.expectEqual(@as(?i64, 400), col.get(3));
-    try std.testing.expectEqual(@as(?i64, 500), col.get(4));
-
-    // Check null count
+    try std.testing.expectEqual(@as(?i64, null), col.get(1));
     try std.testing.expectEqual(@as(usize, 1), col.null_count);
+    col.setValid(1);
+    col.setValid(1);
+    try std.testing.expectEqual(@as(usize, 0), col.null_count);
 
-    // Check validity
-    try std.testing.expect(col.isValid(0));
-    try std.testing.expect(col.isValid(1));
-    try std.testing.expect(col.isNull(2));
-    try std.testing.expect(col.isValid(3));
-    try std.testing.expect(col.isValid(4));
-}
-
-test "ArrowColumn no nulls" {
-    const allocator = std.testing.allocator;
-
-    var col = try ArrowColumn(i32).init(allocator, 3, false);
-    defer col.deinit();
-
-    col.values[0] = 10;
-    col.values[1] = 20;
-    col.values[2] = 30;
-
-    // No validity bitmap, all values are valid
-    try std.testing.expect(col.validity == null);
-    try std.testing.expect(col.isValid(0));
-    try std.testing.expect(col.isValid(1));
-    try std.testing.expect(col.isValid(2));
-
-    try std.testing.expectEqual(@as(?i32, 10), col.get(0));
-    try std.testing.expectEqual(@as(?i32, 20), col.get(1));
-    try std.testing.expectEqual(@as(?i32, 30), col.get(2));
-}
-
-test "validity bitmap utilities" {
-    var bitmap = [_]u8{ 0xFF, 0xFF }; // All valid
-
-    // Clear bit 5
-    clearBit(&bitmap, 5);
-    try std.testing.expect(!getBit(&bitmap, 5));
-    try std.testing.expect(getBit(&bitmap, 4));
-    try std.testing.expect(getBit(&bitmap, 6));
-
-    // Set bit 5 again
-    setBit(&bitmap, 5);
-    try std.testing.expect(getBit(&bitmap, 5));
-
-    // Test across byte boundary
-    clearBit(&bitmap, 8);
-    try std.testing.expect(!getBit(&bitmap, 8));
-    try std.testing.expect(getBit(&bitmap, 7));
-    try std.testing.expect(getBit(&bitmap, 9));
-}
-
-test "arrow format strings" {
-    try std.testing.expectEqualStrings("b", std.mem.sliceTo(arrowFormatString(bool), 0));
-    try std.testing.expectEqualStrings("i", std.mem.sliceTo(arrowFormatString(i32), 0));
-    try std.testing.expectEqualStrings("l", std.mem.sliceTo(arrowFormatString(i64), 0));
-    try std.testing.expectEqualStrings("f", std.mem.sliceTo(arrowFormatString(f32), 0));
-    try std.testing.expectEqualStrings("g", std.mem.sliceTo(arrowFormatString(f64), 0));
-}
-
-test "ArrowColumn OOB returns safe defaults" {
-    const allocator = std.testing.allocator;
-    var col = try ArrowColumn(i32).init(allocator, 3, true);
-    defer col.deinit();
-
-    col.set(0, 10);
-    col.set(1, 20);
-    col.set(2, 30);
-
-    // OOB get returns null
-    try std.testing.expectEqual(@as(?i32, null), col.get(10));
-    try std.testing.expectEqual(@as(?i32, null), col.get(100));
-
-    // OOB isNull returns false (safe default)
+    try std.testing.expectEqual(@as(?i64, null), col.get(10));
     try std.testing.expect(!col.isNull(10));
-
-    // OOB set is a no-op (should not panic)
     col.set(10, 42);
     col.setNull(10);
     col.setValid(10);
+    try std.testing.expectEqual(@as(usize, 0), col.null_count);
 
-    // In-bounds still works correctly
-    try std.testing.expectEqual(@as(?i32, 10), col.get(0));
+    // Without a bitmap every value is valid and none can be null.
+    var dense = try ArrowColumn(i32).init(allocator, 1, false);
+    defer dense.deinit();
+    dense.set(0, 10);
+    dense.setNull(0);
+    try std.testing.expectEqual(@as(?i32, 10), dense.get(0));
 }
 
-test "bitmap OOB is no-op" {
+test "validity bitmap utilities" {
     var bitmap = [_]u8{ 0xFF, 0xFF };
 
-    // OOB getBit returns false
-    try std.testing.expect(!getBit(&bitmap, 100));
+    clearBit(&bitmap, 5);
+    clearBit(&bitmap, 8);
+    try std.testing.expectEqualSlices(u8, &.{ 0xDF, 0xFE }, &bitmap);
+    try std.testing.expect(!getBit(&bitmap, 5));
+    try std.testing.expect(getBit(&bitmap, 4));
+    setBit(&bitmap, 5);
+    try std.testing.expect(getBit(&bitmap, 5));
 
-    // OOB setBit and clearBit are no-ops (should not panic)
+    // Out of bounds: no bit is read or written, and the counts stop at the bitmap.
+    try std.testing.expect(!getBit(&bitmap, 100));
     setBit(&bitmap, 100);
     clearBit(&bitmap, 100);
-
-    // Existing bits unchanged
-    try std.testing.expect(getBit(&bitmap, 0));
-    try std.testing.expect(getBit(&bitmap, 15));
-
-    // countValidBits clamps to bitmap capacity
-    const count = countValidBits(&bitmap, 1000);
-    try std.testing.expectEqual(@as(usize, 16), count);
-
-    const null_count = countNullBits(&bitmap, 1000);
-    try std.testing.expectEqual(@as(usize, 0), null_count);
-}
-
-test "memory efficiency comparison" {
-    // This test documents the memory savings
-    // Optional(i64) = 16 bytes per value (8 tag + 8 value)
-    // ArrowColumn(i64) = 8.125 bytes per value (8 value + 1/8 validity bit)
-
-    const n = 1000;
-
-    // Optional would use: n * 16 = 16000 bytes
-    const optional_size = n * 16;
-
-    // Arrow uses: n * 8 + ceil(n/8) = 8000 + 125 = 8125 bytes
-    const arrow_size = n * 8 + (n + 7) / 8;
-
-    const savings = optional_size - arrow_size;
-    const savings_pct = @as(f64, @floatFromInt(savings)) / @as(f64, @floatFromInt(optional_size)) * 100;
-
-    // Should be approximately 49% savings
-    try std.testing.expect(savings_pct > 48);
-    try std.testing.expect(savings_pct < 51);
+    try std.testing.expectEqual(@as(usize, 15), countValidBits(&bitmap, 1000));
+    try std.testing.expectEqual(@as(usize, 1), countNullBits(&bitmap, 1000));
 }

@@ -24,10 +24,8 @@
 //! ```
 
 const std = @import("std");
-const io = std.testing.io;
 const safe = @import("safe.zig");
 const format = @import("format.zig");
-const thrift = @import("thrift/mod.zig");
 const column_writer = @import("column_writer.zig");
 const geo = @import("geo/mod.zig");
 const build_options = @import("build_options");
@@ -202,12 +200,8 @@ pub const Writer = struct {
     /// Supports: i32, i64, f32, f64, bool, []const u8
     /// Deprecated: Use writeColumnOptional with Optional(T) instead.
     pub fn writeColumn(self: *Self, comptime T: type, column_index: usize, values: []const T) WriterError!void {
-        // Convert to Optional and delegate to writeColumnOptional
-        const optional_values = self.allocator.alloc(Optional(T), values.len) catch return error.OutOfMemory;
+        const optional_values = try self.toOptionals(T, values);
         defer self.allocator.free(optional_values);
-        for (values, 0..) |v, i| {
-            optional_values[i] = Optional(T).from(v);
-        }
         return self.writeColumnOptional(T, column_index, optional_values);
     }
 
@@ -215,13 +209,16 @@ pub const Writer = struct {
     /// Supports: i32, i64, f32, f64, bool, []const u8
     /// Deprecated: Use writeColumnOptional with Optional(T) instead.
     pub fn writeColumnNullable(self: *Self, comptime T: type, column_index: usize, values: []const ?T) WriterError!void {
-        // Convert ?T to Optional(T) and delegate to writeColumnOptional
-        const optional_values = self.allocator.alloc(Optional(T), values.len) catch return error.OutOfMemory;
+        const optional_values = try self.toOptionals(T, values);
         defer self.allocator.free(optional_values);
-        for (values, 0..) |v, i| {
-            optional_values[i] = Optional(T).from(v);
-        }
         return self.writeColumnOptional(T, column_index, optional_values);
+    }
+
+    /// `values`, each a `T` or a `?T`, as optionals. The caller frees them.
+    fn toOptionals(self: *const Self, comptime T: type, values: anytype) error{OutOfMemory}![]Optional(T) {
+        const optionals = try self.allocator.alloc(Optional(T), values.len);
+        for (values, optionals) |v, *optional| optional.* = .from(v);
+        return optionals;
     }
 
     /// Write a column with Optional values (unified API).
@@ -264,12 +261,8 @@ pub const Writer = struct {
     /// Write a fixed length byte array column (non-nullable)
     /// Deprecated: Use writeColumnFixedByteArrayOptional with Optional([]const u8) instead.
     pub fn writeColumnFixedByteArray(self: *Self, column_index: usize, values: []const []const u8) WriterError!void {
-        // Convert to Optional and delegate to writeColumnFixedByteArrayOptional
-        const optional_values = self.allocator.alloc(Optional([]const u8), values.len) catch return error.OutOfMemory;
+        const optional_values = try self.toOptionals([]const u8, values);
         defer self.allocator.free(optional_values);
-        for (values, 0..) |v, i| {
-            optional_values[i] = Optional([]const u8).from(v);
-        }
         return self.writeColumnFixedByteArrayOptional(column_index, optional_values);
     }
 
@@ -361,13 +354,16 @@ pub const Writer = struct {
         self.commit(leaves, &.{chunk}, rows);
     }
 
-    fn validateListColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError![]const Leaf {
+    /// The shape of a column of the open writer.
+    fn shapeOf(self: *const Self, column_index: usize) WriterError!Shape {
         if (self.state == .closed) return error.InvalidState;
         if (column_index >= self.columns.len) return error.InvalidColumnIndex;
+        return Shape.of(self.columns[column_index]);
+    }
 
-        const col_def = self.columns[column_index];
-        if (try Shape.of(col_def) != .list) return error.TypeMismatch;
-        if (col_def.type_ != expected_type) return error.TypeMismatch;
+    fn validateListColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError![]const Leaf {
+        if (try self.shapeOf(column_index) != .list) return error.TypeMismatch;
+        if (self.columns[column_index].type_ != expected_type) return error.TypeMismatch;
         return self.leaves[column_index];
     }
 
@@ -421,10 +417,7 @@ pub const Writer = struct {
 
     /// The leaf of the struct field, as a slice of one.
     fn validateStructFieldWrite(self: *Self, struct_col_index: usize, field_index: usize, expected_type: format.PhysicalType) WriterError![]const Leaf {
-        if (self.state == .closed) return error.InvalidState;
-        if (struct_col_index >= self.columns.len) return error.InvalidColumnIndex;
-
-        const fields = switch (try Shape.of(self.columns[struct_col_index])) {
+        const fields = switch (try self.shapeOf(struct_col_index)) {
             .struct_ => |fields| fields,
             else => return error.TypeMismatch,
         };
@@ -534,14 +527,11 @@ pub const Writer = struct {
         column_index: usize,
         rows: []const Value,
     ) WriterError!void {
-        if (self.state == .closed) return error.InvalidState;
-        if (column_index >= self.columns.len) return error.InvalidColumnIndex;
-
-        const col_def = self.columns[column_index];
-        const node = switch (try Shape.of(col_def)) {
+        const node = switch (try self.shapeOf(column_index)) {
             .node => |node| node,
             else => return error.TypeMismatch,
         };
+        const col_def = self.columns[column_index];
         const leaves = self.leaves[column_index];
         const row_count = try self.checkWrite(leaves, rows.len);
 
@@ -574,15 +564,11 @@ pub const Writer = struct {
 
     /// The key and value leaves of the map column.
     fn validateMapColumnWrite(self: *Self, column_index: usize, expected_key_type: format.PhysicalType, expected_value_type: format.PhysicalType) WriterError![]const Leaf {
-        if (self.state == .closed) return error.InvalidState;
-        if (column_index >= self.columns.len) return error.InvalidColumnIndex;
-
-        const col_def = self.columns[column_index];
-        const value_type = switch (try Shape.of(col_def)) {
+        const value_type = switch (try self.shapeOf(column_index)) {
             .map => |value_type| value_type,
             else => return error.TypeMismatch,
         };
-        if (col_def.type_ != expected_key_type) return error.TypeMismatch;
+        if (self.columns[column_index].type_ != expected_key_type) return error.TypeMismatch;
         if (value_type != expected_value_type) return error.TypeMismatch;
 
         return self.leaves[column_index];
@@ -631,116 +617,51 @@ pub const Writer = struct {
     fn writeFooter(self: *Self, chunks: []format.ColumnChunk) WriterError!void {
         var row_groups = [_]format.RowGroup{try column_writer.rowGroup(chunks, self.num_rows orelse 0, 0, self.sorting_columns)};
 
-        // Build GeoParquet metadata if there are geospatial columns
         const geo_metadata = try self.buildGeoParquetMetadata();
-        defer if (geo_metadata) |gm| {
-            self.allocator.free(gm);
-        };
+        defer if (geo_metadata) |gm| self.allocator.free(gm);
 
         // The caller's key-value pairs, then the geo pair of geospatial columns
         const user_pairs = self.key_value_metadata orelse &.{};
-        const pair_count = user_pairs.len + @intFromBool(geo_metadata != null);
-        var key_value_slice: ?[]format.KeyValue = null;
-        if (pair_count > 0) {
-            const kv = self.allocator.alloc(format.KeyValue, pair_count) catch return error.OutOfMemory;
-            @memcpy(kv[0..user_pairs.len], user_pairs);
-            if (geo_metadata) |gm| kv[user_pairs.len] = .{ .key = "geo", .value = gm };
-            key_value_slice = kv;
-        }
-        defer if (key_value_slice) |kv| self.allocator.free(kv);
+        const pairs = try self.allocator.alloc(format.KeyValue, user_pairs.len + @intFromBool(geo_metadata != null));
+        defer self.allocator.free(pairs);
+        @memcpy(pairs[0..user_pairs.len], user_pairs);
+        if (geo_metadata) |gm| pairs[user_pairs.len] = .{ .key = "geo", .value = gm };
 
-        // Build file metadata
-        const metadata = format.FileMetaData{
+        try column_writer.writeFooter(self.allocator, &self.target_writer, .{
             .version = 1,
             .schema = self.schema,
             .num_rows = self.num_rows orelse 0,
             .row_groups = &row_groups,
-            .key_value_metadata = key_value_slice,
+            .key_value_metadata = if (pairs.len > 0) pairs else null,
             .created_by = "zig-parquet",
-        };
-
-        // Serialize footer
-        var thrift_writer = thrift.CompactWriter.init(self.allocator);
-        defer thrift_writer.deinit();
-
-        metadata.serialize(&thrift_writer) catch return error.OutOfMemory;
-        const footer = thrift_writer.getWritten();
-
-        var len_buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len_buf, try safe.castTo(u32, footer.len), .little);
-        for ([_][]const u8{ footer, &len_buf, format.PARQUET_MAGIC }) |part| {
-            try self.target_writer.write(part);
-        }
+        });
     }
 
     /// Build GeoParquet metadata JSON for geospatial columns.
     /// Returns null if there are no geospatial columns.
     fn buildGeoParquetMetadata(self: *Self) error{OutOfMemory}!?[]u8 {
         if (!build_options.enable_geospatial) return null;
-        // Count geospatial columns
-        var geo_count: usize = 0;
-        for (self.columns) |col| {
-            if (col.logical_type) |lt| {
-                switch (lt) {
-                    .geometry, .geography => geo_count += 1,
-                    else => {},
-                }
-            }
-        }
-
-        if (geo_count == 0) return null;
-
-        // Build GeoColumnInfo for each geospatial column
-        const geo_columns = try self.allocator.alloc(geo.GeoColumnInfo, geo_count);
-        defer self.allocator.free(geo_columns);
-
-        var idx: usize = 0;
-        var primary_column: ?[]const u8 = null;
-
+        var geo_columns: std.ArrayList(geo.GeoColumnInfo) = .empty;
+        defer geo_columns.deinit(self.allocator);
         for (self.columns, self.leaves) |col, leaves| {
-            if (col.logical_type) |lt| {
-                // A flat column's one leaf has the box; `close` has checked that it is written.
-                const bbox = if (leaves.len > 0) self.slots[leaves[0].info.column_index].?.bbox else column_writer.no_bbox;
-                switch (lt) {
-                    .geometry => |g| {
-                        geo_columns[idx] = .{
-                            .name = col.name,
-                            .crs = g.crs,
-                            .is_geography = false,
-                            .algorithm = null,
-                            .bbox = bbox,
-                            .geometry_types = null,
-                        };
-                        if (primary_column == null) primary_column = col.name;
-                        idx += 1;
-                    },
-                    .geography => |g| {
-                        geo_columns[idx] = .{
-                            .name = col.name,
-                            .crs = g.crs,
-                            .is_geography = true,
-                            .algorithm = g.algorithm,
-                            .bbox = bbox,
-                            .geometry_types = null,
-                        };
-                        if (primary_column == null) primary_column = col.name;
-                        idx += 1;
-                    },
-                    else => {},
-                }
-            }
+            var info: geo.GeoColumnInfo = switch (col.logical_type orelse continue) {
+                .geometry => |g| .{ .name = col.name, .crs = g.crs },
+                .geography => |g| .{ .name = col.name, .crs = g.crs, .is_geography = true, .algorithm = g.algorithm },
+                else => continue,
+            };
+            // A flat column's one leaf has the box; `close` has checked that it is written.
+            if (leaves.len > 0) info.bbox = self.slots[leaves[0].info.column_index].?.bbox;
+            try geo_columns.append(self.allocator, info);
         }
+        if (geo_columns.items.len == 0) return null;
 
-        return geo.generateMetadata(self.allocator, geo_columns, primary_column) catch return error.OutOfMemory;
+        const primary_column = geo_columns.items[0].name;
+        return geo.generateMetadata(self.allocator, geo_columns.items, primary_column) catch return error.OutOfMemory;
     }
 
     fn validateColumnWrite(self: *Self, column_index: usize, expected_type: format.PhysicalType) WriterError![]const Leaf {
-        if (self.state == .closed) return error.InvalidState;
-        if (column_index >= self.columns.len) return error.InvalidColumnIndex;
-
-        const col_def = self.columns[column_index];
-        if (try Shape.of(col_def) != .flat) return error.TypeMismatch;
-        if (col_def.type_ != expected_type) return error.TypeMismatch;
+        if (try self.shapeOf(column_index) != .flat) return error.TypeMismatch;
+        if (self.columns[column_index].type_ != expected_type) return error.TypeMismatch;
         return self.leaves[column_index];
     }
 
@@ -825,131 +746,39 @@ pub const Writer = struct {
                 return generateSchemaFromNodeStatic(schema, idx, name, child, .optional);
             },
             .list => |element| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = rep_type,
-                    .name = name,
-                    .num_children = 1,
-                    .converted_type = format.ConvertedType.LIST,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
-                };
-                idx += 1;
-
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = .repeated,
-                    .name = "list",
-                    // The repeated group holds one field, "element".
-                    .num_children = 1,
-                    .converted_type = null,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
-                };
-                idx += 1;
-
+                idx = try putElement(schema, idx, .{ .repetition_type = rep_type, .name = name, .num_children = 1, .converted_type = format.ConvertedType.LIST });
+                // The repeated group holds one field, "element".
+                idx = try putElement(schema, idx, .{ .repetition_type = .repeated, .name = "list", .num_children = 1 });
                 idx = try generateSchemaFromNodeStatic(schema, idx, "element", element, .required);
             },
             .map => |m| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = rep_type,
-                    .name = name,
-                    .num_children = 1,
-                    .converted_type = format.ConvertedType.MAP,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
-                };
-                idx += 1;
-
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = .repeated,
-                    .name = "key_value",
-                    .num_children = 2,
-                    .converted_type = null,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
-                };
-                idx += 1;
-
+                idx = try putElement(schema, idx, .{ .repetition_type = rep_type, .name = name, .num_children = 1, .converted_type = format.ConvertedType.MAP });
+                idx = try putElement(schema, idx, .{ .repetition_type = .repeated, .name = "key_value", .num_children = 2 });
                 idx = try generateSchemaFromNodeStatic(schema, idx, "key", m.key, .required);
                 idx = try generateSchemaFromNodeStatic(schema, idx, "value", m.value, .optional);
             },
             .struct_ => |s| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = rep_type,
-                    .name = name,
-                    .num_children = try safe.castTo(i32, s.fields.len),
-                    .converted_type = null,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
-                };
-                idx += 1;
-
+                idx = try putElement(schema, idx, .{ .repetition_type = rep_type, .name = name, .num_children = try safe.castTo(i32, s.fields.len) });
                 for (s.fields) |f| {
                     idx = try generateSchemaFromNodeStatic(schema, idx, f.name, f.node, .required);
                 }
             },
-            .boolean => |p| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = makePrimitiveElement(name, .boolean, null, rep_type, p.logical);
-                idx += 1;
-            },
-            .int32 => |p| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = makePrimitiveElement(name, .int32, null, rep_type, p.logical);
-                idx += 1;
-            },
-            .int64 => |p| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = makePrimitiveElement(name, .int64, null, rep_type, p.logical);
-                idx += 1;
-            },
-            .float => |p| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = makePrimitiveElement(name, .float, null, rep_type, p.logical);
-                idx += 1;
-            },
-            .double => |p| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = makePrimitiveElement(name, .double, null, rep_type, p.logical);
-                idx += 1;
-            },
-            .byte_array => |p| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = makePrimitiveElement(name, .byte_array, null, rep_type, p.logical);
-                idx += 1;
+            inline .boolean, .int32, .int64, .float, .double, .byte_array => |p, kind| {
+                idx = try putElement(schema, idx, makePrimitiveElement(name, @field(format.PhysicalType, @tagName(kind)), null, rep_type, p.logical));
             },
             .fixed_len_byte_array => |f| {
-                if (idx >= schema.len) return error.InvalidSchema;
-                schema[idx] = makePrimitiveElement(name, .fixed_len_byte_array, try safe.castTo(i32, f.len), rep_type, f.logical);
-                idx += 1;
+                idx = try putElement(schema, idx, makePrimitiveElement(name, .fixed_len_byte_array, try safe.castTo(i32, f.len), rep_type, f.logical));
             },
         }
 
         return idx;
+    }
+
+    /// Puts `element` at `idx` and returns the index after it.
+    fn putElement(schema: []format.SchemaElement, idx: usize, element: format.SchemaElement) error{InvalidSchema}!usize {
+        if (idx >= schema.len) return error.InvalidSchema;
+        schema[idx] = element;
+        return idx + 1;
     }
 
     fn makePrimitiveElement(
@@ -974,11 +803,9 @@ pub const Writer = struct {
             .type_length = type_length,
             .repetition_type = rep_type,
             .name = name,
-            .num_children = null,
             .converted_type = if (logical_type) |lt| convertedTypeOf(lt) else null,
             .scale = scale,
             .precision = precision,
-            .field_id = null,
             .logical_type = logical_type,
         };
     }
@@ -1005,17 +832,7 @@ pub const Writer = struct {
         const schema = try arena.alloc(format.SchemaElement, total_elements);
 
         // Root element
-        schema[0] = .{
-            .type_ = null,
-            .type_length = null,
-            .repetition_type = null,
-            .name = "schema",
-            .num_children = try safe.castTo(i32, columns.len),
-            .converted_type = null,
-            .scale = null,
-            .precision = null,
-            .field_id = null,
-        };
+        schema[0] = .{ .name = "schema", .num_children = try safe.castTo(i32, columns.len) };
 
         // Column elements
         var idx: usize = 1;
@@ -1026,45 +843,23 @@ pub const Writer = struct {
                 // List column: 3-level structure
                 // Level 1: Container group (OPTIONAL)
                 schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = if (col.optional) .optional else .required,
+                    .repetition_type = repetition(col.optional),
                     .name = col.name,
                     .num_children = 1,
                     .converted_type = format.ConvertedType.LIST,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
                 };
                 idx += 1;
 
                 // Level 2: Repeated group (REPEATED)
-                schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = .repeated,
-                    .name = "list",
-                    .num_children = 1,
-                    .converted_type = null,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
-                };
+                schema[idx] = .{ .repetition_type = .repeated, .name = "list", .num_children = 1 };
                 idx += 1;
 
                 // Level 3: Element (OPTIONAL or REQUIRED)
                 schema[idx] = .{
                     .type_ = col.type_,
                     .type_length = col.type_length,
-                    .repetition_type = if (col.element_optional) .optional else .required,
+                    .repetition_type = repetition(col.element_optional),
                     .name = "element",
-                    .num_children = null,
-                    .converted_type = null,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
                     .logical_type = col.logical_type,
                 };
                 idx += 1;
@@ -1074,16 +869,9 @@ pub const Writer = struct {
 
                 // Parent group element
                 schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = if (col.optional) .optional else .required,
+                    .repetition_type = repetition(col.optional),
                     .name = col.name,
                     .num_children = try safe.castTo(i32, fields.len),
-                    .converted_type = null,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
                 };
                 idx += 1;
 
@@ -1091,14 +879,8 @@ pub const Writer = struct {
                 for (fields) |field| {
                     schema[idx] = .{
                         .type_ = field.type_,
-                        .type_length = null,
-                        .repetition_type = if (field.optional) .optional else .required,
+                        .repetition_type = repetition(field.optional),
                         .name = field.name,
-                        .num_children = null,
-                        .converted_type = null,
-                        .scale = null,
-                        .precision = null,
-                        .field_id = null,
                         .logical_type = field.logical_type,
                     };
                     idx += 1;
@@ -1108,32 +890,15 @@ pub const Writer = struct {
                 // Map column: 4-level structure
                 // Level 1: Container group (OPTIONAL, MAP converted_type)
                 schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = if (col.optional) .optional else .required,
+                    .repetition_type = repetition(col.optional),
                     .name = col.name,
                     .num_children = 1,
                     .converted_type = format.ConvertedType.MAP,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
                 };
                 idx += 1;
 
                 // Level 2: key_value group (REPEATED)
-                schema[idx] = .{
-                    .type_ = null,
-                    .type_length = null,
-                    .repetition_type = .repeated,
-                    .name = "key_value",
-                    .num_children = 2,
-                    .converted_type = null,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
-                    .logical_type = null,
-                };
+                schema[idx] = .{ .repetition_type = .repeated, .name = "key_value", .num_children = 2 };
                 idx += 1;
 
                 // Level 3: key (REQUIRED)
@@ -1142,11 +907,7 @@ pub const Writer = struct {
                     .type_length = col.type_length,
                     .repetition_type = .required, // keys are always required
                     .name = "key",
-                    .num_children = null,
                     .converted_type = if (col.logical_type) |lt| convertedTypeOf(lt) else null,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
                     // A map ColumnDef's logical type is its key's.
                     .logical_type = col.logical_type,
                 };
@@ -1155,50 +916,17 @@ pub const Writer = struct {
                 // Level 4: value (OPTIONAL or REQUIRED)
                 schema[idx] = .{
                     .type_ = value_type,
-                    .type_length = null,
-                    .repetition_type = if (col.map_value_optional) .optional else .required,
+                    .repetition_type = repetition(col.map_value_optional),
                     .name = "value",
-                    .num_children = null,
                     .converted_type = if (col.map_value_logical_type) |lt| convertedTypeOf(lt) else null,
-                    .scale = null,
-                    .precision = null,
-                    .field_id = null,
                     .logical_type = col.map_value_logical_type,
                 };
                 idx += 1;
             },
             .flat => {
-                // Flat column: single element
-                // Determine converted_type: use explicit value if set, otherwise derive from logical_type
-                const converted_type: ?i32 = if (col.converted_type) |ct|
-                    ct
-                else if (col.logical_type) |lt|
-                    convertedTypeOf(lt)
-                else
-                    null;
-
-                // Extract scale/precision for DECIMAL type
-                var scale: ?i32 = null;
-                var precision: ?i32 = null;
-                if (col.logical_type) |lt| {
-                    if (lt == .decimal) {
-                        scale = lt.decimal.scale;
-                        precision = lt.decimal.precision;
-                    }
-                }
-
-                schema[idx] = .{
-                    .type_ = col.type_,
-                    .type_length = col.type_length,
-                    .repetition_type = if (col.optional) .optional else .required,
-                    .name = col.name,
-                    .num_children = null,
-                    .converted_type = converted_type,
-                    .scale = scale,
-                    .precision = precision,
-                    .field_id = null,
-                    .logical_type = col.logical_type,
-                };
+                schema[idx] = makePrimitiveElement(col.name, col.type_, col.type_length, repetition(col.optional), col.logical_type);
+                // An explicit converted type stands before that of the logical type.
+                if (col.converted_type) |ct| schema[idx].converted_type = ct;
                 idx += 1;
             },
         };
@@ -1269,6 +997,10 @@ pub const Writer = struct {
     }
 };
 
+fn repetition(optional: bool) format.RepetitionType {
+    return if (optional) .optional else .required;
+}
+
 /// The legacy converted type written alongside a logical type, or null when there is none
 /// (nanosecond times, UUID and the newer types have only the logical type).
 fn convertedTypeOf(lt: format.LogicalType) ?i32 {
@@ -1291,88 +1023,4 @@ fn convertedTypeOf(lt: format.LogicalType) ?i32 {
         .enum_ => format.ConvertedType.ENUM,
         else => null,
     };
-}
-
-// Tests
-test "Writer basic i64 column" {
-    const allocator = std.testing.allocator;
-
-    // Create temp file
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file = try tmp_dir.dir.createFile(io, "test.parquet", .{ .read = true });
-    defer file.close(io);
-
-    const columns = [_]ColumnDef{
-        .{ .name = "id", .type_ = .int64, .optional = false },
-    };
-
-    const api_writer = @import("../api/zig/writer.zig");
-    var writer = try api_writer.writeToFile(allocator, file, io, &columns);
-    defer writer.deinit();
-
-    const values = [_]i64{ 1, 2, 3, 4, 5 };
-    try writer.writeColumn(i64, 0, &values);
-
-    try writer.close();
-
-    // Verify file has content
-    var magic: [4]u8 = undefined;
-    _ = try file.readPositionalAll(io, &magic, 0);
-    try std.testing.expectEqualStrings("PAR1", &magic);
-}
-
-test "Writer nullable column" {
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file = try tmp_dir.dir.createFile(io, "test_nullable.parquet", .{});
-    defer file.close(io);
-
-    const columns = [_]ColumnDef{
-        .{ .name = "value", .type_ = .double, .optional = true },
-    };
-
-    const api_writer2 = @import("../api/zig/writer.zig");
-    var writer = try api_writer2.writeToFile(allocator, file, io, &columns);
-    defer writer.deinit();
-
-    const values = [_]?f64{ 1.5, null, 3.5 };
-    try writer.writeColumnNullable(f64, 0, &values);
-
-    try writer.close();
-}
-
-test "Writer multiple columns" {
-    const allocator = std.testing.allocator;
-
-    var tmp_dir = std.testing.tmpDir(.{});
-    defer tmp_dir.cleanup();
-
-    const file = try tmp_dir.dir.createFile(io, "test_multi.parquet", .{});
-    defer file.close(io);
-
-    const columns = [_]ColumnDef{
-        .{ .name = "id", .type_ = .int64, .optional = false },
-        .{ .name = "name", .type_ = .byte_array, .optional = true },
-        .{ .name = "value", .type_ = .double, .optional = true },
-    };
-
-    const api_writer3 = @import("../api/zig/writer.zig");
-    var writer = try api_writer3.writeToFile(allocator, file, io, &columns);
-    defer writer.deinit();
-
-    const ids = [_]i64{ 1, 2, 3 };
-    try writer.writeColumn(i64, 0, &ids);
-
-    const names = [_]?[]const u8{ "alice", null, "charlie" };
-    try writer.writeColumnNullable([]const u8, 1, &names);
-
-    const values = [_]?f64{ 1.5, 2.5, null };
-    try writer.writeColumnNullable(f64, 2, &values);
-
-    try writer.close();
 }

@@ -17,22 +17,10 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
     const stdout = &stdout_writer.interface;
 
-    var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
-    const stderr = &stderr_writer.interface;
-
-    const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err| {
-        try stderr.print("Error: Cannot open file '{s}': {}\n", .{ file_path, err });
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    const file = try helpers.openFile(io, file_path);
     defer file.close(io);
 
-    var reader = parquet.openFileDynamic(allocator, file, io, .{}) catch |err| {
-        try stderr.print("Error: Cannot read parquet file: {}\n", .{err});
-        try stderr.flush();
-        std.process.exit(1);
-    };
+    var reader = try helpers.openReader(allocator, io, file, .{});
     defer reader.deinit();
 
     var leaves = try helpers.Leaves.init(allocator, reader.getSchema(), &.{});
@@ -44,7 +32,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
         // Every name is selected before anything is printed: a bad one ends the command.
         const selected = try allocator.alloc(usize, column_names.len);
         defer allocator.free(selected);
-        for (selected, column_names) |*index, name| index.* = try selectLeaf(stderr, &leaves, name);
+        for (selected, column_names) |*index, name| index.* = try selectLeaf(io, &leaves, name);
 
         for (selected, 0..) |index, i| {
             if (i > 0) try stdout.writeAll("\n");
@@ -58,10 +46,13 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8, colu
 /// The column that `name` names: the one with that dotted path, or else the one whose own name
 /// it is, or else the one of that number in brackets. Exits with an error when no column or
 /// several have it.
-fn selectLeaf(stderr: *std.Io.Writer, leaves: *const helpers.Leaves, name: []const u8) !usize {
+fn selectLeaf(io: std.Io, leaves: *const helpers.Leaves, name: []const u8) !usize {
     var matches: Matches = .{ .leaves = leaves, .name = name, .by_path = for (0..leaves.columns.len) |index| {
         if (leaves.path(index).eql(name)) break true;
     } else false };
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buf);
+    const stderr = &stderr_writer.interface;
     if (matches.next()) |first| {
         var other = matches.next() orelse return first;
         try stderr.print("Error: Column name '{f}' is ambiguous. Columns with it:\n  [{}] {f}\n", .{ helpers.text(name), first, leaves.path(first) });
@@ -113,29 +104,15 @@ fn printAllColumnsSummary(
     reader: *parquet.DynamicReader,
     leaves: *const helpers.Leaves,
 ) !void {
-    var logical_type_buf: [64]u8 = undefined;
-
     for (leaves.columns, 0..) |leaf, col_idx| {
-        const elem = leaf.element;
-
-        try stdout.print("{f}: {s}", .{
-            leaves.path(col_idx),
-            helpers.physicalTypeToString(leaf.physicalType()),
-        });
-
-        if (elem.logical_type) |lt| {
-            const lt_str = lt.toDetailedString(&logical_type_buf);
-            try stdout.print("/{f}", .{helpers.text(lt_str)});
-        }
-
-        try stdout.print(" ({s})", .{helpers.repetitionToString(elem.repetition_type)});
+        try stdout.print("{f}: ", .{leaves.path(col_idx)});
+        try helpers.printColumnType(stdout, leaf);
 
         // Aggregate across row groups. The counts come from the file, so the sums saturate.
         var total_values: i64 = 0;
         var total_nulls: i64 = 0;
         var total_compressed: i64 = 0;
         var total_uncompressed: i64 = 0;
-        var has_nulls = false;
 
         for (reader.metadata.row_groups) |rg| {
             if (col_idx >= rg.columns.len) continue;
@@ -144,16 +121,13 @@ fn printAllColumnsSummary(
                 total_compressed +|= meta.total_compressed_size;
                 total_uncompressed +|= meta.total_uncompressed_size;
                 if (meta.statistics) |stats| {
-                    if (stats.null_count) |nc| {
-                        total_nulls +|= nc;
-                        has_nulls = true;
-                    }
+                    if (stats.null_count) |nc| total_nulls +|= nc;
                 }
             }
         }
 
         try stdout.print(", values: {}", .{total_values});
-        if (has_nulls and total_nulls > 0) {
+        if (total_nulls > 0) {
             try stdout.print(", nulls: {}", .{total_nulls});
         }
         try stdout.print(", compressed: {} bytes", .{total_compressed});
@@ -193,15 +167,11 @@ fn printColumnDetail(
 
         try stdout.print("\n  Row Group {}:\n", .{rg_idx});
 
-        // Encodings
         try stdout.writeAll("    Encodings:    ");
-        for (meta.encodings, 0..) |enc, i| {
-            if (i > 0) try stdout.writeAll(", ");
-            try stdout.writeAll(helpers.encodingToString(enc));
-        }
+        try helpers.printEncodings(stdout, meta.encodings);
         try stdout.writeAll("\n");
 
-        try stdout.print("    Codec:        {s}\n", .{helpers.codecToString(meta.codec)});
+        try stdout.print("    Codec:        {s}\n", .{parquet.internals.compress.codecName(meta.codec)});
         try stdout.print("    Values:       {}\n", .{meta.num_values});
         try stdout.print("    Compressed:   {} bytes\n", .{meta.total_compressed_size});
         try stdout.print("    Uncompressed: {} bytes\n", .{meta.total_uncompressed_size});
@@ -219,14 +189,14 @@ fn printColumnDetail(
             if (stats.distinct_count) |dc| {
                 try stdout.print("    Distinct:     {}\n", .{dc});
             }
-            if (stats.getMinBytes() != null) {
+            if (stats.getMinBytes()) |min| {
                 try stdout.writeAll("    Min:          ");
-                try helpers.printStatValue(stdout, stats.getMinBytes(), leaf);
+                try helpers.printStatValue(stdout, min, leaf);
                 try stdout.writeAll("\n");
             }
-            if (stats.getMaxBytes() != null) {
+            if (stats.getMaxBytes()) |max| {
                 try stdout.writeAll("    Max:          ");
-                try helpers.printStatValue(stdout, stats.getMaxBytes(), leaf);
+                try helpers.printStatValue(stdout, max, leaf);
                 try stdout.writeAll("\n");
             }
         }

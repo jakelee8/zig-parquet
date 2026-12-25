@@ -87,6 +87,19 @@ const TreeBuilder = struct {
     /// Calls of `plain` in progress. `node`, `list` and `map` recurse only through `plain`.
     depth: usize = 0,
 
+    /// A node whose leaf columns are the ones assigned from `start` on.
+    fn newNode(self: *const TreeBuilder, kind: NodeKind, idx: usize, nullable: bool, levels: LevelInfo, start: usize, children: []Node) Node {
+        return .{
+            .kind = kind,
+            .schema_idx = idx,
+            .nullable = nullable,
+            .levels = levels,
+            .physical_start = start,
+            .physical_count = self.next_physical - start,
+            .children = children,
+        };
+    }
+
     /// The node at `next_idx`, under a parent with levels `info`.
     fn node(self: *TreeBuilder, info: LevelInfo) TreeError!Node {
         if (self.next_idx >= self.schema.len) return error.InvalidSchema;
@@ -98,15 +111,7 @@ const TreeBuilder = struct {
             const children = try self.allocator.alloc(Node, 1);
             children[0] = try self.plain(list_info.elements());
             children[0].nullable = false;
-            return .{
-                .kind = .list,
-                .schema_idx = idx,
-                .nullable = false,
-                .levels = list_info,
-                .physical_start = start,
-                .physical_count = self.next_physical - start,
-                .children = children,
-            };
+            return self.newNode(.list, idx, false, list_info, start, children);
         }
         return self.plain(info);
     }
@@ -130,15 +135,7 @@ const TreeBuilder = struct {
             if (elem.type_ == null) return error.InvalidSchema;
             self.next_idx += 1;
             self.next_physical += 1;
-            return .{
-                .kind = .leaf,
-                .schema_idx = idx,
-                .nullable = optional,
-                .levels = info,
-                .physical_start = self.next_physical - 1,
-                .physical_count = 1,
-                .children = &.{},
-            };
+            return self.newNode(.leaf, idx, optional, info, self.next_physical - 1, &.{});
         }
 
         const nc = safe.castTo(usize, elem.num_children.?) catch return error.InvalidSchema;
@@ -152,15 +149,7 @@ const TreeBuilder = struct {
         const start = self.next_physical;
         const children = try self.allocator.alloc(Node, nc);
         for (children) |*child| child.* = try self.node(info);
-        return .{
-            .kind = .struct_,
-            .schema_idx = idx,
-            .nullable = optional,
-            .levels = info,
-            .physical_start = start,
-            .physical_count = self.next_physical - start,
-            .children = children,
-        };
+        return self.newNode(.struct_, idx, optional, info, start, children);
     }
 
     /// A LIST-annotated group at `idx` with levels `info`: a repeated field holding the
@@ -185,15 +174,7 @@ const TreeBuilder = struct {
             self.next_idx = r_idx + 1;
             children[0] = try self.node(list_info.elements());
         }
-        return .{
-            .kind = .list,
-            .schema_idx = idx,
-            .nullable = nullable,
-            .levels = list_info,
-            .physical_start = start,
-            .physical_count = self.next_physical - start,
-            .children = children,
-        };
+        return self.newNode(.list, idx, nullable, list_info, start, children);
     }
 
     /// A MAP-annotated group at `idx` with levels `info`: a repeated group of two fields, key
@@ -212,15 +193,7 @@ const TreeBuilder = struct {
             self.next_idx = kv_idx + 1;
             const children = try self.allocator.alloc(Node, 1);
             children[0] = try self.node(entries_info);
-            return .{
-                .kind = .list,
-                .schema_idx = idx,
-                .nullable = nullable,
-                .levels = map_info,
-                .physical_start = start,
-                .physical_count = self.next_physical - start,
-                .children = children,
-            };
+            return self.newNode(.list, idx, nullable, map_info, start, children);
         }
         if (kv_nc != 2) return error.InvalidSchema;
 
@@ -228,24 +201,8 @@ const TreeBuilder = struct {
         const fields = try self.allocator.alloc(Node, 2);
         for (fields) |*field| field.* = try self.node(entries_info);
         const children = try self.allocator.alloc(Node, 1);
-        children[0] = .{
-            .kind = .struct_,
-            .schema_idx = kv_idx,
-            .nullable = false,
-            .levels = entries_info,
-            .physical_start = start,
-            .physical_count = self.next_physical - start,
-            .children = fields,
-        };
-        return .{
-            .kind = .map,
-            .schema_idx = idx,
-            .nullable = nullable,
-            .levels = map_info,
-            .physical_start = start,
-            .physical_count = self.next_physical - start,
-            .children = children,
-        };
+        children[0] = self.newNode(.struct_, kv_idx, false, entries_info, start, fields);
+        return self.newNode(.map, idx, nullable, map_info, start, children);
     }
 };
 

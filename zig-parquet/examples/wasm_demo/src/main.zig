@@ -158,18 +158,6 @@ fn testDynamicWriterBasic(allocator: std.mem.Allocator) ![]u8 {
     return try writer.toOwnedSlice();
 }
 
-fn testDynamicReaderBasic(allocator: std.mem.Allocator, data: []const u8) !void {
-    var reader = try parquet.openBufferDynamic(allocator, data, .{});
-    defer reader.deinit();
-
-    const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
-    assert(rows.len == 2);
-}
-
 fn testNestedTypes(allocator: std.mem.Allocator) ![]u8 {
     var writer = try parquet.createBufferDynamic(allocator);
     defer writer.deinit();
@@ -260,18 +248,6 @@ fn testNestedTypes(allocator: std.mem.Allocator) ![]u8 {
     return try writer.toOwnedSlice();
 }
 
-fn testNestedReader(allocator: std.mem.Allocator, data: []const u8) !void {
-    var reader = try parquet.openBufferDynamic(allocator, data, .{});
-    defer reader.deinit();
-
-    const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
-    assert(rows.len == 2);
-}
-
 fn testMapTypes(allocator: std.mem.Allocator) ![]u8 {
     var writer = try parquet.createBufferDynamic(allocator);
     defer writer.deinit();
@@ -328,7 +304,8 @@ fn testMapTypes(allocator: std.mem.Allocator) ![]u8 {
     return try writer.toOwnedSlice();
 }
 
-fn testMapReader(allocator: std.mem.Allocator, data: []const u8) !void {
+/// Reads the first row group and checks its number of rows.
+fn expectRows(allocator: std.mem.Allocator, data: []const u8, expected: usize) !void {
     var reader = try parquet.openBufferDynamic(allocator, data, .{});
     defer reader.deinit();
 
@@ -337,7 +314,7 @@ fn testMapReader(allocator: std.mem.Allocator, data: []const u8) !void {
         for (rows) |row| row.deinit();
         allocator.free(rows);
     }
-    assert(rows.len == 2);
+    assert(rows.len == expected);
 }
 
 fn testDynamicReader(allocator: std.mem.Allocator, data: []const u8) !void {
@@ -563,18 +540,6 @@ fn testMetadata(allocator: std.mem.Allocator) ![]u8 {
     return try writer.toOwnedSlice();
 }
 
-fn testNestedListReader(allocator: std.mem.Allocator, data: []const u8) !void {
-    var reader = try parquet.openBufferDynamic(allocator, data, .{});
-    defer reader.deinit();
-
-    const rows = try reader.readAllRows(0);
-    defer {
-        for (rows) |row| row.deinit();
-        allocator.free(rows);
-    }
-    assert(rows.len == 1);
-}
-
 fn testDictEncoding(allocator: std.mem.Allocator) ![]u8 {
     var writer = try parquet.createBufferDynamic(allocator);
     defer writer.deinit();
@@ -624,7 +589,7 @@ pub fn main() !void {
         std.debug.print("2. DynamicWriter + DynamicReader (logical types, small ints)... ", .{});
         const data = try testDynamicWriterBasic(allocator);
         defer allocator.free(data);
-        try testDynamicReaderBasic(allocator, data);
+        try expectRows(allocator, data, 2);
         try testDynamicReader(allocator, data);
         std.debug.print("OK\n", .{});
     }
@@ -634,7 +599,7 @@ pub fn main() !void {
         std.debug.print("3. Nested types (lists, structs)... ", .{});
         const data = try testNestedTypes(allocator);
         defer allocator.free(data);
-        try testNestedReader(allocator, data);
+        try expectRows(allocator, data, 2);
         try testDynamicReader(allocator, data);
         std.debug.print("OK\n", .{});
     }
@@ -644,7 +609,7 @@ pub fn main() !void {
         std.debug.print("4. Map types... ", .{});
         const data = try testMapTypes(allocator);
         defer allocator.free(data);
-        try testMapReader(allocator, data);
+        try expectRows(allocator, data, 2);
         std.debug.print("OK\n", .{});
     }
 
@@ -716,7 +681,7 @@ pub fn main() !void {
         std.debug.print("12. Nested list round-trip (DynamicReader)... ", .{});
         const data = try testNestedLists(allocator);
         defer allocator.free(data);
-        try testNestedListReader(allocator, data);
+        try expectRows(allocator, data, 1);
         std.debug.print("OK\n", .{});
     }
 

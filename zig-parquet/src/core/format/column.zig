@@ -1,7 +1,6 @@
 //! Column metadata and column chunk structures
 
 const std = @import("std");
-const safe = @import("../safe.zig");
 const thrift = @import("../thrift/mod.zig");
 const types = @import("types.zig");
 const statistics = @import("statistics.zig");
@@ -40,18 +39,14 @@ pub const ColumnMetaData = struct {
                 1 => meta.type_ = try PhysicalType.fromInt(try reader.readI32()),
                 2 => {
                     const list_header = try reader.readListHeader();
-                    var encodings = try allocator.alloc(Encoding, list_header.size);
-                    for (0..list_header.size) |i| {
-                        encodings[i] = try Encoding.fromInt(try reader.readI32());
-                    }
+                    const encodings = try allocator.alloc(Encoding, list_header.size);
+                    for (encodings) |*enc| enc.* = try Encoding.fromInt(try reader.readI32());
                     meta.encodings = encodings;
                 },
                 3 => {
                     const list_header = try reader.readListHeader();
-                    var paths = try allocator.alloc([]const u8, list_header.size);
-                    for (0..list_header.size) |i| {
-                        paths[i] = try allocator.dupe(u8, try reader.readString());
-                    }
+                    const paths = try allocator.alloc([]const u8, list_header.size);
+                    for (paths) |*path| path.* = try allocator.dupe(u8, try reader.readString());
                     meta.path_in_schema = paths;
                 },
                 4 => meta.codec = try CompressionCodec.fromInt(try reader.readI32()),
@@ -76,45 +71,31 @@ pub const ColumnMetaData = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        try writer.writeFieldHeader(1, .i32);
-        try writer.writeI32(@intFromEnum(self.type_));
+        try writer.writeI32Field(1, @intFromEnum(self.type_));
 
-        try writer.writeFieldHeader(2, .list);
-        try writer.writeListHeader(.i32, safe.castTo(u32, self.encodings.len) catch return error.IntegerOverflow);
+        try writer.writeListField(2, .i32, self.encodings.len);
         for (self.encodings) |enc| {
             try writer.writeI32(@intFromEnum(enc));
         }
 
-        try writer.writeFieldHeader(3, .list);
-        try writer.writeListHeader(.binary, safe.castTo(u32, self.path_in_schema.len) catch return error.IntegerOverflow);
+        try writer.writeListField(3, .binary, self.path_in_schema.len);
         for (self.path_in_schema) |path| {
             try writer.writeString(path);
         }
 
-        try writer.writeFieldHeader(4, .i32);
-        try writer.writeI32(@intFromEnum(self.codec));
+        try writer.writeI32Field(4, @intFromEnum(self.codec));
 
-        try writer.writeFieldHeader(5, .i64);
-        try writer.writeI64(self.num_values);
+        try writer.writeI64Field(5, self.num_values);
 
-        try writer.writeFieldHeader(6, .i64);
-        try writer.writeI64(self.total_uncompressed_size);
+        try writer.writeI64Field(6, self.total_uncompressed_size);
 
-        try writer.writeFieldHeader(7, .i64);
-        try writer.writeI64(self.total_compressed_size);
+        try writer.writeI64Field(7, self.total_compressed_size);
 
-        try writer.writeFieldHeader(9, .i64);
-        try writer.writeI64(self.data_page_offset);
+        try writer.writeI64Field(9, self.data_page_offset);
 
-        if (self.index_page_offset) |v| {
-            try writer.writeFieldHeader(10, .i64);
-            try writer.writeI64(v);
-        }
+        if (self.index_page_offset) |v| try writer.writeI64Field(10, v);
 
-        if (self.dictionary_page_offset) |v| {
-            try writer.writeFieldHeader(11, .i64);
-            try writer.writeI64(v);
-        }
+        if (self.dictionary_page_offset) |v| try writer.writeI64Field(11, v);
 
         if (self.statistics) |*stats| {
             try writer.writeFieldHeader(12, .struct_);
@@ -171,35 +152,19 @@ pub const ColumnChunk = struct {
         const saved = writer.saveFieldId();
         writer.resetFieldTracking();
 
-        if (self.file_path) |fp| {
-            try writer.writeFieldHeader(1, .binary);
-            try writer.writeString(fp);
-        }
+        if (self.file_path) |fp| try writer.writeBinaryField(1, fp);
 
-        try writer.writeFieldHeader(2, .i64);
-        try writer.writeI64(self.file_offset);
+        try writer.writeI64Field(2, self.file_offset);
 
         if (self.meta_data) |*md| {
             try writer.writeFieldHeader(3, .struct_);
             try md.serialize(writer);
         }
 
-        if (self.offset_index_offset) |v| {
-            try writer.writeFieldHeader(4, .i64);
-            try writer.writeI64(v);
-        }
-        if (self.offset_index_length) |v| {
-            try writer.writeFieldHeader(5, .i32);
-            try writer.writeI32(v);
-        }
-        if (self.column_index_offset) |v| {
-            try writer.writeFieldHeader(6, .i64);
-            try writer.writeI64(v);
-        }
-        if (self.column_index_length) |v| {
-            try writer.writeFieldHeader(7, .i32);
-            try writer.writeI32(v);
-        }
+        if (self.offset_index_offset) |v| try writer.writeI64Field(4, v);
+        if (self.offset_index_length) |v| try writer.writeI32Field(5, v);
+        if (self.column_index_offset) |v| try writer.writeI64Field(6, v);
+        if (self.column_index_length) |v| try writer.writeI32Field(7, v);
 
         try writer.writeStructEnd();
         writer.restoreFieldId(saved);

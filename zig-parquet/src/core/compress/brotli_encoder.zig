@@ -502,7 +502,8 @@ fn expectRoundTrip(data: []const u8, max_size: usize) !void {
 
 test "brotli encoder makes repetitive and skewed data smaller" {
     const allocator = std.testing.allocator;
-    const data = try allocator.alloc(u8, 1 << 20);
+    // Two meta-blocks.
+    const data = try allocator.alloc(u8, max_block_len + (1 << 16));
     defer allocator.free(data);
 
     @memset(data, 'A');

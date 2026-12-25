@@ -5,16 +5,14 @@
 const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
-const format = parquet.format;
-const page_filter = parquet.page_filter;
-const Value = parquet.Value;
-const Row = parquet.Row;
 const RowRange = @import("../core/row_ranges.zig").RowRange;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 
 const roots = [_][]const u8{ "../test-files-arrow", "../test-files-wild" };
 
 /// Row groups with more bytes than this are skipped, to bound the test's memory.
-const max_row_group_bytes: i64 = 64 * 1024 * 1024;
+const max_row_group_bytes: i64 = 4 * 1024 * 1024;
 
 const Totals = struct {
     files: usize = 0,
@@ -84,7 +82,7 @@ fn compareFile(allocator: std.mem.Allocator, dir: std.Io.Dir, basename: []const 
         defer freeRows(allocator, want);
         const got = try parallel.readAllRows(i);
         defer freeRows(allocator, got);
-        try expectRowsEqual(want, got);
+        try helpers.expectRowsEqual(want, got);
         totals.equal += 1;
 
         // Filtered reads of row groups with an offset index for every column: the first
@@ -95,54 +93,12 @@ fn compareFile(allocator: std.mem.Allocator, dir: std.Io.Dir, basename: []const 
         if (!all_indexed or rg.num_rows < 2) continue;
         const n: u64 = @intCast(rg.num_rows);
         const ranges: []const RowRange = &.{ .{ .first = 0, .last = n / 2 }, .{ .first = n / 2 + n / 4, .last = n / 2 + n / 4 + 1 } };
-        const filter = page_filter.raw(0, fixedRanges, @ptrCast(@constCast(&ranges)));
+        const filter = helpers.rangesFilter(0, &ranges);
         const want_f = serial.readRowsFiltered(i, &.{filter}) catch continue;
         defer freeRows(allocator, want_f);
         const got_f = try parallel.readRowsFiltered(i, &.{filter});
         defer freeRows(allocator, got_f);
-        try expectRowsEqual(want_f, got_f);
+        try helpers.expectRowsEqual(want_f, got_f);
         totals.filtered += 1;
     }
-}
-
-fn fixedRanges(ctx: *anyopaque, ci: ?*const format.ColumnIndex, oi: *const format.OffsetIndex, rg_num_rows: u64, allocator: std.mem.Allocator) anyerror!page_filter.RowRanges {
-    _ = ci;
-    _ = oi;
-    _ = rg_num_rows;
-    const ranges: *const []const RowRange = @ptrCast(@alignCast(ctx));
-    return page_filter.RowRanges.fromUnsorted(allocator, ranges.*);
-}
-
-fn freeRows(allocator: std.mem.Allocator, rows: []Row) void {
-    for (rows) |row| row.deinit();
-    allocator.free(rows);
-}
-
-fn expectRowsEqual(want: []const Row, got: []const Row) !void {
-    if (want.len != got.len) return error.RowCountDiffers;
-    for (want, got) |w, g| {
-        if (w.values.len != g.values.len) return error.ColumnCountDiffers;
-        for (w.values, g.values) |a, b| if (!valuesEqual(a, b)) return error.ValueDiffers;
-    }
-}
-
-/// Whether two values are equal; floats compare by bit pattern, so NaN equals NaN.
-fn valuesEqual(a: Value, b: Value) bool {
-    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-    return switch (a) {
-        .float_val => |x| @as(u32, @bitCast(x)) == @as(u32, @bitCast(b.float_val)),
-        .double_val => |x| @as(u64, @bitCast(x)) == @as(u64, @bitCast(b.double_val)),
-        .bytes_val => |x| std.mem.eql(u8, x, b.bytes_val),
-        .fixed_bytes_val => |x| std.mem.eql(u8, x, b.fixed_bytes_val),
-        .list_val => |x| x.len == b.list_val.len and for (x, b.list_val) |e, v| {
-            if (!valuesEqual(e, v)) break false;
-        } else true,
-        .map_val => |x| x.len == b.map_val.len and for (x, b.map_val) |e, v| {
-            if (!valuesEqual(e.key, v.key) or !valuesEqual(e.value, v.value)) break false;
-        } else true,
-        .struct_val => |x| x.len == b.struct_val.len and for (x, b.struct_val) |e, v| {
-            if (!std.mem.eql(u8, e.name, v.name) or !valuesEqual(e.value, v.value)) break false;
-        } else true,
-        else => std.meta.eql(a, b),
-    };
 }

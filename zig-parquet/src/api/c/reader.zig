@@ -3,17 +3,18 @@
 //! All functions return `c_int` status codes (ZP_OK on success).
 //! Error details are available via `zp_reader_error_message` / `zp_reader_error_code`.
 
-const std = @import("std");
 const builtin = @import("builtin");
 const err = @import("error.zig");
 const handles = @import("handles.zig");
-const arrow_batch = @import("../../core/arrow_batch.zig");
-const handle_helpers = @import("../handle_helpers.zig");
+const metadata = @import("../shared/metadata.zig");
+const arrow_read = @import("../shared/arrow_read.zig");
 const stream_options = @import("../stream_options.zig");
-const safe = @import("../../core/safe.zig");
+const castHandle = @import("../shared/handles.zig").castHandle;
+const arrow = @import("../../core/arrow.zig");
 
-const ArrowSchema = handles.ArrowSchema;
-const ArrowArray = handles.ArrowArray;
+const ArrowSchema = arrow.ArrowSchema;
+const ArrowArray = arrow.ArrowArray;
+const ArrowArrayStream = arrow.ArrowArrayStream;
 const ReaderHandle = handles.ReaderHandle;
 
 const ZP_OK = err.ZP_OK;
@@ -33,9 +34,7 @@ pub export fn zp_reader_open_memory(
     out.* = null;
     const ptr = data orelse return err.ZP_ERROR_INVALID_ARGUMENT;
 
-    const handle = ReaderHandle.openMemory(ptr, len) catch |e| {
-        return err.mapError(e);
-    };
+    const handle = handles.openMemoryReader(ptr, len) catch |e| return err.mapError(e);
     out.* = @ptrCast(handle);
     return ZP_OK;
 }
@@ -56,9 +55,7 @@ pub export fn zp_reader_open_callbacks(
     const read_fn = read_at_fn orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     const sz_fn = size_fn orelse return err.ZP_ERROR_INVALID_ARGUMENT;
 
-    const handle = ReaderHandle.openCallbacks(ctx, read_fn, sz_fn) catch |e| {
-        return err.mapError(e);
-    };
+    const handle = handles.openCallbackReader(ctx, read_fn, sz_fn) catch |e| return err.mapError(e);
     out.* = @ptrCast(handle);
     return ZP_OK;
 }
@@ -73,9 +70,7 @@ pub export fn zp_reader_open_file(
     out.* = null;
     const p = path orelse return err.ZP_ERROR_INVALID_ARGUMENT;
 
-    const handle = ReaderHandle.openFile(p) catch |e| {
-        return err.mapError(e);
-    };
+    const handle = handles.openFileReader(p) catch |e| return err.mapError(e);
     out.* = @ptrCast(handle);
     return ZP_OK;
 }
@@ -86,12 +81,7 @@ pub export fn zp_reader_get_num_row_groups(
     count_out: ?*c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    out.* = safe.castTo(c_int, handle.metadata.row_groups.len) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "row group count too large");
-        return handle.err_ctx.code;
-    };
-    return ZP_OK;
+    return metadata.numRowGroups(&handle.err_ctx, &handle.metadata, count_out);
 }
 
 /// Get the total number of rows across all row groups.
@@ -100,16 +90,7 @@ pub export fn zp_reader_get_num_rows(
     count_out: ?*i64,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    var total: i64 = 0;
-    for (handle.metadata.row_groups) |rg| {
-        total = std.math.add(i64, total, rg.num_rows) catch {
-            handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "row count overflow");
-            return handle.err_ctx.code;
-        };
-    }
-    out.* = total;
-    return ZP_OK;
+    return metadata.numRows(&handle.err_ctx, &handle.metadata, count_out);
 }
 
 /// Get the number of rows in a specific row group.
@@ -119,21 +100,7 @@ pub export fn zp_reader_get_row_group_num_rows(
     count_out: ?*i64,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    if (rg_index < 0) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "negative row group index");
-        return handle.err_ctx.code;
-    }
-    const idx = safe.castTo(usize, rg_index) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "row group index out of range");
-        return handle.err_ctx.code;
-    };
-    if (idx >= handle.metadata.row_groups.len) {
-        handle.err_ctx.setErrorFmt(err.ZP_ERROR_INVALID_ARGUMENT, "row group index {d} >= {d}", .{ idx, handle.metadata.row_groups.len });
-        return handle.err_ctx.code;
-    }
-    out.* = handle.metadata.row_groups[idx].num_rows;
-    return ZP_OK;
+    return metadata.rowGroupNumRows(&handle.err_ctx, &handle.metadata, rg_index, count_out);
 }
 
 /// Get the number of leaf (physical) columns.
@@ -142,31 +109,7 @@ pub export fn zp_reader_get_column_count(
     count_out: ?*c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    // Count leaf columns (physical columns) from schema -- same as number of
-    // columns in the first row group, or derived from schema element count.
-    // The first schema element is the root, so leaf count = total - groups.
-    // Simplest: use column count from first row group metadata.
-    if (handle.metadata.row_groups.len > 0) {
-        out.* = safe.castTo(c_int, handle.metadata.row_groups[0].columns.len) catch {
-            handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "column count too large");
-            return handle.err_ctx.code;
-        };
-    } else {
-        // No row groups -- count leaf elements from schema
-        // Schema element 0 is root; leaves are elements without children
-        var leaf_count: c_int = 0;
-        if (handle.metadata.schema.len > 1) {
-            // Simple heuristic: elements with num_children == null or 0 are leaves
-            for (handle.metadata.schema[1..]) |elem| {
-                if (elem.num_children == null or elem.num_children.? == 0) {
-                    leaf_count += 1;
-                }
-            }
-        }
-        out.* = leaf_count;
-    }
-    return ZP_OK;
+    return metadata.leafColumnCount(&handle.err_ctx, &handle.metadata, count_out);
 }
 
 /// Export the file schema as an ArrowSchema.
@@ -178,15 +121,7 @@ pub export fn zp_reader_get_schema(
     schema_out: ?*ArrowSchema,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = schema_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-
-    handle.err_ctx.setOk();
-    const schema = arrow_batch.exportSchemaAsArrow(handle.allocator, handle.metadata) catch |e| {
-        handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
-        return handle.err_ctx.code;
-    };
-    out.* = schema;
-    return ZP_OK;
+    return arrow_read.schema(handle, schema_out);
 }
 
 /// Read a row group as Arrow arrays.
@@ -207,43 +142,7 @@ pub export fn zp_reader_read_row_group(
     schema_out: ?*ArrowSchema,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const a_out = arrays_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const s_out = schema_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.err_ctx.setOk();
-
-    if (rg_index < 0) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "negative row group index");
-        return handle.err_ctx.code;
-    }
-
-    const rg_idx = safe.castTo(usize, rg_index) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "row group index out of range");
-        return handle.err_ctx.code;
-    };
-
-    var zig_indices: ?[]const usize = null;
-    defer if (zig_indices) |ci| handle.allocator.free(ci);
-    if (col_indices) |ci| zig_indices = columnIndices(handle, ci, num_cols) orelse return handle.err_ctx.code;
-
-    var result = arrow_batch.readColumns(handle.allocator, handle.source, handle.metadata, rg_idx, .{ .columns = zig_indices }) catch |e| {
-        handle.err_ctx.setErrorFmt(err.mapError(e), "reading the row group failed: {s}", .{err.errorMessage(e)});
-        return handle.err_ctx.code;
-    };
-
-    // Wrap the per-column arrays into a single struct ArrowArray for the C caller.
-    // The caller gets one top-level ArrowArray whose children are the column arrays.
-    const wrapper = handle_helpers.wrapColumns(handle.allocator, result.arrays) catch |e| {
-        result.deinit();
-        handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
-        return handle.err_ctx.code;
-    };
-
-    a_out.* = wrapper;
-    s_out.* = result.schema;
-    // The wrapper took ownership of result.arrays; don't free them through result.
-    // Only free the arrays slice itself (the ArrowArrays are now owned by wrapper).
-    handle.allocator.free(result.arrays);
-    return ZP_OK;
+    return arrow_read.readRowGroup(handle, rg_index, col_indices, num_cols, arrays_out, schema_out, "num_cols must be positive when col_indices is provided");
 }
 
 /// Get the most recent error code for this handle.
@@ -278,66 +177,7 @@ pub export fn zp_reader_get_stream_with_options(
     stream_out: ?*ArrowArrayStream,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = stream_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.err_ctx.setOk();
-
-    var message: []const u8 = "";
-    var parsed = stream_options.parse(handle.allocator, options, &message) catch |e| {
-        handle.err_ctx.setError(err.mapError(e), if (e == error.InvalidArgument) message else err.errorMessage(e));
-        return handle.err_ctx.code;
-    };
-    // The batch reader keeps its own copies of the index lists.
-    defer parsed.deinit(handle.allocator);
-
-    // The batch reader refers to the threads, so they are started in their final place.
-    const pd = handle.allocator.create(StreamPrivateData) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_OUT_OF_MEMORY, "OutOfMemory");
-        return handle.err_ctx.code;
-    };
-    pd.* = .{ .handle = handle, .threads = .{}, .batches = undefined };
-    pd.threads.start(parsed.threads);
-    pd.batches = arrow_batch.ArrowBatchReader.init(handle.allocator, handle.source, handle.metadata, parsed.batchOptions(pd.threads.io())) catch |e| {
-        pd.threads.deinit();
-        handle.allocator.destroy(pd);
-        if (e == error.InvalidArgument) {
-            handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "column or row group index out of range");
-        } else {
-            handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
-        }
-        return handle.err_ctx.code;
-    };
-    handle.streamOpened();
-
-    out.* = .{
-        .get_schema = &streamGetSchema,
-        .get_next = &streamGetNext,
-        .get_last_error = &streamGetLastError,
-        .release = &streamRelease,
-        .private_data = @ptrCast(pd),
-    };
-    return ZP_OK;
-}
-
-/// Copies `num_cols` C column indices into a slice from the handle's allocator. On invalid
-/// input or allocation failure, sets the handle's error and returns null.
-fn columnIndices(handle: *ReaderHandle, col_indices: [*]const c_int, num_cols: c_int) ?[]usize {
-    if (num_cols <= 0) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "num_cols must be positive when col_indices is provided");
-        return null;
-    }
-    const nc = safe.castTo(usize, num_cols) catch unreachable; // positive c_int fits in usize
-    const indices = handle.allocator.alloc(usize, nc) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_OUT_OF_MEMORY, "OutOfMemory");
-        return null;
-    };
-    for (indices, 0..) |*idx, i| {
-        idx.* = safe.castTo(usize, col_indices[i]) catch {
-            handle.allocator.free(indices);
-            handle.err_ctx.setErrorFmt(err.ZP_ERROR_INVALID_ARGUMENT, "invalid column index at position {d}", .{i});
-            return null;
-        };
-    }
-    return indices;
+    return arrow_read.getStream(handle, options, stream_out);
 }
 
 /// Check if statistics exist for a column in a row group.
@@ -348,13 +188,7 @@ pub export fn zp_reader_has_statistics(
     rg_index: c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return 0;
-    const rg_idx = safe.castTo(usize, rg_index) catch return 0;
-    const col_idx = safe.castTo(usize, col_index) catch return 0;
-    if (rg_idx >= handle.metadata.row_groups.len) return 0;
-    const rg = handle.metadata.row_groups[rg_idx];
-    if (col_idx >= rg.columns.len) return 0;
-    const meta = rg.columns[col_idx].meta_data orelse return 0;
-    return if (meta.statistics != null) 1 else 0;
+    return metadata.hasStatistics(&handle.metadata, col_index, rg_index);
 }
 
 /// Get the null count from column statistics.
@@ -365,16 +199,7 @@ pub export fn zp_reader_get_null_count(
     count_out: ?*i64,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const stats = getStats(handle, col_index, rg_index) orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "no statistics available");
-        return handle.err_ctx.code;
-    };
-    out.* = stats.null_count orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "null count not available");
-        return handle.err_ctx.code;
-    };
-    return ZP_OK;
+    return metadata.nullCount(&handle.err_ctx, &handle.metadata, col_index, rg_index, count_out);
 }
 
 /// Get the distinct count from column statistics.
@@ -385,16 +210,7 @@ pub export fn zp_reader_get_distinct_count(
     count_out: ?*i64,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const stats = getStats(handle, col_index, rg_index) orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "no statistics available");
-        return handle.err_ctx.code;
-    };
-    out.* = stats.distinct_count orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "distinct count not available");
-        return handle.err_ctx.code;
-    };
-    return ZP_OK;
+    return metadata.distinctCount(&handle.err_ctx, &handle.metadata, col_index, rg_index, count_out);
 }
 
 /// Get the minimum value from column statistics (raw bytes).
@@ -406,19 +222,7 @@ pub export fn zp_reader_get_min_value(
     len_out: ?*usize,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const d_out = data_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const stats = getStats(handle, col_index, rg_index) orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "no statistics available");
-        return handle.err_ctx.code;
-    };
-    const min = stats.min_value orelse stats.min orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "min value not available");
-        return handle.err_ctx.code;
-    };
-    d_out.* = min.ptr;
-    l_out.* = min.len;
-    return ZP_OK;
+    return metadata.boundValue(&handle.err_ctx, &handle.metadata, .min, col_index, rg_index, data_out, len_out);
 }
 
 /// Get the maximum value from column statistics (raw bytes).
@@ -430,19 +234,7 @@ pub export fn zp_reader_get_max_value(
     len_out: ?*usize,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const d_out = data_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const stats = getStats(handle, col_index, rg_index) orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "no statistics available");
-        return handle.err_ctx.code;
-    };
-    const max = stats.max_value orelse stats.max orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "max value not available");
-        return handle.err_ctx.code;
-    };
-    d_out.* = max.ptr;
-    l_out.* = max.len;
-    return ZP_OK;
+    return metadata.boundValue(&handle.err_ctx, &handle.metadata, .max, col_index, rg_index, data_out, len_out);
 }
 
 /// Get the number of key-value metadata entries.
@@ -451,16 +243,7 @@ pub export fn zp_reader_get_kv_metadata_count(
     count_out: ?*c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const kvs = handle.metadata.key_value_metadata orelse {
-        out.* = 0;
-        return ZP_OK;
-    };
-    out.* = safe.castTo(c_int, kvs.len) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_DATA, "metadata count too large");
-        return handle.err_ctx.code;
-    };
-    return ZP_OK;
+    return metadata.kvCount(&handle.err_ctx, &handle.metadata, count_out);
 }
 
 /// Get a key-value metadata key by index.
@@ -471,23 +254,7 @@ pub export fn zp_reader_get_kv_metadata_key(
     len_out: ?*usize,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const k_out = key_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const kvs = handle.metadata.key_value_metadata orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "no key-value metadata");
-        return handle.err_ctx.code;
-    };
-    const idx = safe.castTo(usize, index) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "invalid metadata index");
-        return handle.err_ctx.code;
-    };
-    if (idx >= kvs.len) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "metadata index out of range");
-        return handle.err_ctx.code;
-    }
-    k_out.* = kvs[idx].key.ptr;
-    l_out.* = kvs[idx].key.len;
-    return ZP_OK;
+    return metadata.kvKey(&handle.err_ctx, &handle.metadata, index, key_out, len_out);
 }
 
 /// Get a key-value metadata value by index.
@@ -498,28 +265,7 @@ pub export fn zp_reader_get_kv_metadata_value(
     len_out: ?*usize,
 ) callconv(.c) c_int {
     const handle = castHandle(ReaderHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const v_out = val_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const l_out = len_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const kvs = handle.metadata.key_value_metadata orelse {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "no key-value metadata");
-        return handle.err_ctx.code;
-    };
-    const idx = safe.castTo(usize, index) catch {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "invalid metadata index");
-        return handle.err_ctx.code;
-    };
-    if (idx >= kvs.len) {
-        handle.err_ctx.setError(err.ZP_ERROR_INVALID_ARGUMENT, "metadata index out of range");
-        return handle.err_ctx.code;
-    }
-    const val = kvs[idx].value orelse {
-        v_out.* = "".ptr;
-        l_out.* = 0;
-        return ZP_OK;
-    };
-    v_out.* = val.ptr;
-    l_out.* = val.len;
-    return ZP_OK;
+    return metadata.kvValue(&handle.err_ctx, &handle.metadata, index, val_out, len_out);
 }
 
 /// Close the reader handle and release all associated resources.
@@ -528,106 +274,5 @@ pub export fn zp_reader_close(handle_ptr: ?*anyopaque) callconv(.c) void {
     handle.requestClose();
 }
 
-// ============================================================================
-// Internal helpers
-// ============================================================================
-
-fn castHandle(comptime T: type, ptr: ?*anyopaque) ?*T {
-    return if (ptr) |p| @ptrCast(@alignCast(p)) else null;
-}
-
-// ============================================================================
-// Arrow C Stream Interface implementation
-// ============================================================================
-
-const ArrowArrayStream = @import("../../core/arrow.zig").ArrowArrayStream;
-
+/// Flag of `zp_stream_options.flags`.
 pub const ZP_STREAM_LARGE_OFFSETS = stream_options.ZP_STREAM_LARGE_OFFSETS;
-
-const StreamPrivateData = struct {
-    handle: *ReaderHandle,
-    threads: stream_options.Threads,
-    batches: arrow_batch.ArrowBatchReader,
-};
-
-fn streamGetSchema(stream: *ArrowArrayStream, schema_out: *ArrowSchema) callconv(.c) c_int {
-    const pd: *StreamPrivateData = @ptrCast(@alignCast(stream.private_data));
-    const handle = pd.handle;
-    schema_out.* = pd.batches.schema() catch |e| {
-        handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
-        return handle.err_ctx.code;
-    };
-    return ZP_OK;
-}
-
-fn streamGetNext(stream: *ArrowArrayStream, array_out: *ArrowArray) callconv(.c) c_int {
-    const pd: *StreamPrivateData = @ptrCast(@alignCast(stream.private_data));
-    const handle = pd.handle;
-    const batch = pd.batches.next() catch |e| {
-        handle.err_ctx.setErrorFmt(err.mapError(e), "reading the next batch failed: {s}", .{err.errorMessage(e)});
-        return handle.err_ctx.code;
-    };
-    var result = batch orelse {
-        array_out.* = end_of_stream;
-        return ZP_OK;
-    };
-    return wrapStreamBatch(handle, &result, array_out);
-}
-
-/// A released array, which `get_next` returns at the end of the stream.
-const end_of_stream: ArrowArray = .{
-    .length = 0,
-    .null_count = 0,
-    .offset = 0,
-    .n_buffers = 0,
-    .n_children = 0,
-    .buffers = undefined,
-    .children = null,
-    .dictionary = null,
-    .release = null,
-    .private_data = null,
-};
-
-/// Wraps a read's column arrays in one struct array for `get_next`. The caller gets the
-/// schema from `get_schema`, so the read's schema is released. On error, frees `result`.
-fn wrapStreamBatch(handle: *ReaderHandle, result: *arrow_batch.ReadResult, array_out: *ArrowArray) c_int {
-    const wrapper = handle_helpers.wrapColumns(handle.allocator, result.arrays) catch |e| {
-        result.deinit();
-        handle.err_ctx.setError(err.mapError(e), err.errorMessage(e));
-        return handle.err_ctx.code;
-    };
-    array_out.* = wrapper;
-    // The wrapper owns the column arrays; only the slice is freed.
-    result.schema.doRelease();
-    handle.allocator.free(result.arrays);
-    return ZP_OK;
-}
-
-fn streamGetLastError(stream: *ArrowArrayStream) callconv(.c) ?[*:0]const u8 {
-    const pd: *StreamPrivateData = @ptrCast(@alignCast(stream.private_data));
-    const msg = pd.handle.err_ctx.message();
-    if (msg[0] == 0) return null;
-    return msg;
-}
-
-fn streamRelease(stream: *ArrowArrayStream) callconv(.c) void {
-    const pd: *StreamPrivateData = @ptrCast(@alignCast(stream.private_data));
-    const handle = pd.handle;
-    pd.batches.deinit();
-    pd.threads.deinit();
-    handle.allocator.destroy(pd);
-    stream.release = null;
-    handle.streamReleased();
-}
-
-const format = @import("../../core/format.zig");
-
-fn getStats(handle: *ReaderHandle, col_index: c_int, rg_index: c_int) ?format.Statistics {
-    const rg_idx = safe.castTo(usize, rg_index) catch return null;
-    const col_idx = safe.castTo(usize, col_index) catch return null;
-    if (rg_idx >= handle.metadata.row_groups.len) return null;
-    const rg = handle.metadata.row_groups[rg_idx];
-    if (col_idx >= rg.columns.len) return null;
-    const meta = rg.columns[col_idx].meta_data orelse return null;
-    return meta.statistics;
-}

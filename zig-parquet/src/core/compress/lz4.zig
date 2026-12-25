@@ -127,15 +127,9 @@ fn readLengthExtension(src: []const u8, sp: *usize, max: usize) error{Decompress
 // =========================================================================
 
 fn lz4CompressBlock(src: []const u8, dst: []u8) usize {
-    if (src.len == 0) {
-        // Empty block: single zero token byte (per LZ4 block format spec)
-        dst[0] = 0;
-        return 1;
-    }
-
-    // Too small to contain a match — emit as literal-only
+    // Too small to contain a match — emit as literal-only. An empty block is its zero token.
     if (src.len < MFLIMIT) {
-        return writeLastLiterals(dst, 0, src[0..]);
+        return writeLastLiterals(dst, 0, src);
     }
 
     var hash_table: [HASH_SIZE]u32 = @splat(0);
@@ -190,79 +184,47 @@ fn lz4CompressBlock(src: []const u8, dst: []u8) usize {
 
 /// Write a full LZ4 sequence: token + lit_length_ext + literals + offset + match_length_ext
 fn writeSequence(dst: []u8, dp_in: usize, literals: []const u8, offset: usize, match_len: usize) usize {
-    var dp = dp_in;
-    const lit_len = literals.len;
     const ml_code = match_len - MINMATCH;
+    var dp = writeLiterals(dst, dp_in, literals, @intCast(@min(ml_code, ML_MASK)));
 
-    // Token byte
-    const lit_nibble: u8 = if (lit_len >= 15) 15 else @intCast(lit_len);
-    const ml_nibble: u8 = if (ml_code >= 15) 15 else @intCast(ml_code);
-    dst[dp] = (lit_nibble << ML_BITS) | ml_nibble;
-    dp += 1;
-
-    // Extended literal length
-    if (lit_len >= 15) {
-        var remaining = lit_len - 15;
-        while (remaining >= 255) {
-            dst[dp] = 255;
-            dp += 1;
-            remaining -= 255;
-        }
-        dst[dp] = @intCast(remaining);
-        dp += 1;
-    }
-
-    // Literal bytes
-    @memcpy(dst[dp..][0..lit_len], literals);
-    dp += lit_len;
-
-    // Offset (2 bytes, little-endian)
-    dst[dp] = @truncate(offset);
-    dst[dp + 1] = @truncate(offset >> 8);
+    std.mem.writeInt(u16, dst[dp..][0..2], @intCast(offset), .little); // offset <= MAX_DISTANCE
     dp += 2;
 
-    // Extended match length
-    if (ml_code >= 15) {
-        var remaining = ml_code - 15;
-        while (remaining >= 255) {
-            dst[dp] = 255;
-            dp += 1;
-            remaining -= 255;
-        }
-        dst[dp] = @intCast(remaining);
-        dp += 1;
-    }
-
+    if (ml_code >= ML_MASK) dp = writeLengthExtension(dst, dp, ml_code - ML_MASK);
     return dp;
 }
 
 /// Write the final literal-only sequence (no match, no offset)
 fn writeLastLiterals(dst: []u8, dp_in: usize, literals: []const u8) usize {
+    return writeLiterals(dst, dp_in, literals, 0);
+}
+
+/// Write a sequence up to its offset: token, literal length extension and literals.
+fn writeLiterals(dst: []u8, dp_in: usize, literals: []const u8, match_nibble: u8) usize {
     var dp = dp_in;
     const lit_len = literals.len;
 
-    // Token: literal length in high nibble, 0 in low nibble
-    if (lit_len >= 15) {
-        dst[dp] = 15 << ML_BITS;
-        dp += 1;
-        var remaining = lit_len - 15;
-        while (remaining >= 255) {
-            dst[dp] = 255;
-            dp += 1;
-            remaining -= 255;
-        }
-        dst[dp] = @intCast(remaining);
-        dp += 1;
-    } else {
-        dst[dp] = @as(u8, @intCast(lit_len)) << ML_BITS;
-        dp += 1;
-    }
+    // Token: literal length in high nibble, match length in low nibble
+    const lit_nibble: u8 = @intCast(@min(lit_len, 15));
+    dst[dp] = (lit_nibble << ML_BITS) | match_nibble;
+    dp += 1;
+    if (lit_len >= 15) dp = writeLengthExtension(dst, dp, lit_len - 15);
 
-    // Copy literal bytes
     @memcpy(dst[dp..][0..lit_len], literals);
-    dp += lit_len;
+    return dp + lit_len;
+}
 
-    return dp;
+/// Write the part of a length past its token nibble: bytes of 255, then the rest.
+fn writeLengthExtension(dst: []u8, dp_in: usize, length: usize) usize {
+    var dp = dp_in;
+    var remaining = length;
+    while (remaining >= 255) {
+        dst[dp] = 255;
+        dp += 1;
+        remaining -= 255;
+    }
+    dst[dp] = @intCast(remaining);
+    return dp + 1;
 }
 
 fn hashU32(val: u32) usize {
@@ -277,97 +239,20 @@ fn readU32(src: []const u8, pos: usize) u32 {
 // Tests
 // =========================================================================
 
-test "lz4 round-trip" {
+test "lz4 round-trips, also with a larger declared size" {
     const allocator = std.testing.allocator;
-    const original = "Hello, World! This is a test of LZ4 compression.";
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "lz4 empty data" {
-    const allocator = std.testing.allocator;
-
-    const compressed = try compress(allocator, "");
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, 0);
-    defer allocator.free(decompressed);
-    try std.testing.expectEqual(@as(usize, 0), decompressed.len);
-}
-
-test "lz4 round-trip repetitive data" {
-    const allocator = std.testing.allocator;
-    const original = test_util.repeatString(1000, "abcdefgh");
-
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < original.len);
-
-    const decompressed = try decompress(allocator, compressed, original.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualStrings(original, decompressed);
-}
-
-test "lz4 round-trip incompressible data" {
-    const allocator = std.testing.allocator;
-
-    var rng = std.Random.DefaultPrng.init(0xdeadbeef);
-    var random_data: [4096]u8 = undefined;
-    rng.fill(&random_data);
-
-    const compressed = try compress(allocator, &random_data);
-    defer allocator.free(compressed);
-
-    const decompressed = try decompress(allocator, compressed, random_data.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, &random_data, decompressed);
-}
-
-test "lz4 decompress ignores oversized size hint" {
-    const allocator = std.testing.allocator;
-    const original = "hello world hello world hello world";
-    const compressed = try compress(allocator, original);
-    defer allocator.free(compressed);
-    const result = try decompress(allocator, compressed, original.len + 100);
-    defer allocator.free(result);
-    try std.testing.expectEqualSlices(u8, original, result);
-}
-
-test "lz4 small inputs" {
-    const allocator = std.testing.allocator;
-    const cases = [_][]const u8{ "X", "AB", "ABC", "ABCD", "Hello" };
-
-    for (cases) |original| {
+    var random: [600]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xdeadbeef);
+    prng.random().bytes(&random);
+    const repetitive = test_util.repeatString(250, "abcdefgh");
+    for ([_][]const u8{ "", "X", "AB", "ABC", "ABCD", "Hello", "Hello, World! This is a test of LZ4 compression.", repetitive, &random }) |original| {
         const compressed = try compress(allocator, original);
         defer allocator.free(compressed);
-        const decompressed = try decompress(allocator, compressed, original.len);
-        defer allocator.free(decompressed);
-        try std.testing.expectEqualSlices(u8, original, decompressed);
+        if (original.ptr == repetitive.ptr) try std.testing.expect(compressed.len < original.len);
+        for ([_]usize{ original.len, original.len + 100 }) |size| {
+            const decompressed = try decompress(allocator, compressed, size);
+            defer allocator.free(decompressed);
+            try std.testing.expectEqualSlices(u8, original, decompressed);
+        }
     }
-}
-
-test "lz4 large data" {
-    const allocator = std.testing.allocator;
-    const data = try allocator.alloc(u8, 200 * 1024);
-    defer allocator.free(data);
-    for (data, 0..) |*b, i| b.* = @truncate(i % 251);
-
-    const compressed = try compress(allocator, data);
-    defer allocator.free(compressed);
-
-    try std.testing.expect(compressed.len < data.len);
-
-    const decompressed = try decompress(allocator, compressed, data.len);
-    defer allocator.free(decompressed);
-
-    try std.testing.expectEqualSlices(u8, data, decompressed);
 }

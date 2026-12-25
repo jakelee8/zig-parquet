@@ -2,33 +2,29 @@
 //! whose order the footer does not give.
 
 const std = @import("std");
-const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const format = parquet.format;
 const page_filter = @import("../core/page_filter.zig");
 const thrift = @import("../core/thrift/mod.zig");
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 const ColumnFilter = parquet.ColumnFilter;
 const Value = parquet.Value;
 const testing = std.testing;
 
-fn freeRows(rows: []parquet.Row) void {
-    for (rows) |row| row.deinit();
-    testing.allocator.free(rows);
-}
-
 fn filteredRowCount(reader: *parquet.DynamicReader, filter: ColumnFilter) !usize {
     const rows = try reader.readRowsFiltered(0, &.{filter});
-    defer freeRows(rows);
+    defer freeRows(testing.allocator, rows);
     return rows.len;
 }
 
 test "a filter reads PyArrow's bounds in the order of the column's type" {
     // Two pages of four rows per column (test-files-arrow/generate.py).
-    const file = try std.Io.Dir.cwd().openFile(io, "../test-files-arrow/multipage/filter_bounds.parquet", .{});
-    defer file.close(io);
-    var reader = try parquet.openFileDynamic(testing.allocator, file, io, .{});
-    defer reader.deinit();
+    var test_file = try TestFile.open("../test-files-arrow/multipage/filter_bounds.parquet");
+    defer test_file.deinit();
+    const reader = &test_file.reader;
 
     const u32_bits = struct {
         fn of(value: u32) i32 {
@@ -50,7 +46,7 @@ test "a filter reads PyArrow's bounds in the order of the column's type" {
         .{ .filter = page_filter.cmpI32(3, .eq, 6), .rows = 8 },
         .{ .filter = page_filter.cmpI64(3, .eq, 6), .rows = 4 },
     };
-    for (cases) |case| try testing.expectEqual(case.rows, try filteredRowCount(&reader, case.filter));
+    for (cases) |case| try testing.expectEqual(case.rows, try filteredRowCount(reader, case.filter));
 }
 
 const Kind = enum { u32, u64, f16, decimal, string, f64 };
@@ -288,7 +284,7 @@ test "each filter operator keeps every matching row of both writers' files" {
             const wanted = try valueOf(a, kind, probe);
             for (std.enums.values(page_filter.Op)) |op| {
                 const rows = try reader.readRowsFiltered(0, &.{filterOf(kind, 0, op, wanted)});
-                defer freeRows(rows);
+                defer freeRows(testing.allocator, rows);
                 fewest = @min(fewest, rows.len);
                 // Every matching value is among the kept rows as often as in the file.
                 for (column) |key| {
