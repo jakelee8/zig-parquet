@@ -647,6 +647,51 @@ test "the leaves of nested columns have types whose values they take" {
     }
 }
 
+test "a map key takes the values of its converted type" {
+    const Converted = parquet.format.ConvertedType;
+    const above_i32: u32 = 3_000_000_000;
+    const Case = struct { i32, [*:0]const u8, u32, bool };
+    for ([_]Case{
+        .{ Converted.UINT_32, "I", above_i32, true },
+        .{ Converted.UINT_32, "i", above_i32, false },
+        .{ Converted.DATE, "tdD", 5, true },
+        .{ Converted.DATE, "i", 5, false },
+    }) |case| {
+        const converted, const fmt, const stored, const fits = case;
+        errdefer std.debug.print("{s} into converted type {d}\n", .{ fmt, converted });
+        var offsets = [_]i32{ 0, 1 };
+        var keys = [_]u32{stored};
+        var values = [_]i32{1};
+        var none = [_]?*anyopaque{null};
+        var map_buffers = [_]?*anyopaque{ null, &offsets };
+        var key_buffers = [_]?*anyopaque{ null, &keys };
+        var value_buffers = [_]?*anyopaque{ null, &values };
+        var key = array(1, &key_buffers, &.{});
+        var value = array(1, &value_buffers, &.{});
+        var pair = [_]*ArrowArray{ &key, &value };
+        var entries = array(1, &none, &pair);
+        var entry = [_]*ArrowArray{&entries};
+        var key_schema = schemaOf(fmt, "key", &.{});
+        var value_schema = schemaOf("i", "value", &.{});
+        var pair_schemas = [_]*ArrowSchema{ &key_schema, &value_schema };
+        var entries_schema = schemaOf("+s", "entries", &pair_schemas);
+        var entry_schema = [_]*ArrowSchema{&entries_schema};
+
+        var writer = try parquet.writeToBuffer(testing.allocator, &.{.{ .name = "x", .type_ = .int32, .converted_type = converted, .is_map = true, .map_value_type = .int32 }});
+        defer writer.deinit();
+        const result = parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array(1, &map_buffers, &entry)}, &.{schemaOf("+m", "x", &entry_schema)});
+        if (!fits) {
+            try testing.expectError(error.TypeMismatch, result);
+            continue;
+        }
+        try result;
+        var read = try helpers.closeAndRead(&writer);
+        defer read.deinit();
+        const got: u32 = @bitCast(read.rows[0].getColumn(0).?.map_val[0].key.int32_val);
+        try testing.expectEqual(stored, got);
+    }
+}
+
 test "a decimal in a list takes the storage of its column" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

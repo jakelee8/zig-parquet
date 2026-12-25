@@ -535,7 +535,7 @@ fn writeMapOf(
     const keys = allocator.alloc(Optional(K), entry_count) catch return error.OutOfMemory;
     defer allocator.free(keys);
     const key_sink: EntrySink(K) = .{ .maps = arr, .entries = kv_arr[0].*, .out = keys };
-    try readLeaf(kv_arr[0].*, std.mem.sliceTo(kv_sch[0].format, 0), column.type_, .of(column.type_, column.logical_type, null), key_sink);
+    try readLeaf(kv_arr[0].*, std.mem.sliceTo(kv_sch[0].format, 0), column.type_, .ofColumn(writer, col_idx), key_sink);
 
     const values = allocator.alloc(Optional(V), entry_count) catch return error.OutOfMemory;
     defer allocator.free(values);
@@ -635,7 +635,7 @@ const IntTarget = enum {
         return if (is_unsigned) .unsigned32 else .int32;
     }
 
-    /// The target of a flat column, or of the elements of a list column.
+    /// The target of a flat column, of the elements of a list column or of the keys of a map column.
     fn ofColumn(writer: *const Writer, col_idx: usize) IntTarget {
         const col = writer.columns[col_idx];
         return of(col.type_, col.logical_type, col.converted_type);

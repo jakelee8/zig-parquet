@@ -42,7 +42,7 @@ pub fn columnFits(sch: *const ArrowSchema, column: ColumnDef) bool {
         if (!std.mem.eql(u8, fmt, "+m")) return false;
         const entry = sch.children.?[0].children.?; // the key and the value
         const value_type = column.map_value_type orelse return false;
-        return leafFits(entry[0], .{ .physical = column.type_, .logical = column.logical_type }) and
+        return leafFits(entry[0], leaf) and
             leafFits(entry[1], .{ .physical = value_type, .logical = column.map_value_logical_type });
     }
     return leafFits(sch, leaf);
