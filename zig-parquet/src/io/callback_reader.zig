@@ -15,7 +15,6 @@
 //! var reader = try DynamicReader.initFromSeekable(allocator, seekable, .{});
 //! ```
 
-const std = @import("std");
 const SeekableReader = @import("../core/seekable_reader.zig").SeekableReader;
 
 /// Callback-backed random-access reader.

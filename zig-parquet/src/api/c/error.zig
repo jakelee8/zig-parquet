@@ -58,6 +58,9 @@ pub const ZP_TYPE_INTERVAL: c_int = 30;
 pub const ZP_TYPE_GEOMETRY: c_int = 31;
 pub const ZP_TYPE_GEOGRAPHY: c_int = 32;
 
+/// The message of a `get_buffer` call on a writer that has no memory buffer.
+pub const not_memory_msg = "get_buffer is only available for memory writers";
+
 /// Per-handle error context with human-readable message.
 /// Valid until the next API call on the same handle.
 pub const ErrorContext = struct {
@@ -102,6 +105,11 @@ pub const ErrorContext = struct {
     pub fn failFmt(self: *ErrorContext, code: c_int, comptime fmt: []const u8, args: anytype) c_int {
         self.setErrorFmt(code, fmt, args);
         return code;
+    }
+
+    /// `fail` for a pointer argument that must not be null.
+    pub fn failNull(self: *ErrorContext) c_int {
+        return self.fail(ZP_ERROR_INVALID_ARGUMENT, "null pointer argument");
     }
 
     /// `fail` with the code and name of `e`.

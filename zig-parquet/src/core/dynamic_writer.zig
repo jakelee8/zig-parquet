@@ -1072,15 +1072,34 @@ pub const DynamicWriter = struct {
         }
 
         if (physical == .fixed_len_byte_array) return column_writer.writeColumnChunkFixedByteArrayOptionalWithEncoding(
-            allocator, writer, leaf.path, typed,
+            allocator,
+            writer,
+            leaf.path,
+            typed,
             try safe.castTo(u32, leaf.info.element.type_length.?), // a fixed column has a length
-            is_optional, offset, opts.codec, opts.pages.values, opts.pages.max_page_size, opts.pages.write_page_checksum,
-            opts.pages.page_index, bounds,
+            is_optional,
+            offset,
+            opts.codec,
+            opts.pages.values,
+            opts.pages.max_page_size,
+            opts.pages.write_page_checksum,
+            opts.pages.page_index,
+            bounds,
         );
         return column_writer.writeColumnChunkOptionalWithEncoding(
-            T, allocator, writer, leaf.path, typed,
-            is_optional, offset, opts.codec, opts.pages.values, opts.pages.max_page_size, opts.pages.write_page_checksum,
-            opts.pages.page_index, bounds,
+            T,
+            allocator,
+            writer,
+            leaf.path,
+            typed,
+            is_optional,
+            offset,
+            opts.codec,
+            opts.pages.values,
+            opts.pages.max_page_size,
+            opts.pages.write_page_checksum,
+            opts.pages.page_index,
+            bounds,
         );
     }
 
@@ -1185,30 +1204,17 @@ pub const DynamicWriter = struct {
                 idx = core_writer.Writer.generateSchemaFromNodeStatic(schema, idx, column.name, node, .required) catch return error.OutOfMemory;
             } else {
                 const pt = column.col_type.toPhysicalType() orelse return error.InvalidState;
-                const lt = column.logical_type;
-
-                var precision: ?i32 = null;
-                var scale: ?i32 = null;
-                var converted_type: ?i32 = null;
-                if (lt) |l| {
-                    if (l == .decimal) {
-                        precision = l.decimal.precision;
-                        scale = l.decimal.scale;
-                    }
-                } else if (pt == .fixed_len_byte_array and column.type_length == 12) {
-                    converted_type = format.ConvertedType.INTERVAL;
+                schema[idx] = core_writer.Writer.makePrimitiveElement(
+                    column.name,
+                    pt,
+                    column.type_length,
+                    if (column.required) .required else .optional,
+                    column.logical_type,
+                );
+                // INTERVAL has a converted type only.
+                if (column.logical_type == null and pt == .fixed_len_byte_array and column.type_length == 12) {
+                    schema[idx].converted_type = format.ConvertedType.INTERVAL;
                 }
-
-                schema[idx] = .{
-                    .type_ = pt,
-                    .type_length = column.type_length,
-                    .repetition_type = if (column.required) .required else .optional,
-                    .name = column.name,
-                    .converted_type = converted_type,
-                    .scale = scale,
-                    .precision = precision,
-                    .logical_type = lt,
-                };
                 idx += 1;
             }
         }

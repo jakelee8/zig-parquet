@@ -9,12 +9,11 @@ const format = @import("../../core/format.zig");
 const safe = @import("../../core/safe.zig");
 const core_dynamic = @import("../../core/dynamic_reader.zig");
 const RowReaderHandle = @import("handles.zig").RowReaderHandle;
-const Value = @import("../../core/value.zig").Value;
 
 const ZP_OK = err.ZP_OK;
 
 pub fn columnCount(handle: *RowReaderHandle, count_out: ?*c_int) c_int {
-    const out = count_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = count_out orelse return handle.err_ctx.failNull();
     out.* = safe.castTo(c_int, handle.col_names.len) catch
         return handle.err_ctx.fail(err.ZP_ERROR_INVALID_DATA, "column count too large");
     return ZP_OK;

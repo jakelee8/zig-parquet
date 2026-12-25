@@ -5,24 +5,20 @@ module. It verifies all type/codec paths compile and run correctly under WASI.
 
 ## Build
 
-Build from the zig-parquet root:
+Build from this directory:
 
 ```bash
-# Build with compression support
-zig build -Dwasm_wasi
-
-# Build without compression (smaller binary)
-zig build -Dwasm_wasi -Dcodecs=none
+zig build
 ```
 
-Output: `zig-out/bin/parquet_wasi.wasm`
+Output: `zig-out/bin/wasm-demo.wasm`
 
 ## Run
 
 Run with any WASI runtime:
 
 ```bash
-wasmtime zig-out/bin/parquet_wasi.wasm
+wasmtime zig-out/bin/wasm-demo.wasm
 ```
 
 ## Host Example (Node.js)

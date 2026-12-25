@@ -230,7 +230,7 @@ export fn zp_reader_read_row_group(
     schema_out: ?*ArrowSchema,
 ) i32 {
     const handle = getHandle(.reader, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return arrow_read.readRowGroup(handle, rg_index, col_indices, num_cols, arrays_out, schema_out, "num_cols must be positive");
+    return arrow_read.readRowGroup(handle, rg_index, col_indices, num_cols, arrays_out, schema_out);
 }
 
 export fn zp_reader_error_code(handle_id: i32) i32 {
@@ -358,7 +358,7 @@ export fn zp_writer_get_buffer(
     len_out: ?*u32,
 ) i32 {
     const handle = getHandle(.writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return arrow_write.getBuffer(handle, data_out, len_out, "get_buffer not available for callback writers");
+    return arrow_write.getBuffer(handle, data_out, len_out);
 }
 
 export fn zp_writer_error_code(handle_id: i32) i32 {
@@ -787,8 +787,7 @@ export fn zp_row_writer_append_double(handle_id: i32, col_index: i32, value: f64
 
 export fn zp_row_writer_append_bytes(handle_id: i32, col_index: i32, data: ?[*]const u8, len: u32) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const ptr = data orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "appendNestedBytes", col_index, .{ptr[0..len]});
+    return row_write.columnBytes(handle, "appendNestedBytes", col_index, data, len);
 }
 
 export fn zp_row_writer_begin_struct(handle_id: i32, col_index: i32) i32 {
@@ -798,45 +797,37 @@ export fn zp_row_writer_begin_struct(handle_id: i32, col_index: i32) i32 {
 
 export fn zp_row_writer_set_field_null(handle_id: i32, col_index: i32, field_index: i32) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, @as(Value, .null_val) });
+    return row_write.setField(handle, col_index, field_index, .null_val);
 }
 
 export fn zp_row_writer_set_field_int32(handle_id: i32, col_index: i32, field_index: i32, value: i32) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .int32_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .int32_val = value });
 }
 
 export fn zp_row_writer_set_field_int64(handle_id: i32, col_index: i32, field_index: i32, value: i64) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .int64_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .int64_val = value });
 }
 
 export fn zp_row_writer_set_field_float(handle_id: i32, col_index: i32, field_index: i32, value: f32) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .float_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .float_val = value });
 }
 
 export fn zp_row_writer_set_field_double(handle_id: i32, col_index: i32, field_index: i32, value: f64) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .double_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .double_val = value });
 }
 
 export fn zp_row_writer_set_field_bool(handle_id: i32, col_index: i32, field_index: i32, value: i32) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .bool_val = value != 0 } });
+    return row_write.setField(handle, col_index, field_index, .{ .bool_val = value != 0 });
 }
 
 export fn zp_row_writer_set_field_bytes(handle_id: i32, col_index: i32, field_index: i32, data: ?[*]const u8, len: u32) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = row_write.toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const ptr = data orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructFieldBytes", col_index, .{ fi, ptr[0..len] });
+    return row_write.setFieldBytes(handle, col_index, field_index, data, len);
 }
 
 export fn zp_row_writer_end_struct(handle_id: i32, col_index: i32) i32 {
@@ -901,14 +892,12 @@ export fn zp_row_writer_set_double(handle_id: i32, col_index: i32, value: f64) i
 
 export fn zp_row_writer_set_bytes(handle_id: i32, col_index: i32, data: ?[*]const u8, len: u32) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const ptr = data orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setBytes", col_index, .{ptr[0..len]});
+    return row_write.columnBytes(handle, "setBytes", col_index, data, len);
 }
 
 export fn zp_row_writer_add_row(handle_id: i32) i32 {
     const handle = getHandle(.row_writer, handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.addRow() catch |e| return err.mapError(e);
-    return ZP_OK;
+    return row_write.addRow(handle);
 }
 
 export fn zp_row_writer_flush(handle_id: i32) i32 {
@@ -966,12 +955,12 @@ export fn zp_reader_stream_init_with_options(reader_handle_id: i32, options: ?*c
     defer parsed.deinit(reader.allocator);
 
     const slot = allocHandleSlot();
-    if (slot < 0) return slot;
+    if (slot < 0) return -reader.err_ctx.fail(-slot, "too many open handles");
 
-    var batches = arrow_read.initBatches(reader, &parsed, null) orelse return -reader.err_ctx.code;
-    const sh = backing_allocator.create(StreamHandle) catch {
-        batches.deinit();
-        return -err.ZP_ERROR_OUT_OF_MEMORY;
+    const sh = backing_allocator.create(StreamHandle) catch |e| return -reader.err_ctx.failWith(e);
+    const batches = arrow_read.initBatches(reader, &parsed, null) orelse {
+        backing_allocator.destroy(sh);
+        return -reader.err_ctx.code;
     };
     sh.* = .{ .reader = reader, .batches = batches };
     reader.streamOpened();
@@ -983,7 +972,7 @@ export fn zp_reader_stream_init_with_options(reader_handle_id: i32, options: ?*c
 /// The schema of the stream's batches: a struct whose children are the selected columns.
 export fn zp_reader_stream_get_schema(stream_handle_id: i32, schema_out: ?*ArrowSchema) i32 {
     const sh = getHandle(.stream, stream_handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const out = schema_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
+    const out = schema_out orelse return sh.reader.err_ctx.failNull();
     return arrow_read.batchSchema(sh.reader, &sh.batches, out);
 }
 
@@ -991,9 +980,9 @@ export fn zp_reader_stream_get_schema(stream_handle_id: i32, schema_out: ?*Arrow
 /// outputs must be released by the caller.
 export fn zp_reader_stream_get_next(stream_handle_id: i32, array_out: ?*ArrowArray, schema_out: ?*ArrowSchema) i32 {
     const sh = getHandle(.stream, stream_handle_id) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const a_out = array_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const s_out = schema_out orelse return err.ZP_ERROR_INVALID_ARGUMENT;
     const handle = sh.reader;
+    const a_out = array_out orelse return handle.err_ctx.failNull();
+    const s_out = schema_out orelse return handle.err_ctx.failNull();
 
     const batch = arrow_read.nextBatch(handle, &sh.batches) catch return handle.err_ctx.code;
     var result = batch orelse return err.ZP_ROW_END;

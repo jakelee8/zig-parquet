@@ -191,10 +191,7 @@ fn Dictionary(comptime kind: Kind) type {
         fn build(allocator: Allocator, vals: []const Elem(kind), limits: ValueEncoding.Dictionary) ColumnWriteError!?@This() {
             var dict = try column_writer.DictBuilder(Elem(kind)).init(allocator, vals.len);
             defer dict.deinit(allocator);
-            for (vals, 0..) |v, i| {
-                if (!try dict.add(allocator, v, limits.size_limit)) return null;
-                if (dict.exceedsCardinality(limits.cardinality_threshold, i)) return null;
-            }
+            for (vals) |v| if (!try dict.add(allocator, v, limits)) return null;
 
             const bit_width = try dict.bitWidth();
             const page = try page_writer.encodeValues(comptime physicalType(kind), allocator, dict.entries.items, 0, .plain);

@@ -88,6 +88,7 @@ pub fn encodeByteArrays(allocator: std.mem.Allocator, values: []const []const u8
 pub fn encodeFixedByteArrays(allocator: std.mem.Allocator, values: []const []const u8, fixed_len: usize) ![]u8 {
     if (fixed_len > std.math.maxInt(i32)) return error.ValueTooLarge;
     const result = try allocator.alloc(u8, values.len * fixed_len);
+    errdefer allocator.free(result);
 
     for (values, 0..) |value, i| {
         if (value.len != fixed_len) {

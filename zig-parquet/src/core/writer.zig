@@ -42,7 +42,6 @@ const page_writer = @import("page_writer.zig");
 const leaf_table = @import("leaf_table.zig");
 
 const Optional = types.Optional;
-const ValueEncoding = page_writer.ValueEncoding;
 const Leaf = leaf_table.Leaf;
 const WrittenChunk = column_writer.WrittenChunk;
 const LeafEntries = values_writer.LeafEntries;
@@ -59,7 +58,6 @@ pub const WriteTarget = write_target.WriteTarget;
 pub const WriteTargetWriter = write_target.WriteTargetWriter;
 pub const WriteError = write_target.WriteError;
 pub const BackendCleanup = @import("parquet_reader.zig").BackendCleanup;
-
 
 /// The shape of a column. A `ColumnDef` that sets several of its flags has the shape of the
 /// first one set, in the order of the fields here; no other code reads the flags.
@@ -781,7 +779,8 @@ pub const Writer = struct {
         return idx + 1;
     }
 
-    fn makePrimitiveElement(
+    /// The schema element of a leaf, with the converted type of its logical type.
+    pub fn makePrimitiveElement(
         name: []const u8,
         type_: format.PhysicalType,
         type_length: ?i32,
@@ -855,13 +854,7 @@ pub const Writer = struct {
                 idx += 1;
 
                 // Level 3: Element (OPTIONAL or REQUIRED)
-                schema[idx] = .{
-                    .type_ = col.type_,
-                    .type_length = col.type_length,
-                    .repetition_type = repetition(col.element_optional),
-                    .name = "element",
-                    .logical_type = col.logical_type,
-                };
+                schema[idx] = makePrimitiveElement("element", col.type_, col.type_length, repetition(col.element_optional), col.logical_type);
                 idx += 1;
             },
             .struct_ => |fields| {
@@ -877,12 +870,7 @@ pub const Writer = struct {
 
                 // Child field elements
                 for (fields) |field| {
-                    schema[idx] = .{
-                        .type_ = field.type_,
-                        .repetition_type = repetition(field.optional),
-                        .name = field.name,
-                        .logical_type = field.logical_type,
-                    };
+                    schema[idx] = makePrimitiveElement(field.name, field.type_, null, repetition(field.optional), field.logical_type);
                     idx += 1;
                 }
             },
@@ -901,26 +889,12 @@ pub const Writer = struct {
                 schema[idx] = .{ .repetition_type = .repeated, .name = "key_value", .num_children = 2 };
                 idx += 1;
 
-                // Level 3: key (REQUIRED)
-                schema[idx] = .{
-                    .type_ = col.type_, // key type
-                    .type_length = col.type_length,
-                    .repetition_type = .required, // keys are always required
-                    .name = "key",
-                    .converted_type = if (col.logical_type) |lt| convertedTypeOf(lt) else null,
-                    // A map ColumnDef's logical type is its key's.
-                    .logical_type = col.logical_type,
-                };
+                // Level 3: key, always REQUIRED. A map ColumnDef's type is its key's.
+                schema[idx] = makePrimitiveElement("key", col.type_, col.type_length, .required, col.logical_type);
                 idx += 1;
 
                 // Level 4: value (OPTIONAL or REQUIRED)
-                schema[idx] = .{
-                    .type_ = value_type,
-                    .repetition_type = repetition(col.map_value_optional),
-                    .name = "value",
-                    .converted_type = if (col.map_value_logical_type) |lt| convertedTypeOf(lt) else null,
-                    .logical_type = col.map_value_logical_type,
-                };
+                schema[idx] = makePrimitiveElement("value", value_type, null, repetition(col.map_value_optional), col.map_value_logical_type);
                 idx += 1;
             },
             .flat => {
@@ -1021,6 +995,13 @@ fn convertedTypeOf(lt: format.LogicalType) ?i32 {
         .json => format.ConvertedType.JSON,
         .bson => format.ConvertedType.BSON,
         .enum_ => format.ConvertedType.ENUM,
+        .int => |int| switch (int.bit_width) {
+            8 => if (int.is_signed) format.ConvertedType.INT_8 else format.ConvertedType.UINT_8,
+            16 => if (int.is_signed) format.ConvertedType.INT_16 else format.ConvertedType.UINT_16,
+            32 => if (int.is_signed) format.ConvertedType.INT_32 else format.ConvertedType.UINT_32,
+            64 => if (int.is_signed) format.ConvertedType.INT_64 else format.ConvertedType.UINT_64,
+            else => null,
+        },
         else => null,
     };
 }

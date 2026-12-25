@@ -47,15 +47,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
                 damaged = true;
                 continue;
             };
-            const ci_opt = pir.readColumnIndex(&chunk) catch |err| blk: {
+            var ci_holder = pir.readColumnIndex(&chunk) catch |err| blk: {
                 try stderr.print("Error reading column index for rg={d} col={d}: {}\n", .{ rg_idx, col_idx, err });
                 damaged = true;
                 break :blk null;
             };
+            defer if (ci_holder) |*ci| ci.deinit(allocator);
             var oi = oi_opt orelse continue;
             defer oi.deinit(allocator);
-            var ci_holder = ci_opt;
-            defer if (ci_holder) |*ci| ci.deinit(allocator);
 
             total_indexed += 1;
             total_pages += oi.page_locations.len;

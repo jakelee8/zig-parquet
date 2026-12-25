@@ -1189,7 +1189,7 @@ test "decimal files read as Arrow decimal128" {
     // parquet-testing files holding 1.00, 2.00, ... in INT32, INT64, FIXED_LEN_BYTE_ARRAY
     // and BYTE_ARRAY decimals.
     const files = [_][]const u8{ "int32_decimal.parquet", "int64_decimal.parquet", "fixed_length_decimal.parquet", "fixed_length_decimal_legacy.parquet", "byte_array_decimal.parquet" };
-    var dir = std.Io.Dir.cwd().openDir(io, "../test-files-wild/parquet-testing/data", .{}) catch return error.SkipZigTest;
+    var dir = try std.Io.Dir.cwd().openDir(io, "../test-files-wild/parquet-testing/data", .{});
     defer dir.close(io);
     for (files) |name| {
         const file = try dir.openFile(io, name, .{});

@@ -117,3 +117,79 @@ test "nanosecond times have no converted type" {
         }
     }
 }
+
+test "leaves of list, struct and map columns have the converted type of their logical type" {
+    const Def = parquet.ColumnDef;
+    const decimal: parquet.format.LogicalType = .{ .decimal = .{ .precision = 9, .scale = 2 } };
+    var list = Def.list("list", .int32, true);
+    list.logical_type = decimal;
+    var map = Def.map("map", .int32, .byte_array, true);
+    map.logical_type = decimal;
+    map.map_value_logical_type = .string;
+    var writer = try parquet.writeToBuffer(std.testing.allocator, &.{
+        list,
+        Def.struct_("struct", &.{
+            .{ .name = "amount", .type_ = .int32, .logical_type = decimal },
+            .{ .name = "day", .type_ = .int32, .logical_type = .date },
+        }, true),
+        map,
+    });
+    defer writer.deinit();
+    try writer.writeListColumn(i32, 0, &.{.null_value});
+    for (0..2) |field| try writer.writeStructField(i32, 1, field, &.{null}, &.{true});
+    try writer.writeMapColumn(i32, []const u8, 2, &.{.null_value});
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+
+    const Converted = parquet.format.ConvertedType;
+    const wants = [_]struct { name: []const u8, converted: i32, precision: ?i32, scale: ?i32 }{
+        .{ .name = "element", .converted = Converted.DECIMAL, .precision = 9, .scale = 2 },
+        .{ .name = "amount", .converted = Converted.DECIMAL, .precision = 9, .scale = 2 },
+        .{ .name = "day", .converted = Converted.DATE, .precision = null, .scale = null },
+        .{ .name = "key", .converted = Converted.DECIMAL, .precision = 9, .scale = 2 },
+        .{ .name = "value", .converted = Converted.UTF8, .precision = null, .scale = null },
+    };
+    var leaf: usize = 0;
+    for (file.reader.getSchema()[1..]) |element| {
+        if (element.num_children != null) continue;
+        const want = wants[leaf];
+        leaf += 1;
+        try std.testing.expectEqualStrings(want.name, element.name);
+        try std.testing.expectEqual(want.converted, element.converted_type);
+        try std.testing.expectEqual(want.precision, element.precision);
+        try std.testing.expectEqual(want.scale, element.scale);
+    }
+    try std.testing.expectEqual(wants.len, leaf);
+}
+
+test "a DynamicWriter gives a flat column the converted type of its logical type" {
+    const Converted = parquet.format.ConvertedType;
+    const TypeInfo = parquet.TypeInfo;
+    const cases = [_]struct { info: TypeInfo, converted: ?i32, precision: ?i32 = null, scale: ?i32 = null }{
+        .{ .info = .string, .converted = Converted.UTF8 },
+        .{ .info = .date, .converted = Converted.DATE },
+        .{ .info = .timestamp_micros, .converted = Converted.TIMESTAMP_MICROS },
+        .{ .info = .timestamp_nanos, .converted = null },
+        .{ .info = .int8, .converted = Converted.INT_8 },
+        .{ .info = .uint64, .converted = Converted.UINT_64 },
+        .{ .info = .interval, .converted = Converted.INTERVAL },
+        .{ .info = .uuid, .converted = null },
+        .{ .info = TypeInfo.forDecimal(9, 2), .converted = Converted.DECIMAL, .precision = 9, .scale = 2 },
+    };
+    var writer = try parquet.createBufferDynamic(std.testing.allocator);
+    defer writer.deinit();
+    var name: [2]u8 = "c0".*;
+    for (cases, 0..) |case, i| {
+        name[1] = '0' + @as(u8, @intCast(i));
+        try writer.addColumn(&name, case.info, .{});
+    }
+    try writer.begin();
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+    for (file.reader.getSchema()[1..], cases) |element, case| {
+        errdefer std.debug.print("column {s}\n", .{element.name});
+        try std.testing.expectEqual(case.converted, element.converted_type);
+        try std.testing.expectEqual(case.precision, element.precision);
+        try std.testing.expectEqual(case.scale, element.scale);
+    }
+}

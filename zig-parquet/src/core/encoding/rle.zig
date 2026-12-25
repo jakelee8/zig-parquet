@@ -100,17 +100,9 @@ pub fn decodeDefLevels(allocator: std.mem.Allocator, data: []const u8, bit_width
     return result;
 }
 
-/// Decode pure bit-packed levels (without RLE hybrid wrapper)
-/// This is used for old Parquet files that use BIT_PACKED encoding for definition/repetition levels
-/// Unlike RLE hybrid, this format has no length prefix and no indicator bytes - just raw bit-packed values
-pub fn decodeBitPackedLevels(allocator: std.mem.Allocator, data: []const u8, bit_width: u5, num_values: usize) ![]u32 {
-    const result = try allocator.alloc(u32, num_values);
-    errdefer allocator.free(result);
-    try decodeBitPacked(data, bit_width, result);
-    return result;
-}
-
 /// Decode pure bit-packed levels into `result` (`u32` or `u8` elements), filling all of it.
+/// Old files hold their levels in this BIT_PACKED encoding. Unlike the RLE hybrid, it has no
+/// length prefix and no indicator bytes.
 pub fn decodeBitPackedLevelsInto(data: []const u8, bit_width: u5, result: anytype) !void {
     if (bit_width > @bitSizeOf(@typeInfo(@TypeOf(result)).pointer.child)) return error.InvalidBitWidth;
     try decodeBitPacked(data, bit_width, result);

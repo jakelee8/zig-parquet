@@ -2,8 +2,6 @@
 //!
 //! Enables reading from buffers (WASM, testing) or files with the same API.
 
-const std = @import("std");
-
 /// Vtable-based interface for random-access reading from any data source.
 ///
 /// This enables the same reader code to work with in-memory buffers (for WASM/testing)

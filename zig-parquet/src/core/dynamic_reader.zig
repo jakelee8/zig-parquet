@@ -618,7 +618,7 @@ pub const DynamicReader = struct {
         const leaf = if (src.filter) |filter|
             try self.decodeFilteredLeaf(chunk, meta, info, options, filter, &filter.offset_indexes[leaf_idx].?)
         else blk: {
-            const page_data = try self.readColumnChunkData(chunk);
+            const page_data = try parquet_reader.readColumnChunkData(self.allocator, self.getSource(), chunk);
             defer self.allocator.free(page_data);
             break :blk try leaf_decoder.decodeLeaf(self.allocator, page_data, meta, info, options);
         };
@@ -814,14 +814,6 @@ pub const DynamicReader = struct {
         defer self.allocator.free(values);
         if (values.len != num_rows) return error.InvalidRowCount;
         for (values, 0..) |v, r| out[r * stride] = v;
-    }
-
-    /// Read raw page data for a column chunk
-    fn readColumnChunkData(self: *Self, chunk: *const format.ColumnChunk) ![]u8 {
-        return parquet_reader.readColumnChunkData(self.allocator, self.getSource(), chunk) catch |e| switch (e) {
-            error.InvalidArgument, error.OutOfMemory => |kept| kept,
-            else => error.InputOutput,
-        };
     }
 };
 

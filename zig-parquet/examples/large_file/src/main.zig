@@ -3,7 +3,7 @@
 //! Generates a large Parquet file with diverse data types, then validates
 //! it can be read back using DynamicReader.
 //!
-//! Run with: zig build run-large_file_roundtrip
+//! Run with: zig build run
 //!
 //! This is useful for stress testing and validating the library handles
 //! multi-page, multi-row-group files correctly.

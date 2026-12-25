@@ -146,13 +146,9 @@ test "page index: writer emits + reader consumes round-trip" {
         try writer.setInt64(1, @as(i64, @intCast(i)) * 10);
         try writer.addRow();
     }
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-
-    // Read it back.
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+    const reader = &file.reader;
 
     try std.testing.expectEqual(@as(i64, N), reader.metadata.num_rows);
     const rg = &reader.metadata.row_groups[0];
@@ -215,12 +211,9 @@ test "page index: multi-page write captures distinct per-page min/max" {
         try writer.setInt32(0, @intCast(i));
         try writer.addRow();
     }
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(allocator, bytes, .{});
-    defer reader.deinit();
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+    const reader = &file.reader;
     const rg = &reader.metadata.row_groups[0];
 
     var pir = @import("../core/page_index_reader.zig").PageIndexReader.init(allocator, reader.getSource());

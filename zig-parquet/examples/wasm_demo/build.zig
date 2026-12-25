@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    
+
     // We add an executable instead of just a module, since WASM demo compiles to a wasm binary.
     const exe = b.addExecutable(.{
         .name = "wasm-demo",
@@ -23,11 +23,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    
+
     exe.root_module.addImport("parquet", parquet_dep.module("parquet"));
 
-    const install_wasm = b.addInstallArtifact(exe, .{});
-
-    const wasm_step = b.step("wasm-demo", "Build WASM demo executable");
-    wasm_step.dependOn(&install_wasm.step);
+    b.installArtifact(exe);
 }

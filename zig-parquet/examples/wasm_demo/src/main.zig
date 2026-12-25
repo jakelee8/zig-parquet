@@ -10,7 +10,6 @@ const parquet = @import("parquet");
 const Optional = parquet.Optional;
 const ColumnDef = parquet.ColumnDef;
 
-
 fn testLowLevelWriter(allocator: std.mem.Allocator) ![]u8 {
     const columns = [_]ColumnDef{
         .{ .name = "bool_col", .type_ = .boolean, .optional = true },
@@ -570,7 +569,7 @@ pub fn main() !void {
     std.debug.print("zig-parquet WASM — full API surface test\n", .{});
     std.debug.print("=========================================\n\n", .{});
 
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

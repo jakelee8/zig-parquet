@@ -23,8 +23,6 @@ const shared_handles = @import("../shared/handles.zig");
 const Value = @import("../../core/value.zig").Value;
 
 const castHandle = shared_handles.castHandle;
-const DynamicWriter = shared_handles.DynamicWriter;
-const toUsize = row_write.toUsize;
 const RowWriterHandle = handles.RowWriterHandle;
 
 const ZP_OK = err.ZP_OK;
@@ -173,7 +171,7 @@ pub export fn zp_row_writer_set_null(
     col_index: c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return setColumn(handle, "setNull", col_index, .{});
+    return row_write.columnOp(handle, "setNull", col_index, .{});
 }
 
 pub export fn zp_row_writer_set_bool(
@@ -182,7 +180,7 @@ pub export fn zp_row_writer_set_bool(
     value: c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return setColumn(handle, "setBool", col_index, .{value != 0});
+    return row_write.columnOp(handle, "setBool", col_index, .{value != 0});
 }
 
 pub export fn zp_row_writer_set_int32(
@@ -191,7 +189,7 @@ pub export fn zp_row_writer_set_int32(
     value: i32,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return setColumn(handle, "setInt32", col_index, .{value});
+    return row_write.columnOp(handle, "setInt32", col_index, .{value});
 }
 
 pub export fn zp_row_writer_set_int64(
@@ -200,7 +198,7 @@ pub export fn zp_row_writer_set_int64(
     value: i64,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return setColumn(handle, "setInt64", col_index, .{value});
+    return row_write.columnOp(handle, "setInt64", col_index, .{value});
 }
 
 pub export fn zp_row_writer_set_float(
@@ -209,7 +207,7 @@ pub export fn zp_row_writer_set_float(
     value: f32,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return setColumn(handle, "setFloat", col_index, .{value});
+    return row_write.columnOp(handle, "setFloat", col_index, .{value});
 }
 
 pub export fn zp_row_writer_set_double(
@@ -218,7 +216,7 @@ pub export fn zp_row_writer_set_double(
     value: f64,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return setColumn(handle, "setDouble", col_index, .{value});
+    return row_write.columnOp(handle, "setDouble", col_index, .{value});
 }
 
 pub export fn zp_row_writer_set_bytes(
@@ -228,10 +226,7 @@ pub export fn zp_row_writer_set_bytes(
     len: usize,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const col = toUsize(col_index) orelse return handle.err_ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, "invalid column index");
-    const ptr = data orelse return handle.err_ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, "null data pointer");
-    handle.writer.setBytes(col, ptr[0..len]) catch |e| return handle.err_ctx.failIn("setBytes", e);
-    return ZP_OK;
+    return row_write.columnBytes(handle, "setBytes", col_index, data, len);
 }
 
 // ============================================================================
@@ -379,8 +374,7 @@ pub export fn zp_row_writer_append_bytes(
     len: usize,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const ptr = data orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "appendNestedBytes", col_index, .{ptr[0..len]});
+    return row_write.columnBytes(handle, "appendNestedBytes", col_index, data, len);
 }
 
 pub export fn zp_row_writer_begin_struct(
@@ -397,8 +391,7 @@ pub export fn zp_row_writer_set_field_null(
     field_index: c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, @as(Value, .null_val) });
+    return row_write.setField(handle, col_index, field_index, .null_val);
 }
 
 pub export fn zp_row_writer_set_field_int32(
@@ -408,8 +401,7 @@ pub export fn zp_row_writer_set_field_int32(
     value: i32,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .int32_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .int32_val = value });
 }
 
 pub export fn zp_row_writer_set_field_int64(
@@ -419,8 +411,7 @@ pub export fn zp_row_writer_set_field_int64(
     value: i64,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .int64_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .int64_val = value });
 }
 
 pub export fn zp_row_writer_set_field_float(
@@ -430,8 +421,7 @@ pub export fn zp_row_writer_set_field_float(
     value: f32,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .float_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .float_val = value });
 }
 
 pub export fn zp_row_writer_set_field_double(
@@ -441,8 +431,7 @@ pub export fn zp_row_writer_set_field_double(
     value: f64,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .double_val = value } });
+    return row_write.setField(handle, col_index, field_index, .{ .double_val = value });
 }
 
 pub export fn zp_row_writer_set_field_bool(
@@ -452,8 +441,7 @@ pub export fn zp_row_writer_set_field_bool(
     value: c_int,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructField", col_index, .{ fi, Value{ .bool_val = value != 0 } });
+    return row_write.setField(handle, col_index, field_index, .{ .bool_val = value != 0 });
 }
 
 pub export fn zp_row_writer_set_field_bytes(
@@ -464,9 +452,7 @@ pub export fn zp_row_writer_set_field_bytes(
     len: usize,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const fi = toUsize(field_index) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    const ptr = data orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    return row_write.columnOp(handle, "setStructFieldBytes", col_index, .{ fi, ptr[0..len] });
+    return row_write.setFieldBytes(handle, col_index, field_index, data, len);
 }
 
 pub export fn zp_row_writer_end_struct(
@@ -517,8 +503,7 @@ pub export fn zp_row_writer_add_row(
     handle_ptr: ?*anyopaque,
 ) callconv(.c) c_int {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return err.ZP_ERROR_INVALID_ARGUMENT;
-    handle.addRow() catch |e| return handle.err_ctx.failIn("addRow", e);
-    return ZP_OK;
+    return row_write.addRow(handle);
 }
 
 pub export fn zp_row_writer_flush(
@@ -565,17 +550,4 @@ pub export fn zp_row_writer_error_message(handle_ptr: ?*anyopaque) callconv(.c) 
 pub export fn zp_row_writer_free(handle_ptr: ?*anyopaque) callconv(.c) void {
     const handle = castHandle(RowWriterHandle, handle_ptr) orelse return;
     handle.deinit();
-}
-
-// ============================================================================
-// Internal helpers
-// ============================================================================
-
-/// `row_write.columnOp` for the setters of the current row, which record a message on the
-/// handle in the C ABI.
-fn setColumn(handle: *RowWriterHandle, comptime method: []const u8, col_index: c_int, args: anytype) c_int {
-    const col = toUsize(col_index) orelse return handle.err_ctx.fail(err.ZP_ERROR_INVALID_ARGUMENT, "invalid column index");
-    @call(.auto, @field(DynamicWriter, method), .{ &handle.writer, col } ++ args) catch |e|
-        return handle.err_ctx.failIn(method, e);
-    return ZP_OK;
 }
