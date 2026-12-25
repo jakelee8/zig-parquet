@@ -95,8 +95,8 @@ validated by `test_interop.py` to confirm cross-implementation compatibility.
 and in `../test-files-wild` that have a list, map or struct column (first 2,000 rows of each
 row group), as canonical text. zig-parquet's test "Arrow arrays match PyArrow on the test files
 with nested columns" (`zig-parquet/src/core/arrow_batch/compare_test.zig`) compares `readColumns`
-with it. `generate.py` writes it after the test files; `nested_reference.py` describes the
-format.
+and batches with it. `generate.py` writes it after the test files; `nested_reference.py`
+describes the format and which files it leaves out.
 
 ## Manifest
 

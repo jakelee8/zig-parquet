@@ -6,8 +6,8 @@ its own (from test-files-arrow, with uv):
     uv run python -I nested_reference.py nested_reference.json
 
 For every .parquet file under ../test-files-arrow and ../test-files-wild with at least one
-list, map, struct or decimal top-level column and at most MAX_ROWS rows, writes the first
-ROWS_PER_GROUP rows of each row group as
+list, map, struct or decimal top-level column, at most MAX_ROWS rows and no column chunk above
+MAX_CHUNK_BYTES, writes the first ROWS_PER_GROUP rows of each row group as
     {"<root>/<path>": {"<row group>:<top-level column index>": "<canonical text>", ...}, ...}
 Files PyArrow cannot read are recorded as {"error": "<message>"}.
 
@@ -37,6 +37,9 @@ ROOTS = ["../test-files-arrow", "../test-files-wild"]
 # Exact unscaled values for decimal256 (up to 76 digits).
 decimal.getcontext().prec = 100
 MAX_ROWS = 200_000
+# Uncompressed. large_string_map.brotli.parquet has 3 KB and a chunk of more than 2 GiB, for which
+# PyArrow takes more than 4 GiB and then fails.
+MAX_CHUNK_BYTES = 256 << 20
 # Rows compared per row group and column (the first ones).
 ROWS_PER_GROUP = 2_000
 
@@ -88,7 +91,11 @@ def leaf(v, t):
 
 def file_reference(path):
     pf = pq.ParquetFile(path)
-    if pf.metadata.num_rows > MAX_ROWS:
+    md = pf.metadata
+    if md.num_rows > MAX_ROWS:
+        return None
+    chunks = (md.row_group(g).column(c) for g in range(md.num_row_groups) for c in range(md.num_columns))
+    if any(chunk.total_uncompressed_size > MAX_CHUNK_BYTES for chunk in chunks):
         return None
     fields = list(pf.schema_arrow)
     if not any(is_nested(f.type) or is_decimal(f.type) for f in fields):

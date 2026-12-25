@@ -354,7 +354,7 @@ async function main() {
   zp.zp_reader_stream_close(stream);
   zp.zp_free(arrayPtr, 64);
   zp.zp_free(schemaPtr, 48);
-  zp.zp_free(optionsPtr, 32);
+  zp.zp_free(optionsPtr, 40);
   zp.zp_free(colsPtr, 4);
 
   const countPtr = zp.zp_alloc(8);
