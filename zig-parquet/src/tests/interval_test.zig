@@ -80,3 +80,53 @@ test "INTERVAL statistics are not written" {
     try std.testing.expectEqual(null, stats.?.getMinBytes());
     try std.testing.expectEqual(null, stats.?.getMaxBytes());
 }
+
+test "INTERVAL leaves of nested columns keep their type, and 12 plain bytes have none" {
+    const SchemaNode = parquet.SchemaNode;
+    const interval: SchemaNode = .interval();
+    const optional: SchemaNode = .{ .optional = &interval };
+    const list: SchemaNode = .{ .list = &optional };
+    const plain: SchemaNode = .fixedBinary(12);
+    const map: SchemaNode = .{ .map = .{ .key = &interval, .value = &optional } };
+    const node: SchemaNode = .{ .struct_ = .{ .fields = &.{
+        .{ .name = "list", .node = &list },
+        .{ .name = "map", .node = &map },
+        .{ .name = "plain", .node = &plain },
+    } } };
+
+    var writer = try parquet.createBufferDynamic(std.testing.allocator);
+    defer writer.deinit();
+    try writer.addColumnNested("nested", &node, .{});
+    try writer.addColumn("flat_plain", .fixedBytes(12), .{});
+    try writer.begin();
+    const month = Interval.fromMonths(1).toBytes();
+    const second = Interval.fromSeconds(1).toBytes();
+    const value: parquet.Value = .{ .struct_val = &.{
+        .{ .name = "list", .value = .{ .list_val = &.{ .{ .fixed_bytes_val = &month }, .null_val } } },
+        .{ .name = "map", .value = .{ .map_val = &.{.{ .key = .{ .fixed_bytes_val = &second }, .value = .{ .fixed_bytes_val = &month } }} } },
+        .{ .name = "plain", .value = .{ .fixed_bytes_val = &second } },
+    } };
+    try writer.setValue(0, value);
+    try writer.setBytes(1, &month);
+    try writer.addRow();
+    var written = try helpers.closeAndOpen(&writer);
+    defer written.deinit();
+    const reader = &written.reader;
+
+    const INTERVAL = format.ConvertedType.INTERVAL;
+    for ([_]?i32{ INTERVAL, INTERVAL, INTERVAL, null, null }, 0..) |converted, leaf| {
+        errdefer std.debug.print("leaf {d}\n", .{leaf});
+        try std.testing.expectEqual(converted, reader.getLeafSchemaElement(leaf).?.converted_type);
+        // INTERVAL has no sort order, so it has no min.
+        try std.testing.expectEqual(converted == null, reader.getColumnStatistics(leaf, 0).?.getMinBytes() != null);
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const read = try SchemaNode.buildFromElements(arena.allocator(), reader.getSchema(), 1);
+    try std.testing.expectEqualDeep(&node, read.node);
+
+    const rows = try reader.readAllRows(0);
+    defer helpers.freeRows(std.testing.allocator, rows);
+    try helpers.expectValueEqual(value, rows[0].getColumn(0).?);
+}

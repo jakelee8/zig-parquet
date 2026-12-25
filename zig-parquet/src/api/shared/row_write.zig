@@ -239,6 +239,7 @@ fn leafNode(handle: *RowWriterHandle, info: TypeInfo) ?*const anyopaque {
             .fixed_len_byte_array = .{
                 .len = safe.castTo(u32, info.type_length orelse 0) catch unreachable, // type_length is at most 16
                 .logical = info.logical,
+                .converted_type = info.converted_type,
             },
         },
         .nested => return refuseNode(handle, unknown_type_msg),

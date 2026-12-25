@@ -8,7 +8,7 @@ const arrow = @import("../arrow.zig");
 const types = @import("../types.zig");
 const leaf_decoder = @import("../leaf_decoder.zig");
 const schema_tree = @import("../schema_tree.zig");
-const annotationOf = @import("annotation.zig").annotationOf;
+const annotationOf = @import("../annotation.zig").annotationOf;
 
 const Allocator = std.mem.Allocator;
 const ArrowArray = arrow.ArrowArray;

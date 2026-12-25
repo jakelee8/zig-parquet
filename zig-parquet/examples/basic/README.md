@@ -13,7 +13,7 @@ cd examples/basic
 # 1. Basic read and write of a struct
 zig build run-01_read_write
 
-# 2. Schema-less reading (useful for tools like pq cat)
+# 2. Schema-less reading (useful for tools like pqi cat)
 zig build run-02_dynamic_read
 
 # 3. Writing and reading nested structs and lists

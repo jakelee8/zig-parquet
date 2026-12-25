@@ -762,10 +762,10 @@ pub const Writer = struct {
                 }
             },
             inline .boolean, .int32, .int64, .float, .double, .byte_array => |p, kind| {
-                idx = try putElement(schema, idx, makePrimitiveElement(name, @field(format.PhysicalType, @tagName(kind)), null, rep_type, p.logical));
+                idx = try putElement(schema, idx, makePrimitiveElement(name, @field(format.PhysicalType, @tagName(kind)), null, rep_type, p.logical, null));
             },
             .fixed_len_byte_array => |f| {
-                idx = try putElement(schema, idx, makePrimitiveElement(name, .fixed_len_byte_array, try safe.castTo(i32, f.len), rep_type, f.logical));
+                idx = try putElement(schema, idx, makePrimitiveElement(name, .fixed_len_byte_array, try safe.castTo(i32, f.len), rep_type, f.logical, f.converted_type));
             },
         }
 
@@ -779,13 +779,15 @@ pub const Writer = struct {
         return idx + 1;
     }
 
-    /// The schema element of a leaf, with the converted type of its logical type.
+    /// The schema element of a leaf. Its converted type is that of its logical type, and
+    /// `converted_type` for a leaf without one.
     pub fn makePrimitiveElement(
         name: []const u8,
         type_: format.PhysicalType,
         type_length: ?i32,
         rep_type: format.RepetitionType,
         logical_type: ?schema_mod.LogicalType,
+        converted_type: ?i32,
     ) format.SchemaElement {
         // Extract scale/precision for decimal types
         var scale: ?i32 = null;
@@ -802,7 +804,7 @@ pub const Writer = struct {
             .type_length = type_length,
             .repetition_type = rep_type,
             .name = name,
-            .converted_type = if (logical_type) |lt| convertedTypeOf(lt) else null,
+            .converted_type = if (logical_type) |lt| convertedTypeOf(lt) else converted_type,
             .scale = scale,
             .precision = precision,
             .logical_type = logical_type,
@@ -854,7 +856,7 @@ pub const Writer = struct {
                 idx += 1;
 
                 // Level 3: Element (OPTIONAL or REQUIRED)
-                schema[idx] = makePrimitiveElement("element", col.type_, col.type_length, repetition(col.element_optional), col.logical_type);
+                schema[idx] = makePrimitiveElement("element", col.type_, col.type_length, repetition(col.element_optional), col.logical_type, col.converted_type);
                 idx += 1;
             },
             .struct_ => |fields| {
@@ -870,7 +872,7 @@ pub const Writer = struct {
 
                 // Child field elements
                 for (fields) |field| {
-                    schema[idx] = makePrimitiveElement(field.name, field.type_, null, repetition(field.optional), field.logical_type);
+                    schema[idx] = makePrimitiveElement(field.name, field.type_, null, repetition(field.optional), field.logical_type, null);
                     idx += 1;
                 }
             },
@@ -890,17 +892,15 @@ pub const Writer = struct {
                 idx += 1;
 
                 // Level 3: key, always REQUIRED. A map ColumnDef's type is its key's.
-                schema[idx] = makePrimitiveElement("key", col.type_, col.type_length, .required, col.logical_type);
+                schema[idx] = makePrimitiveElement("key", col.type_, col.type_length, .required, col.logical_type, col.converted_type);
                 idx += 1;
 
                 // Level 4: value (OPTIONAL or REQUIRED)
-                schema[idx] = makePrimitiveElement("value", value_type, null, repetition(col.map_value_optional), col.map_value_logical_type);
+                schema[idx] = makePrimitiveElement("value", value_type, null, repetition(col.map_value_optional), col.map_value_logical_type, null);
                 idx += 1;
             },
             .flat => {
-                schema[idx] = makePrimitiveElement(col.name, col.type_, col.type_length, repetition(col.optional), col.logical_type);
-                // An explicit converted type stands before that of the logical type.
-                if (col.converted_type) |ct| schema[idx].converted_type = ct;
+                schema[idx] = makePrimitiveElement(col.name, col.type_, col.type_length, repetition(col.optional), col.logical_type, col.converted_type);
                 idx += 1;
             },
         };

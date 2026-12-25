@@ -1,7 +1,7 @@
 //! What the annotation of a Parquet schema element says, whether it is a logical type or a
 //! converted type.
 
-const format = @import("../format.zig");
+const format = @import("format.zig");
 
 /// The logical type that says what a converted type says, or null for one that has none.
 pub fn logicalOfConverted(converted: i32) ?format.LogicalType {

@@ -42,7 +42,7 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the pqi CLI");
     run_step.dependOn(&run_cmd.step);
 
-    // Integration tests (require pq binary to be built first)
+    // Integration tests (require pqi binary to be built first)
     const integration_test_mod = b.addModule("test_integration", .{
         .root_source_file = b.path("src/test_integration.zig"),
         .target = target,

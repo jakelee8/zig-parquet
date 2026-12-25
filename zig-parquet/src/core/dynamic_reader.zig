@@ -5,7 +5,7 @@
 //!
 //! This is inspired by parquet-go's Row/Value API and enables:
 //! - Reading files without knowing the schema at compile time
-//! - Generic validation tools (like `pq validate`)
+//! - Generic validation tools (like `pqi validate`)
 //! - Schema evolution and migration utilities
 //!
 //! ## Example
@@ -213,7 +213,6 @@ pub const DynamicReader = struct {
         current_rows: ?[]Row,
         cursor: usize,
         current_rg: usize,
-        num_rgs: usize,
         col_indices: ?[]const usize,
 
         /// Advance to the next row. Returns a pointer to the current row,
@@ -231,7 +230,7 @@ pub const DynamicReader = struct {
                     self.freeCurrentRows();
                 }
 
-                if (self.current_rg >= self.num_rgs) return null;
+                if (self.current_rg >= self.reader.metadata.row_groups.len) return null;
 
                 const rows = try self.reader.readRowsInternal(self.current_rg, self.col_indices, null);
                 self.current_rg += 1;
@@ -267,7 +266,6 @@ pub const DynamicReader = struct {
             .current_rows = null,
             .cursor = 0,
             .current_rg = 0,
-            .num_rgs = self.metadata.row_groups.len,
             .col_indices = null,
         };
     }

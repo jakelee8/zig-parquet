@@ -193,3 +193,29 @@ test "a DynamicWriter gives a flat column the converted type of its logical type
         try std.testing.expectEqual(case.scale, element.scale);
     }
 }
+
+test "the typed Writer writes the converted type of a column, a list element and a map key" {
+    const Converted = parquet.format.ConvertedType;
+    const text: parquet.ColumnDef = .{ .name = "x", .type_ = .byte_array, .converted_type = Converted.UTF8 };
+    var json = text;
+    json.logical_type = .json; // stands before the converted type
+    var list = text;
+    list.is_list = true;
+    var map = text;
+    map.is_map = true;
+    map.map_value_type = .int32;
+    for ([_]parquet.ColumnDef{ text, json, list, map }, [_]i32{ Converted.UTF8, Converted.JSON, Converted.UTF8, Converted.UTF8 }) |def, converted| {
+        var writer = try parquet.writeToBuffer(std.testing.allocator, &.{def});
+        defer writer.deinit();
+        if (def.is_list) {
+            try writer.writeListColumn([]const u8, 0, &.{});
+        } else if (def.is_map) {
+            try writer.writeMapColumn([]const u8, i32, 0, &.{});
+        } else {
+            try writer.writeColumn([]const u8, 0, &.{});
+        }
+        var written = try helpers.closeAndOpen(&writer);
+        defer written.deinit();
+        try std.testing.expectEqual(converted, written.reader.getLeafSchemaElement(0).?.converted_type);
+    }
+}

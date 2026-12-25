@@ -9,6 +9,7 @@
 const std = @import("std");
 const safe = @import("safe.zig");
 const format = @import("format.zig");
+const annotationOf = @import("annotation.zig").annotationOf;
 
 /// Import logical types from format module
 pub const LogicalType = format.LogicalType;
@@ -86,6 +87,9 @@ pub const SchemaNode = union(enum) {
     pub const FixedLenType = struct {
         len: u32,
         logical: ?LogicalType = null,
+        /// A converted type that no logical type says, which is INTERVAL. `logical` stands
+        /// before it.
+        converted_type: ?i32 = null,
     };
 
     /// Map type with key and value schema nodes
@@ -284,6 +288,11 @@ pub const SchemaNode = union(enum) {
         return .{ .fixed_len_byte_array = .{ .len = 2, .logical = .float16 } };
     }
 
+    /// Create an INTERVAL column (12-byte array of months, days and milliseconds)
+    pub fn interval() SchemaNode {
+        return .{ .fixed_len_byte_array = .{ .len = 12, .converted_type = format.ConvertedType.INTERVAL } };
+    }
+
     /// Create a FIXED_LEN_BYTE_ARRAY column with the given length
     pub fn fixedBinary(len: u32) SchemaNode {
         return .{ .fixed_len_byte_array = .{ .len = len } };
@@ -396,7 +405,7 @@ pub const SchemaNode = union(enum) {
     }
 
     fn physicalToSchemaNode(elem: format.SchemaElement) BuildError!SchemaNode {
-        const logical = elem.logical_type;
+        const logical = annotationOf(elem);
         const pt = elem.type_ orelse return .{ .byte_array = .{ .logical = logical } };
         return switch (pt) {
             .boolean => .{ .boolean = .{ .logical = logical } },
@@ -409,6 +418,7 @@ pub const SchemaNode = union(enum) {
             .fixed_len_byte_array => .{ .fixed_len_byte_array = .{
                 .len = if (elem.type_length) |tl| safe.castTo(u32, tl) catch return error.InvalidSchema else return error.InvalidSchema,
                 .logical = logical,
+                .converted_type = if (logical == null) elem.converted_type else null,
             } },
         };
     }
@@ -773,6 +783,20 @@ test "buildFromElements: MAP with key only falls back to list" {
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expectEqual(@as(usize, 1), result.node.countLeafColumns());
+}
+
+test "buildFromElements: a converted type gives the logical type that says the same" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const Converted = format.ConvertedType;
+    for ([_]struct { format.SchemaElement, SchemaNode }{
+        .{ .{ .name = "x", .type_ = .byte_array, .converted_type = Converted.UTF8 }, .string() },
+        .{ .{ .name = "x", .type_ = .int64, .converted_type = Converted.DECIMAL, .precision = 12, .scale = 2 }, .decimal(12, 2) },
+        .{ .{ .name = "x", .type_ = .fixed_len_byte_array, .type_length = 12, .converted_type = Converted.INTERVAL }, .interval() },
+    }) |case| {
+        const result = try SchemaNode.buildFromElements(arena.allocator(), &.{case[0]}, 0);
+        try std.testing.expectEqualDeep(case[1], result.node.*);
+    }
 }
 
 test "buildFromElements: negative type_length rejected" {
