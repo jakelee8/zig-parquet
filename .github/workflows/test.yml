@@ -45,6 +45,13 @@ jobs:
         working-directory: zig-parquet
         run: zig build test
 
+      - name: Link the static library with the host's C compiler
+        working-directory: zig-parquet
+        run: |
+          zig build -Doptimize=ReleaseSafe
+          cc -Isrc/api/c src/tests/c_link.c zig-out/lib/libparquet.a -o zig-out/c_link
+          zig-out/c_link
+
       - name: WASM smoke test
         working-directory: zig-parquet
         run: zig build wasm-smoke

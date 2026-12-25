@@ -17,22 +17,27 @@ pub fn build(b: *std.Build) void {
 
     const deps = resolveDeps(b, codecs);
 
-    // Create a module for the library
+    // The module that Zig projects import
     const parquet_mod = b.addModule("parquet", .{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
     });
     parquet_mod.addImport("build_options", build_options.createModule());
+    configureCodecs(parquet_mod, deps, b);
 
-    // Library artifact
-    const lib = b.addLibrary(.{
-        .name = "parquet",
-        .root_module = parquet_mod,
+    // Static library with the C ABI. Any linker takes it: gcc and clang link executables as PIE,
+    // which needs position-independent code, and have no copy of Zig's compiler runtime.
+    const lib_mod = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .pic = true,
     });
-
-    configureCodecs(lib.root_module, deps, b);
-
+    lib_mod.addImport("build_options", build_options.createModule());
+    configureCodecs(lib_mod, deps, b);
+    const lib = b.addLibrary(.{ .name = "parquet", .root_module = lib_mod });
+    lib.bundle_compiler_rt = true;
     b.installArtifact(lib);
 
     // C API shared library (opt-in)
