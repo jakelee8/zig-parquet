@@ -1,7 +1,6 @@
 //! Size command - file size breakdown with percentages
 
 const std = @import("std");
-const parquet = @import("parquet");
 const helpers = @import("../helpers.zig");
 
 pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !void {

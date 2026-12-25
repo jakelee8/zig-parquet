@@ -82,6 +82,29 @@ test "dictionary cardinality fallback" {
     try helpers.expectColumns(&reader, .{&ids});
 }
 
+test "a flat and a list column give up their dictionary at the same number of values" {
+    // 1024 distinct values are the fewest that the threshold judges.
+    for ([_]usize{ 1023, 1024 }) |count| {
+        var writer = try parquet.createBufferDynamic(std.testing.allocator);
+        defer writer.deinit();
+        writer.setDictionaryCardinalityThreshold(0.5);
+        try writer.addColumn("flat", parquet.TypeInfo.int32, .{ .use_dictionary = true });
+        const list = try writer.allocSchemaNode(.{ .list = try writer.allocSchemaNode(.{ .int32 = .{} }) });
+        try writer.addColumnNested("list", list, .{ .use_dictionary = true });
+        try writer.begin();
+        for (0..count) |i| {
+            try writer.setInt32(0, @intCast(i));
+            try writer.setValue(1, .{ .list_val = &.{.{ .int32_val = @intCast(i) }} });
+            try writer.addRow();
+        }
+        var file = try helpers.closeAndOpen(&writer);
+        defer file.deinit();
+        for (file.reader.metadata.row_groups[0].columns) |chunk| {
+            try std.testing.expectEqual(count < 1024, chunk.meta_data.?.dictionary_page_offset != null);
+        }
+    }
+}
+
 fn expectSortingColumns(expected: []const format.SortingColumn, row_group: format.RowGroup) !void {
     const actual = row_group.sorting_columns orelse return error.TestExpectedSortingColumns;
     try std.testing.expectEqualSlices(format.SortingColumn, expected, actual);

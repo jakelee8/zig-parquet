@@ -22,20 +22,13 @@ pub const max_ratio = 1032;
 // Gzip format uses windowBits = 15 + 16 = 31
 const GZIP_WINDOW_BITS: c_int = 15 + 16;
 
-/// Compress data using gzip format
-pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
-    // Estimate output size (deflateBound is for zlib format, gzip adds ~18 bytes header/footer)
-    const bound = c.deflateBound(null, safe.castTo(c_ulong, data.len) catch return error.InvalidSize) + 32;
-
-    const dst = allocator.alloc(u8, bound) catch return error.OutOfMemory;
-    errdefer allocator.free(dst);
-
-    // Initialize zlib stream for gzip compression
-    var stream: c.z_stream = .{
-        .next_in = @constCast(data.ptr),
-        .avail_in = safe.castTo(c_uint, data.len) catch return error.InvalidSize,
-        .next_out = dst.ptr,
-        .avail_out = safe.castTo(c_uint, dst.len) catch return error.InvalidSize,
+/// A zlib stream from `in` to `out`, with zlib's own allocator.
+fn zStream(in: []const u8, avail_in: c_uint, out: [*]u8, avail_out: c_uint) c.z_stream {
+    return .{
+        .next_in = @constCast(in.ptr),
+        .avail_in = avail_in,
+        .next_out = out,
+        .avail_out = avail_out,
         .zalloc = null,
         .zfree = null,
         .@"opaque" = null,
@@ -47,6 +40,22 @@ pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
         .adler = 0,
         .reserved = 0,
     };
+}
+
+/// Compress data using gzip format
+pub fn compress(allocator: std.mem.Allocator, data: []const u8) Error![]u8 {
+    // Estimate output size (deflateBound is for zlib format, gzip adds ~18 bytes header/footer)
+    const bound = c.deflateBound(null, safe.castTo(c_ulong, data.len) catch return error.InvalidSize) + 32;
+
+    const dst = allocator.alloc(u8, bound) catch return error.OutOfMemory;
+    errdefer allocator.free(dst);
+
+    var stream = zStream(
+        data,
+        safe.castTo(c_uint, data.len) catch return error.InvalidSize,
+        dst.ptr,
+        safe.castTo(c_uint, dst.len) catch return error.InvalidSize,
+    );
 
     // deflateInit2 with gzip format (windowBits = 15 + 16)
     var result = c.deflateInit2(
@@ -85,24 +94,12 @@ pub fn decompress(allocator: std.mem.Allocator, compressed: []const u8, uncompre
     const dst = allocator.alloc(u8, uncompressed_size) catch return error.OutOfMemory;
     errdefer allocator.free(dst);
 
-    // Initialize zlib stream for gzip decompression
-    const avail_out = std.math.cast(c_uint, dst.len) orelse return error.DecompressionError;
-    var stream: c.z_stream = .{
-        .next_in = @constCast(compressed.ptr),
-        .avail_in = std.math.cast(c_uint, compressed.len) orelse return error.DecompressionError,
-        .next_out = dst.ptr,
-        .avail_out = avail_out,
-        .zalloc = null,
-        .zfree = null,
-        .@"opaque" = null,
-        .total_in = 0,
-        .total_out = 0,
-        .msg = null,
-        .state = null,
-        .data_type = 0,
-        .adler = 0,
-        .reserved = 0,
-    };
+    var stream = zStream(
+        compressed,
+        safe.castTo(c_uint, compressed.len) catch return error.DecompressionError,
+        dst.ptr,
+        safe.castTo(c_uint, dst.len) catch return error.DecompressionError,
+    );
 
     // inflateInit2 with gzip format (windowBits = 15 + 16)
     var result = c.inflateInit2(&stream, GZIP_WINDOW_BITS);

@@ -9,7 +9,6 @@
 //! reference it.
 
 const std = @import("std");
-const safe = @import("safe.zig");
 const format = @import("format.zig");
 const leaf_decoder = @import("leaf_decoder.zig");
 const row_ranges = @import("row_ranges.zig");

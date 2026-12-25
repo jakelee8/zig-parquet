@@ -104,6 +104,19 @@ pub fn decompress(
     }
 }
 
+/// `decompress` for a page of a file. A codec that is not built is `error.DecompressionError`.
+pub fn decompressPage(
+    allocator: std.mem.Allocator,
+    compressed: []const u8,
+    codec: format.CompressionCodec,
+    uncompressed_size: usize,
+) error{ OutOfMemory, DecompressionError }![]u8 {
+    return decompress(allocator, compressed, codec, uncompressed_size) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.DecompressionError,
+    };
+}
+
 /// Get a human-readable name for a codec
 pub fn codecName(codec: format.CompressionCodec) []const u8 {
     return switch (codec) {

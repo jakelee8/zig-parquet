@@ -364,3 +364,17 @@ test "Row getColumn, columnCount and range" {
     }.callback);
     try std.testing.expectEqual(@as(i32, 1), sum);
 }
+
+test "Value prints null, numbers, text and nested values" {
+    const value: Value = .{ .struct_val = &.{
+        .{ .name = "id", .value = .{ .int32_val = -7 } },
+        .{ .name = "ok", .value = .{ .bool_val = true } },
+        .{ .name = "x", .value = .{ .double_val = 1.5 } },
+        .{ .name = "tags", .value = .{ .list_val = &.{ .{ .bytes_val = "a" }, .null_val } } },
+        .{ .name = "m", .value = .{ .map_val = &.{
+            .{ .key = .{ .bytes_val = "k" }, .value = .{ .int64_val = 1 } },
+            .{ .key = .{ .bytes_val = "l" }, .value = .{ .int64_val = 2 } },
+        } } },
+    } };
+    try std.testing.expectFmt("{id: -7, ok: true, x: 1.5, tags: [\"a\", null], m: {\"k\": 1, \"l\": 2}}", "{f}", .{value});
+}

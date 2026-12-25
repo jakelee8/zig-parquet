@@ -49,8 +49,8 @@ pub fn DictBuilder(comptime K: type) type {
         }
 
         /// Adds the next value, of at most the `num_values` of `init`. Returns false when the
-        /// entries exceed `size_limit` bytes; the dictionary is then incomplete.
-        pub fn add(self: *Self, allocator: std.mem.Allocator, value: K, size_limit: ?usize) ColumnWriteError!bool {
+        /// dictionary exceeds a limit of `limits`; it is then incomplete.
+        pub fn add(self: *Self, allocator: std.mem.Allocator, value: K, limits: ValueEncoding.Dictionary) ColumnWriteError!bool {
             const is_bytes = K == []const u8;
             if (is_bytes and value.len > std.math.maxInt(i32)) return error.ValueTooLarge;
             const entry = try self.index_of.getOrPut(value);
@@ -58,10 +58,10 @@ pub fn DictBuilder(comptime K: type) type {
                 entry.value_ptr.* = try safe.castTo(u32, self.entries.items.len);
                 try self.entries.append(allocator, value);
                 self.bytes += if (is_bytes) 4 + value.len else @sizeOf(K);
-                if (size_limit) |limit| if (self.bytes > limit) return false;
+                if (limits.size_limit) |limit| if (self.bytes > limit) return false;
             }
             self.indices.appendAssumeCapacity(entry.value_ptr.*);
-            return true;
+            return !self.exceedsCardinality(limits.cardinality_threshold);
         }
 
         /// The bits of an index into the entries.
@@ -70,9 +70,10 @@ pub fn DictBuilder(comptime K: type) type {
             return if (n <= 1) 0 else try safe.castTo(u5, std.math.log2_int(usize, n - 1) + 1);
         }
 
-        /// Whether more than the share `threshold` of the first `count` values is distinct.
-        /// Fewer than 1024 values do not tell.
-        pub fn exceedsCardinality(self: *const Self, threshold: ?f32, count: usize) bool {
+        /// Whether more than the share `threshold` of the values added is distinct. Fewer than
+        /// 1024 values do not tell.
+        fn exceedsCardinality(self: *const Self, threshold: ?f32) bool {
+            const count = self.indices.items.len;
             if (threshold == null or count < 1024) return false;
             const ratio = @as(f32, @floatFromInt(self.entries.items.len)) / @as(f32, @floatFromInt(count));
             return ratio > threshold.?;
@@ -495,7 +496,6 @@ test "a compressed chunk counts its entries and its bytes before and after compr
     try std.testing.expect(result.metadata.total_uncompressed_size > result.metadata.total_compressed_size);
 }
 
-
 // =============================================================================
 // Unified Optional Column Writers (Phase 11 style)
 // =============================================================================
@@ -575,8 +575,7 @@ fn writeDictionaryChunk(
 
     for (values) |v| {
         if (v == .null_value) continue;
-        if (!try dict.add(allocator, v.value, limits.size_limit)) return null;
-        if (dict.exceedsCardinality(limits.cardinality_threshold, dict.indices.items.len)) return null;
+        if (!try dict.add(allocator, v.value, limits)) return null;
     }
 
     var pages: ChunkPages = .{
@@ -763,15 +762,6 @@ pub fn writeColumnChunkInt96OptionalWithPathArray(
     var page_result = try page_writer.writeDataPageInt96Optional(allocator, values, is_optional);
     defer page_result.deinit(allocator);
 
-    // Unlike `ChunkPages.write`, a failed allocation here is `error.CompressionError`.
-    const compressed_data = if (codec != .uncompressed) blk: {
-        break :blk compress.compress(allocator, page_result.data, codec) catch |err| switch (err) {
-            error.UnsupportedCompression => return error.UnsupportedCompression,
-            else => return error.CompressionError,
-        };
-    } else page_result.data;
-    defer if (codec != .uncompressed) allocator.free(compressed_data);
-
     var pages: ChunkPages = .{
         .allocator = allocator,
         .output = output,
@@ -779,7 +769,7 @@ pub fn writeColumnChunkInt96OptionalWithPathArray(
         .write_page_checksum = write_page_checksum,
         .start_offset = start_offset,
     };
-    _ = try pages.writeCompressed(compressed_data, page_result.data.len, .{ .data = .{ .num_values = page_result.num_values, .encoding = .plain } });
+    _ = try pages.write(page_result.data, .{ .data = .{ .num_values = page_result.num_values, .encoding = .plain } });
 
     const path = try dupePath(allocator, path_in_schema);
     errdefer freePath(allocator, path);

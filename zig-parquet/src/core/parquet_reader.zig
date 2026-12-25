@@ -449,8 +449,7 @@ pub const DictionarySet = struct {
 
         // Decompress dictionary page if needed
         const dict_data = if (codec != .uncompressed)
-            compress.decompress(self.allocator, dict_page_body, codec, uncompressed_size) catch
-                return error.DecompressionError
+            try compress.decompressPage(self.allocator, dict_page_body, codec, uncompressed_size)
         else
             dict_page_body;
         defer if (codec != .uncompressed) self.allocator.free(dict_data);
@@ -475,14 +474,7 @@ pub const DictionarySet = struct {
             .int64 => try self.load(dictionary.Int64Dictionary, &self.int64_dict, dict_data, num_values),
             .float => try self.load(dictionary.Float32Dictionary, &self.float32_dict, dict_data, num_values),
             .double => try self.load(dictionary.Float64Dictionary, &self.float64_dict, dict_data, num_values),
-            .int96 => {
-                // Unlike `load`, replaces a dictionary that is already set.
-                self.int96_dict = dictionary.Int96Dictionary.fromPlain(
-                    self.allocator,
-                    dict_data,
-                    num_values,
-                ) catch |e| return dictionaryError(e);
-            },
+            .int96 => try self.load(dictionary.Int96Dictionary, &self.int96_dict, dict_data, num_values),
             else => {},
         }
     }

@@ -14,7 +14,6 @@
 
 const std = @import("std");
 
-
 /// Decode BYTE_STREAM_SPLIT encoded floats into pre-allocated buffer
 pub fn decodeFloat32Into(data: []const u8, result: []f32) !void {
     return decodeGenericInto(f32, data, result);
@@ -29,12 +28,12 @@ pub fn decodeFloat16Into(data: []const u8, result: []f16) !void {
 fn decodeGenericInto(comptime T: type, data: []const u8, result: []T) !void {
     const byte_width = @sizeOf(T);
     const num_values = result.len;
-    
+
     const required_generic = std.math.mul(usize, num_values, byte_width) catch return error.InsufficientData;
     if (data.len < required_generic) {
         return error.InsufficientData;
     }
-    
+
     // Each stream contains one byte from each value
     // Stream 0: all byte 0s, Stream 1: all byte 1s, etc.
     const streams: [byte_width][]const u8 = blk: {
@@ -46,7 +45,7 @@ fn decodeGenericInto(comptime T: type, data: []const u8, result: []T) !void {
         }
         break :blk s;
     };
-    
+
     // Reconstruct each value from its bytes
     for (0..num_values) |i| {
         var bytes: [@sizeOf(T)]u8 = undefined;
@@ -61,11 +60,11 @@ fn decodeGenericInto(comptime T: type, data: []const u8, result: []T) !void {
 fn decodeFixedLenInto(data: []const u8, result: [][]u8, type_length: usize) !void {
     const num_values = result.len;
     const required = std.math.mul(usize, num_values, type_length) catch return error.InsufficientData;
-    
+
     if (data.len < required) {
         return error.InsufficientData;
     }
-    
+
     // For fixed-length byte arrays, streams are organized similarly
     for (0..num_values) |i| {
         for (0..type_length) |j| {

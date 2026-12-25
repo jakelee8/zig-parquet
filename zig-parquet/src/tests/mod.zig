@@ -2,7 +2,6 @@
 //!
 //! Run tests with: zig build test
 
-const std = @import("std");
 
 // Import all test modules to run their tests
 test {

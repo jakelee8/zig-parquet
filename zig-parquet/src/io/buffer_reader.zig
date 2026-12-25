@@ -3,7 +3,6 @@
 //! Useful for WASM (where data is fetched via JS and passed as a buffer)
 //! and for testing (where test data can be constructed in memory).
 
-const std = @import("std");
 const safe = @import("../core/safe.zig");
 const SeekableReader = @import("../core/seekable_reader.zig").SeekableReader;
 

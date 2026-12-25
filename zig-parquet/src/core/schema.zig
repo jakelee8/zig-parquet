@@ -109,6 +109,17 @@ pub const SchemaNode = union(enum) {
     pub const Levels = struct {
         max_def: u8,
         max_rep: u8,
+
+        fn add(self: Levels, def: u8, rep: u8) error{InvalidSchema}!Levels {
+            return .{
+                .max_def = std.math.add(u8, self.max_def, def) catch return error.InvalidSchema,
+                .max_rep = std.math.add(u8, self.max_rep, rep) catch return error.InvalidSchema,
+            };
+        }
+
+        fn max(a: Levels, b: Levels) Levels {
+            return .{ .max_def = @max(a.max_def, b.max_def), .max_rep = @max(a.max_rep, b.max_rep) };
+        }
     };
 
     /// Compute max definition and repetition levels for this schema node.
@@ -116,39 +127,25 @@ pub const SchemaNode = union(enum) {
     /// Definition levels track nullability depth, repetition levels track
     /// repeated field depth. These are needed for Parquet's level encoding.
     pub fn computeLevels(self: *const SchemaNode) error{InvalidSchema}!Levels {
-        var def: u8 = 0;
-        var rep: u8 = 0;
-        try computeLevelsRecursive(self, &def, &rep);
-        return .{ .max_def = def, .max_rep = rep };
+        return self.levelsBelow(.{ .max_def = 0, .max_rep = 0 });
     }
 
-    fn computeLevelsRecursive(node: *const SchemaNode, def: *u8, rep: *u8) error{InvalidSchema}!void {
-        switch (node.*) {
-            .optional => |child| {
-                def.* = std.math.add(u8, def.*, 1) catch return error.InvalidSchema;
-                try computeLevelsRecursive(child, def, rep);
-            },
-            .list => |element| {
-                def.* = std.math.add(u8, def.*, 1) catch return error.InvalidSchema;
-                rep.* = std.math.add(u8, rep.*, 1) catch return error.InvalidSchema;
-                try computeLevelsRecursive(element, def, rep);
-            },
+    /// The deepest levels of the leaves of a node whose ancestors reach `outer`.
+    fn levelsBelow(node: *const SchemaNode, outer: Levels) error{InvalidSchema}!Levels {
+        return switch (node.*) {
+            .optional => |child| child.levelsBelow(try outer.add(1, 0)),
+            .list => |element| element.levelsBelow(try outer.add(1, 1)),
             .map => |m| {
-                def.* = std.math.add(u8, def.*, 1) catch return error.InvalidSchema;
-                rep.* = std.math.add(u8, rep.*, 1) catch return error.InvalidSchema;
-                var key_def = def.*;
-                var key_rep = rep.*;
-                try computeLevelsRecursive(m.key, &key_def, &key_rep);
-                var val_def = def.*;
-                var val_rep = rep.*;
-                try computeLevelsRecursive(m.value, &val_def, &val_rep);
-                def.* = @max(key_def, val_def);
-                rep.* = @max(key_rep, val_rep);
+                const entry = try outer.add(1, 1);
+                return (try m.key.levelsBelow(entry)).max(try m.value.levelsBelow(entry));
             },
-            // Each field starts from the levels that the fields before it reached.
-            .struct_ => |s| for (s.fields) |f| try computeLevelsRecursive(f.node, def, rep),
-            .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => {},
-        }
+            .struct_ => |s| {
+                var deepest = outer;
+                for (s.fields) |f| deepest = deepest.max(try f.node.levelsBelow(outer));
+                return deepest;
+            },
+            .boolean, .int32, .int64, .float, .double, .byte_array, .fixed_len_byte_array => outer,
+        };
     }
 
     /// Count the number of physical (leaf) columns this schema produces.
@@ -544,6 +541,10 @@ test "SchemaNode levels and leaf columns of nested types" {
         .{ .name = "name", .node = &bytes_node },
     } } };
     const list_of_struct = SchemaNode{ .list = &struct_node };
+    const optional_fields = SchemaNode{ .struct_ = .{ .fields = &.{
+        .{ .name = "a", .node = &opt_int },
+        .{ .name = "b", .node = &opt_int },
+    } } };
     const struct_with_list = SchemaNode{ .struct_ = .{ .fields = &.{
         .{ .name = "id", .node = &int_node },
         .{ .name = "tags", .node = &list_node },
@@ -559,6 +560,8 @@ test "SchemaNode levels and leaf columns of nested types" {
         .{ .node = &opt_map, .def = 3, .rep = 1, .leaves = 2 },
         .{ .node = &struct_node, .def = 0, .rep = 0, .leaves = 2 },
         .{ .node = &list_of_struct, .def = 1, .rep = 1, .leaves = 2 },
+        // The levels of a field do not add to those of the next.
+        .{ .node = &optional_fields, .def = 1, .rep = 0, .leaves = 2 },
         // list(1) + optional(1) in a field
         .{ .node = &struct_with_list, .def = 2, .rep = 1, .leaves = 2 },
         // optional(1) + map(1) + list(1) + optional(1)

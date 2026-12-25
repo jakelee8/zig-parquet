@@ -1210,7 +1210,7 @@ const ChunkDecoder = struct {
 
         const decompressed = if (self.codec != .uncompressed) blk: {
             const size = safe.cast(header.uncompressed_page_size) catch return error.InvalidPageSize;
-            break :blk compress.decompress(self.allocator, body, self.codec, size) catch return error.DecompressionError;
+            break :blk try compress.decompressPage(self.allocator, body, self.codec, size);
         } else body;
         defer if (self.codec != .uncompressed) self.allocator.free(decompressed);
 
@@ -1264,7 +1264,7 @@ const ChunkDecoder = struct {
             // Without a value to decompress there is none, whatever the body holds.
             if (size == 0 or values_raw.len == 0) break :blk "";
             allocated = true;
-            break :blk compress.decompress(self.allocator, values_raw, self.codec, size) catch return error.DecompressionError;
+            break :blk try compress.decompressPage(self.allocator, values_raw, self.codec, size);
         } else values_raw;
         defer if (allocated) self.allocator.free(data);
 

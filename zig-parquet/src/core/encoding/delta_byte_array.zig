@@ -51,12 +51,12 @@ pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values:
             .allocator = allocator,
         };
     }
-    
+
     // Decode prefix lengths
     var prefix_decoder = delta_binary_packed.Decoder(i32).init(data, max_values);
     const prefix_lengths = try prefix_decoder.decode(allocator);
     defer allocator.free(prefix_lengths);
-    
+
     const num_values = prefix_lengths.len;
     if (num_values == 0) {
         return .{
@@ -64,33 +64,36 @@ pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values:
             .allocator = allocator,
         };
     }
-    
+
     // Decode suffix lengths from remaining data
     var suffix_decoder = delta_binary_packed.Decoder(i32).init(data[prefix_decoder.pos..], max_values);
     const suffix_lengths = try suffix_decoder.decode(allocator);
     defer allocator.free(suffix_lengths);
-    
+
     if (suffix_lengths.len != num_values) {
         return error.InsufficientData;
     }
-    
-    // Calculate total suffix bytes and validate
+
+    // The lengths alone tell how much the values take, so that a page past `max_bytes` is
+    // refused before a value is allocated.
     var total_suffix_bytes: usize = 0;
-    for (suffix_lengths) |len| {
-        if (len < 0) {
-            return error.InvalidSuffixLength;
-        }
-        const bytes = safe.castTo(usize, len) catch return error.InvalidSuffixLength;
-        total_suffix_bytes = std.math.add(usize, total_suffix_bytes, bytes) catch return error.InsufficientData;
+    var total_bytes: usize = 0;
+    for (prefix_lengths, suffix_lengths) |prefix_len, suffix_len| {
+        const prefix_length = safe.cast(prefix_len) catch return error.InvalidPrefixLength;
+        const suffix_length = safe.cast(suffix_len) catch return error.InvalidSuffixLength;
+        total_suffix_bytes = std.math.add(usize, total_suffix_bytes, suffix_length) catch return error.InsufficientData;
+        const value_len = std.math.add(usize, prefix_length, suffix_length) catch return error.OutputTooLarge;
+        total_bytes = std.math.add(usize, total_bytes, value_len) catch return error.OutputTooLarge;
     }
-    
+    if (total_bytes > max_bytes) return error.OutputTooLarge;
+
     const suffix_data_start = std.math.add(usize, prefix_decoder.pos, suffix_decoder.pos) catch return error.InsufficientData;
     const suffix_data = data[suffix_data_start..];
-    
+
     if (suffix_data.len < total_suffix_bytes) {
         return error.InsufficientData;
     }
-    
+
     // Build result values
     const result = allocator.alloc([]const u8, num_values) catch return error.OutOfMemory;
     var initialized: usize = 0;
@@ -98,45 +101,34 @@ pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values:
         for (result[0..initialized]) |slice| allocator.free(slice);
         allocator.free(result);
     }
-    
+
     var suffix_offset: usize = 0;
     var last_value: []const u8 = "";
-    var decoded_bytes: usize = 0;
-    
-    for (0..num_values) |i| {
-        const prefix_len = prefix_lengths[i];
-        const suffix_len = suffix_lengths[i];
-        
-        if (prefix_len < 0) {
-            return error.InvalidPrefixLength;
-        }
-        
-        const prefix_length: usize = safe.castTo(usize, prefix_len) catch return error.InvalidPrefixLength;
-        const suffix_length: usize = safe.castTo(usize, suffix_len) catch return error.InvalidSuffixLength;
-        
+
+    for (prefix_lengths, suffix_lengths, 0..) |prefix_len, suffix_len, i| {
+        const prefix_length = safe.cast(prefix_len) catch unreachable; // the loop above cast it
+        const suffix_length = safe.cast(suffix_len) catch unreachable; // the loop above cast it
+
         if (prefix_length > last_value.len) {
             return error.PrefixLengthTooLarge;
         }
-        
+
         // Allocate space for this value
-        const value_len = std.math.add(usize, prefix_length, suffix_length) catch return error.OutputTooLarge;
-        if (value_len > max_bytes - decoded_bytes) return error.OutputTooLarge;
-        decoded_bytes += value_len;
-        const value = allocator.alloc(u8, value_len) catch return error.OutOfMemory;
+        const value = allocator.alloc(u8, prefix_length + suffix_length) catch return error.OutOfMemory;
         errdefer allocator.free(value);
-        
+
         // Copy prefix from previous value
         @memcpy(value[0..prefix_length], last_value[0..prefix_length]);
-        
+
         // Copy suffix from data
         @memcpy(value[prefix_length..], safe.slice(suffix_data, suffix_offset, suffix_length) catch return error.InsufficientData);
-        
+
         result[i] = value;
         initialized += 1;
         last_value = value;
         suffix_offset += suffix_length;
     }
-    
+
     return .{
         .values = result,
         .allocator = allocator,
@@ -147,7 +139,7 @@ pub fn decodeLimited(allocator: std.mem.Allocator, data: []const u8, max_values:
 pub const DecodeResult = struct {
     values: [][]const u8,
     allocator: std.mem.Allocator,
-    
+
     pub fn deinit(self: *DecodeResult) void {
         for (self.values) |slice| {
             const mutable: []u8 = @constCast(slice);

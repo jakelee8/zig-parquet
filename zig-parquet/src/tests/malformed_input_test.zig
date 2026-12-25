@@ -18,6 +18,7 @@ const dictionary = @import("../core/encoding/dictionary.zig");
 const delta_encoder = @import("../core/encoding/delta_binary_packed_encoder.zig");
 const delta_decoder = @import("../core/encoding/delta_binary_packed.zig");
 const wkb = @import("../core/geo/wkb.zig");
+const column_writer = @import("../core/column_writer.zig");
 const helpers = @import("helpers.zig");
 const freeRows = helpers.freeRows;
 
@@ -517,26 +518,24 @@ test "an uncompressed page above max_page_size is refused" {
     try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, chunkMeta(.byte_array, 1000, page.len, &path), byte_column, .{ .limits = .{ .max_page_size = 2000 } }));
 }
 
-test "a raised max_page_size reads a DELTA_BYTE_ARRAY page of more than 256 MiB of values" {
-    const value = try testing.allocator.alloc(u8, 1 << 20);
-    defer testing.allocator.free(value);
-    @memset(value, 'v');
-    const values: [257][]const u8 = @splat(value);
-    var column = parquet.ColumnDef.string("s", false);
-    column.value_encoding = .delta_byte_array;
-    var writer = try parquet.writeToBuffer(testing.allocator, &.{column});
-    defer writer.deinit();
-    writer.max_page_size = null;
-    try writer.writeColumn([]const u8, 0, &values);
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
+test "a raised max_page_size also raises the limit of a DELTA_BYTE_ARRAY page's values" {
+    // Two values of one suffix byte. The second declares a prefix of 257 MiB, which the first
+    // does not have, so that no large value is allocated under either limit.
+    const lengths = parquet.internals.encoding.delta_binary_packed_encoder;
+    const prefixes = try lengths.encodeInt32(testing.allocator, &.{ 0, 257 << 20 });
+    defer testing.allocator.free(prefixes);
+    const suffixes = try lengths.encodeInt32(testing.allocator, &.{ 1, 1 });
+    defer testing.allocator.free(suffixes);
+    const body = try std.mem.concat(testing.allocator, u8, &.{ prefixes, suffixes, "ab" });
+    defer testing.allocator.free(body);
+    const page = try onePage(body, body.len, 2, .delta_byte_array);
+    defer testing.allocator.free(page);
 
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
-    try testing.expectError(error.AllocationLimitExceeded, reader.readColumns(0, .{}));
-    var result = try reader.readColumns(0, .{ .limits = .{ .max_page_size = 257 << 20 } });
-    result.deinit();
+    var path = [_][]const u8{"s"};
+    const meta = chunkMeta(.byte_array, 2, page.len, &path);
+    try testing.expectError(error.AllocationLimitExceeded, leaf_decoder.decodeLeaf(testing.allocator, page, meta, byte_column, .{}));
+    // Past the limit, the prefix is what is wrong with the page.
+    try testing.expectError(error.InvalidPageData, leaf_decoder.decodeLeaf(testing.allocator, page, meta, byte_column, .{ .limits = .{ .max_page_size = 258 << 20 } }));
 }
 
 test "a V2 page header is read as it was written" {
@@ -620,6 +619,47 @@ test "a dictionary page shorter than its value count is the end of the data" {
         var set = parquet_reader.DictionarySet.init(testing.allocator);
         defer set.deinit();
         try testing.expectError(error.EndOfData, set.initFromPage("\x01\x00\x00\x00", 4, physical, 4, .uncompressed, 4));
+    }
+}
+
+test "a second dictionary page is refused" {
+    const page = "\x01\x00\x00\x00" ++ "abcdefghijkl";
+    for ([_]format.PhysicalType{ .byte_array, .int32, .int64, .float, .double, .int96, .fixed_len_byte_array }) |physical| {
+        var set = parquet_reader.DictionarySet.init(testing.allocator);
+        defer set.deinit();
+        try set.initFromPage(page, 1, physical, 4, .uncompressed, page.len);
+        try testing.expectError(error.InvalidPageData, set.initFromPage(page, 1, physical, 4, .uncompressed, page.len));
+    }
+}
+
+test "a column chunk with a negative size is refused alike by the row and the Arrow reads" {
+    var writer = try parquet.writeToBuffer(testing.allocator, &.{.{ .name = "a", .type_ = .int32 }});
+    defer writer.deinit();
+    try writer.writeColumn(i32, 0, &.{1});
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+    file.reader.metadata.row_groups[0].columns[0].meta_data.?.total_compressed_size = -1;
+    try testing.expectError(error.IntegerOverflow, file.reader.readAllRows(0));
+    try testing.expectError(error.IntegerOverflow, file.reader.readColumns(0, .{}));
+}
+
+/// Writes one compressed INT96 chunk and decodes it.
+fn int96Chunk(allocator: std.mem.Allocator, codec: format.CompressionCodec) !void {
+    var buf: [512]u8 = undefined;
+    var output: std.Io.Writer = .fixed(&buf);
+    const values = [_]parquet.Optional(i64){ .{ .value = 1 }, .null_value, .{ .value = 2 } };
+    var chunk = try column_writer.writeColumnChunkInt96OptionalWithPathArray(allocator, &output, &.{"t"}, &values, true, 0, codec, false);
+    defer chunk.deinit(allocator);
+    const info: format.ColumnInfo = .{ .element = .{ .name = "t", .type_ = .int96 }, .max_def_level = 1, .max_rep_level = 0, .column_index = 0 };
+    var leaf = try leaf_decoder.decodeLeaf(allocator, output.buffered(), chunk.metadata, info, .{});
+    defer leaf.deinit(allocator);
+    try testing.expectEqual(3, leaf.buffers.length);
+}
+
+test "a failed allocation in a codec is OutOfMemory for the writer and the reader" {
+    for ([_]format.CompressionCodec{ .snappy, .lz4_raw }) |codec| {
+        if (!compress.isSupported(codec)) continue;
+        try testing.checkAllAllocationFailures(testing.allocator, int96Chunk, .{codec});
     }
 }
 
@@ -946,12 +986,9 @@ test "flush keeps the bytes of a row that is not added yet" {
     try writer.appendNestedBytes(1, "XXXXXXXXXXXXXXXXXXXXXXXX");
     try writer.endList(1);
     try writer.addRow();
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+    const reader = &file.reader;
     try testing.expectEqual(2, reader.getNumRowGroups());
     const rows = try reader.readAllRows(1);
     defer freeRows(testing.allocator, rows);
@@ -1014,11 +1051,9 @@ test "a geometry column's CRS is copied when the column is added" {
     try writer.begin();
     try writer.setNull(0);
     try writer.addRow();
-    try writer.close();
-    const bytes = try writer.toOwnedSlice();
-    defer testing.allocator.free(bytes);
-    var reader = try parquet.openBufferDynamic(testing.allocator, bytes, .{});
-    defer reader.deinit();
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+    const reader = &file.reader;
     try testing.expectEqualStrings("EPSG:4326", reader.getSchema()[1].logical_type.?.geometry.crs.?);
 }
 
@@ -1062,11 +1097,9 @@ test "a nested value of the wrong type is refused with its row" {
         try writer.endList(0);
         if (v == .int32_val) try writer.addRow() else try testing.expectError(error.InvalidData, writer.addRow());
     }
-    try writer.close();
-    const file = try writer.toOwnedSlice();
-    defer testing.allocator.free(file);
-    var reader = try parquet.openBufferDynamic(testing.allocator, file, .{});
-    defer reader.deinit();
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+    const reader = &file.reader;
     try testing.expectEqual(2, reader.getTotalNumRows());
 }
 
@@ -1148,11 +1181,9 @@ test "dictionary strings that collide in an unkeyed hash are told apart in linea
         try writer.setBytes(0, &value);
         try writer.addRow();
     }
-    try writer.close();
-    const file = try writer.toOwnedSlice();
-    defer testing.allocator.free(file);
-    var reader = try parquet.openBufferDynamic(testing.allocator, file, .{});
-    defer reader.deinit();
+    var file = try helpers.closeAndOpen(&writer);
+    defer file.deinit();
+    const reader = &file.reader;
     const rows = try reader.readRowsProjected(0, &.{0});
     defer freeRows(testing.allocator, rows);
     try testing.expectEqual(count, rows.len);
