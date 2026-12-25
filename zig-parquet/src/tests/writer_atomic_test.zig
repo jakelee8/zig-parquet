@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
-const freeRows = @import("read_helpers.zig").freeRows;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 const format = parquet.format;
 const thrift = @import("../core/thrift/mod.zig");
 const MapEntry = @import("../core/map_encoder.zig").MapEntry;
@@ -408,15 +408,14 @@ test "a column whose write failed can be written again" {
     // A write that failed did not fix `write_page_index`.
     writer.write_page_index = false;
     try writer.writeColumnFixedByteArray(0, &.{ "xxxx", "yyyy", "zzzz" });
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     for (rows, [_][]const u8{ "xxxx", "yyyy", "zzzz" }) |row, want| {
         try testing.expectEqualStrings(want, row.getColumn(0).?.asBytes().?);
     }
     // The row group starts at its first page, after the pages of the failed write.
-    const row_group = written.reader.metadata.row_groups[0];
+    const row_group = file.written.reader.metadata.row_groups[0];
     try testing.expectEqual(row_group.columns[0].file_offset, row_group.file_offset.?);
     try testing.expect(row_group.file_offset.? > 4);
 }
@@ -430,10 +429,9 @@ test "a column with a refused row count can be written again" {
     try writer.writeColumn(i32, 0, &.{ 1, 2, 3 });
     try testing.expectError(error.RowCountMismatch, writer.writeColumn(i32, 1, &.{ 4, 5 }));
     try writer.writeColumn(i32, 1, &.{ 4, 5, 6 });
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(3, rows.len);
     try testing.expectEqual(6, rows[2].getColumn(1).?.asInt32().?);
 }
@@ -486,10 +484,9 @@ test "a struct that is built has one value for each field of its own schema node
     }
     try writer.endMap(0);
     try writer.addRow();
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     for (rows[0].values[0].map_val, [_][2]?i32{ .{ 4, null }, .{ null, 4 } }) |entry, want| {
         for (entry.key.struct_val, [_]i32{ 1, 2 }) |field, number| try testing.expectEqual(number, field.value.asInt32());
         for (entry.value.struct_val, want) |field, number| try testing.expectEqual(number, field.value.asInt32());
@@ -753,10 +750,9 @@ test "DynamicWriter reports a codec that it cannot write, and writes the rows wi
     try writer.setColumnCompression(0, .uncompressed);
     try testing.expectError(error.UnsupportedCompression, writer.flush());
     try writer.setColumnCompression(1, .uncompressed);
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(1, rows.len);
     try testing.expectEqual(7, rows[0].values[0].int32_val);
     try testing.expectEqual(8, rows[0].values[1].list_val[0].int32_val);

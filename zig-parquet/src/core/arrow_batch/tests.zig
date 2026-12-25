@@ -352,30 +352,55 @@ test "round-trip: arrow write LIST of timestamp seconds" {
 
     var child_buffers = [_]?*anyopaque{ @ptrCast(child_validity.ptr), @ptrCast(child_data_mem.ptr) };
     var child_arr_val = ArrowArray{
-        .length = 3, .null_count = 0, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &child_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
+        .length = 3,
+        .null_count = 0,
+        .offset = 0,
+        .n_buffers = 2,
+        .n_children = 0,
+        .buffers = &child_buffers,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 
     var children_ptrs = [_]*ArrowArray{&child_arr_val};
     var parent_buffers = [_]?*anyopaque{ @ptrCast(parent_validity.ptr), @ptrCast(offsets_mem.ptr) };
     const list_arr = ArrowArray{
-        .length = 3, .null_count = 1, .offset = 0, .n_buffers = 2,
-        .n_children = 1, .buffers = &parent_buffers, .children = @ptrCast(&children_ptrs),
-        .dictionary = null, .release = null, .private_data = null,
+        .length = 3,
+        .null_count = 1,
+        .offset = 0,
+        .n_buffers = 2,
+        .n_children = 1,
+        .buffers = &parent_buffers,
+        .children = @ptrCast(&children_ptrs),
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 
     const child_sch = ArrowSchema{
-        .format = "tss:UTC", .name = "item", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
+        .format = "tss:UTC",
+        .name = "item",
+        .metadata = null,
+        .flags = arrow.ARROW_FLAG_NULLABLE,
+        .n_children = 0,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
     var child_sch_ptrs = [_]*const ArrowSchema{&child_sch};
     const list_sch = ArrowSchema{
-        .format = "+l", .name = "ts_list", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 1,
-        .children = @constCast(@ptrCast(&child_sch_ptrs)),
-        .dictionary = null, .release = null, .private_data = null,
+        .format = "+l",
+        .name = "ts_list",
+        .metadata = null,
+        .flags = arrow.ARROW_FLAG_NULLABLE,
+        .n_children = 1,
+        .children = @ptrCast(@constCast(&child_sch_ptrs)),
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 
     const arrays = [_]ArrowArray{list_arr};
@@ -441,9 +466,16 @@ test "round-trip: arrow write STRUCT with timestamp seconds field" {
 
     var str_buffers = [_]?*anyopaque{ @ptrCast(str_validity.ptr), @ptrCast(str_offsets_mem.ptr), @ptrCast(@constCast(str_data.ptr)) };
     var str_arr = ArrowArray{
-        .length = 2, .null_count = 0, .offset = 0, .n_buffers = 3,
-        .n_children = 0, .buffers = &str_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
+        .length = 2,
+        .null_count = 0,
+        .offset = 0,
+        .n_buffers = 3,
+        .n_children = 0,
+        .buffers = &str_buffers,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 
     // Child 1: ts (timestamp seconds)
@@ -459,36 +491,66 @@ test "round-trip: arrow write STRUCT with timestamp seconds field" {
 
     var ts_buffers = [_]?*anyopaque{ @ptrCast(ts_validity.ptr), @ptrCast(ts_data_mem.ptr) };
     var ts_arr = ArrowArray{
-        .length = 2, .null_count = 0, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = &ts_buffers, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
+        .length = 2,
+        .null_count = 0,
+        .offset = 0,
+        .n_buffers = 2,
+        .n_children = 0,
+        .buffers = &ts_buffers,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 
     var struct_child_ptrs = [_]*ArrowArray{ &str_arr, &ts_arr };
     var struct_buffers = [_]?*anyopaque{ @ptrCast(struct_validity.ptr), null };
     const struct_arr = ArrowArray{
-        .length = 2, .null_count = 0, .offset = 0, .n_buffers = 2,
-        .n_children = 2, .buffers = &struct_buffers,
+        .length = 2,
+        .null_count = 0,
+        .offset = 0,
+        .n_buffers = 2,
+        .n_children = 2,
+        .buffers = &struct_buffers,
         .children = @ptrCast(&struct_child_ptrs),
-        .dictionary = null, .release = null, .private_data = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 
     const str_sch = ArrowSchema{
-        .format = "u", .name = "label", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
+        .format = "u",
+        .name = "label",
+        .metadata = null,
+        .flags = arrow.ARROW_FLAG_NULLABLE,
+        .n_children = 0,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
     const ts_sch = ArrowSchema{
-        .format = "tss:UTC", .name = "ts", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
+        .format = "tss:UTC",
+        .name = "ts",
+        .metadata = null,
+        .flags = arrow.ARROW_FLAG_NULLABLE,
+        .n_children = 0,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
     var struct_child_sch_ptrs = [_]*const ArrowSchema{ &str_sch, &ts_sch };
     const struct_sch = ArrowSchema{
-        .format = "+s", .name = "event", .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 2,
-        .children = @constCast(@ptrCast(&struct_child_sch_ptrs)),
-        .dictionary = null, .release = null, .private_data = null,
+        .format = "+s",
+        .name = "event",
+        .metadata = null,
+        .flags = arrow.ARROW_FLAG_NULLABLE,
+        .n_children = 2,
+        .children = @ptrCast(@constCast(&struct_child_sch_ptrs)),
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 
     const arr_slice = [_]ArrowArray{struct_arr};
@@ -635,17 +697,30 @@ fn testDecimalArray(arena: Allocator, width: usize, values: []const ?i256) !Arro
     buffers[0] = @ptrCast(validity.ptr);
     buffers[1] = @ptrCast(data.ptr);
     return .{
-        .length = @intCast(n), .null_count = nulls, .offset = 0, .n_buffers = 2,
-        .n_children = 0, .buffers = buffers.ptr, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
+        .length = @intCast(n),
+        .null_count = nulls,
+        .offset = 0,
+        .n_buffers = 2,
+        .n_children = 0,
+        .buffers = buffers.ptr,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 }
 
 fn testLeafSchema(format_str: [*:0]const u8, name: [*:0]const u8) ArrowSchema {
     return .{
-        .format = format_str, .name = name, .metadata = null,
-        .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 0, .children = null,
-        .dictionary = null, .release = null, .private_data = null,
+        .format = format_str,
+        .name = name,
+        .metadata = null,
+        .flags = arrow.ARROW_FLAG_NULLABLE,
+        .n_children = 0,
+        .children = null,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 }
 
@@ -960,8 +1035,15 @@ test "round-trip: arrow write then read - decimals in Arrow layout" {
         schema_ptrs[i] = &schemas[i];
     }
     const root = ArrowSchema{
-        .format = "+s", .name = "", .metadata = null, .flags = 0, .n_children = cases.len,
-        .children = @ptrCast(&schema_ptrs), .dictionary = null, .release = null, .private_data = null,
+        .format = "+s",
+        .name = "",
+        .metadata = null,
+        .flags = 0,
+        .n_children = cases.len,
+        .children = @ptrCast(&schema_ptrs),
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
     const col_defs = try importSchemaFromArrow(allocator, &root);
     defer freeImportedColumnDefs(allocator, col_defs);
@@ -1003,12 +1085,27 @@ test "round-trip: arrow write then read - decimals in a list and a struct" {
     var list_children = [_]*ArrowArray{&element_arr};
     var list_child_schemas = [_]*ArrowSchema{&element_sch};
     const list_arr = ArrowArray{
-        .length = 4, .null_count = 1, .offset = 0, .n_buffers = 2, .n_children = 1,
-        .buffers = &list_buffers, .children = &list_children, .dictionary = null, .release = null, .private_data = null,
+        .length = 4,
+        .null_count = 1,
+        .offset = 0,
+        .n_buffers = 2,
+        .n_children = 1,
+        .buffers = &list_buffers,
+        .children = &list_children,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
     const list_sch = ArrowSchema{
-        .format = "+l", .name = "prices", .metadata = null, .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 1,
-        .children = &list_child_schemas, .dictionary = null, .release = null, .private_data = null,
+        .format = "+l",
+        .name = "prices",
+        .metadata = null,
+        .flags = arrow.ARROW_FLAG_NULLABLE,
+        .n_children = 1,
+        .children = &list_child_schemas,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 
     // struct<a: decimal(30,2)>: [{a: 1.00}, {a: null}, null, {a: -10^29}]
@@ -1021,19 +1118,41 @@ test "round-trip: arrow write then read - decimals in a list and a struct" {
     var struct_children = [_]*ArrowArray{&field_arr};
     var struct_child_schemas = [_]*ArrowSchema{&field_sch};
     const struct_arr = ArrowArray{
-        .length = 4, .null_count = 1, .offset = 0, .n_buffers = 1, .n_children = 1,
-        .buffers = &struct_buffers, .children = &struct_children, .dictionary = null, .release = null, .private_data = null,
+        .length = 4,
+        .null_count = 1,
+        .offset = 0,
+        .n_buffers = 1,
+        .n_children = 1,
+        .buffers = &struct_buffers,
+        .children = &struct_children,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
     const struct_sch = ArrowSchema{
-        .format = "+s", .name = "point", .metadata = null, .flags = arrow.ARROW_FLAG_NULLABLE, .n_children = 1,
-        .children = &struct_child_schemas, .dictionary = null, .release = null, .private_data = null,
+        .format = "+s",
+        .name = "point",
+        .metadata = null,
+        .flags = arrow.ARROW_FLAG_NULLABLE,
+        .n_children = 1,
+        .children = &struct_child_schemas,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
 
     var schemas = [_]ArrowSchema{ list_sch, struct_sch };
     var schema_ptrs = [_]*ArrowSchema{ &schemas[0], &schemas[1] };
     const root = ArrowSchema{
-        .format = "+s", .name = "", .metadata = null, .flags = 0, .n_children = 2,
-        .children = &schema_ptrs, .dictionary = null, .release = null, .private_data = null,
+        .format = "+s",
+        .name = "",
+        .metadata = null,
+        .flags = 0,
+        .n_children = 2,
+        .children = &schema_ptrs,
+        .dictionary = null,
+        .release = null,
+        .private_data = null,
     };
     const col_defs = try importSchemaFromArrow(allocator, &root);
     defer freeImportedColumnDefs(allocator, col_defs);

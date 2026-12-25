@@ -5,9 +5,9 @@
 const std = @import("std");
 const parquet = @import("../lib.zig");
 const build_options = @import("build_options");
-const read_helpers = @import("read_helpers.zig");
-const TestFile = read_helpers.TestFile;
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 test "read dictionary_low_cardinality.parquet" {
     const allocator = std.testing.allocator;

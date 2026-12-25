@@ -4,9 +4,9 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
-const read_helpers = @import("read_helpers.zig");
-const TestFile = read_helpers.TestFile;
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 test "read single_value.parquet" {
     const allocator = std.testing.allocator;

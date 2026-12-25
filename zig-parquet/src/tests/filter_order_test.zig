@@ -6,9 +6,9 @@ const parquet = @import("../lib.zig");
 const format = parquet.format;
 const page_filter = @import("../core/page_filter.zig");
 const thrift = @import("../core/thrift/mod.zig");
-const read_helpers = @import("read_helpers.zig");
-const TestFile = read_helpers.TestFile;
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 const ColumnFilter = parquet.ColumnFilter;
 const Value = parquet.Value;

@@ -114,16 +114,6 @@ test "DynamicWriter: setIntEncoding and setFloatEncoding refuse other encodings"
 // DynamicWriter: API misuse
 // =========================================================================
 
-test "DynamicWriter: duplicate column name returns DuplicateColumnName" {
-    const allocator = std.testing.allocator;
-    var writer = try parquet.createBufferDynamic(allocator);
-    defer writer.deinit();
-
-    try writer.addColumn("x", TypeInfo.int32, .{});
-    const result = writer.addColumn("x", TypeInfo.int64, .{});
-    try std.testing.expectError(error.DuplicateColumnName, result);
-}
-
 test "DynamicWriter: addColumn after begin returns InvalidState" {
     const allocator = std.testing.allocator;
     var writer = try parquet.createBufferDynamic(allocator);

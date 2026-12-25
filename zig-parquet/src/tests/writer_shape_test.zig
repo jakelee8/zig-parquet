@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
-const freeRows = @import("read_helpers.zig").freeRows;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 const Optional = parquet.Optional;
 const ColumnDef = parquet.ColumnDef;
 const SchemaNode = parquet.SchemaNode;
@@ -29,10 +29,9 @@ test "a ColumnDef with two flags has the shape of the first, and other write cal
     }
     try writer.writeListColumn(i32, 0, &.{.{ .value = &.{.{ .value = 7 }} }});
     try writer.writeMapColumn(i32, i32, 1, no_maps);
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(7, rows[0].getColumn(0).?.asList().?[0].asInt32().?);
     try testing.expect(rows[0].getColumn(1).?.isNull());
 }
@@ -146,10 +145,9 @@ test "64 maps in each other's values are written and read back" {
     try writer.begin();
     try writer.setValue(0, value);
     try writer.addRow();
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     var read = rows[0].getColumn(0).?;
     for (0..64) |_| read = read.map_val[0].value;
     try testing.expectEqual(7, read.asInt32().?);
@@ -164,10 +162,9 @@ test "an optional node inside an optional node adds no level" {
     var writer = try parquet.writeToBuffer(testing.allocator, &columns);
     defer writer.deinit();
     try writer.writeNestedColumn(0, &.{.{ .list_val = &.{ .{ .int32_val = 7 }, .null_val } }});
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     const items = rows[0].getColumn(0).?.asList().?;
     try testing.expectEqual(2, items.len);
     try testing.expectEqual(7, items[0].asInt32().?);
@@ -183,10 +180,9 @@ test "writeNestedColumn refuses a wrong container, and writes a column of no row
     try testing.expectError(error.TypeMismatch, writer.writeNestedColumn(0, &.{.{ .int32_val = 7 }}));
     // Nothing of the column was written.
     try writer.writeNestedColumn(0, &.{});
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try testing.expectEqual(0, rows.len);
 }
 

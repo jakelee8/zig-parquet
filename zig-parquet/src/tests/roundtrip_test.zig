@@ -6,8 +6,8 @@ const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const build_options = @import("build_options");
-const helpers = @import("write_helpers.zig");
-const freeRows = @import("read_helpers.zig").freeRows;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 const Value = parquet.Value;
 const DynRow = parquet.Row;
 const TypeInfo = parquet.TypeInfo;
@@ -344,10 +344,9 @@ test "round-trip list of UUIDs (DynamicWriter)" {
         try writer.addRow();
     }
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     try helpers.expectValue(Value{ .list_val = &.{ .{ .bytes_val = &uuid_low }, .{ .bytes_val = &uuid_high } } }, rows[0].getColumn(0).?);
@@ -396,10 +395,9 @@ test "round-trip list of structs with UUID field (DynamicWriter)" {
     try writer.endList(0);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
     try helpers.expectColumn(rows, 0, &lists);
 }
 
@@ -464,11 +462,10 @@ test "round-trip map<string, i32> (DynamicWriter)" {
     try writer.endMap(0);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 5), rows.len);
 
@@ -543,11 +540,10 @@ test "round-trip map<i32, i64> (DynamicWriter)" {
     try writer.setNull(0);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 
@@ -597,11 +593,10 @@ test "round-trip struct with bool and f32 fields (DynamicWriter)" {
     try writer.endStruct(1);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
 
@@ -799,10 +794,9 @@ test "round-trip optional list of i32 (DynamicWriter)" {
     try writer.addRow();
     try addInt32List(&writer, &.{});
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     const list0 = rows[0].getColumn(0).?.asList().?;
@@ -841,10 +835,9 @@ test "round-trip optional nested list (DynamicWriter)" {
     try writer.endList(0);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     const outer0 = rows[0].getColumn(0).?.asList().?;
@@ -882,18 +875,17 @@ test "path properties with list column (items.list.element)" {
     try writer.endList(0);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
     // Verify the column chunk metadata records zstd compression
-    const rg = written.reader.metadata.row_groups[0];
+    const rg = file.written.reader.metadata.row_groups[0];
     try std.testing.expectEqual(@as(usize, 1), rg.columns.len);
     const md = rg.columns[0].meta_data.?;
     try std.testing.expectEqual(parquet.CompressionCodec.zstd, md.codec);
 
     // Verify data roundtrips correctly
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     const list0 = rows[0].getColumn(0).?.asList().?;
@@ -933,10 +925,10 @@ test "path properties override column-level properties" {
     try writer.endStruct(1);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
-    const rg = written.reader.metadata.row_groups[0];
+    const rg = file.written.reader.metadata.row_groups[0];
     // 3 column chunks: id, data.name, data.code
     try std.testing.expectEqual(@as(usize, 3), rg.columns.len);
 
@@ -948,8 +940,7 @@ test "path properties override column-level properties" {
     try std.testing.expectEqual(parquet.CompressionCodec.snappy, rg.columns[2].meta_data.?.codec);
 
     // Verify data roundtrips
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqual(@as(?i32, 1), rows[0].getColumn(0).?.asInt32());
@@ -983,16 +974,15 @@ test "path properties with non-matching path are silently ignored" {
     try writer.addRow();
 
     // Should be able to read the file without issues
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
-    const rg = written.reader.metadata.row_groups[0];
+    const rg = file.written.reader.metadata.row_groups[0];
     // Non-matching paths should not affect anything: both columns get default (uncompressed)
     try std.testing.expectEqual(parquet.CompressionCodec.uncompressed, rg.columns[0].meta_data.?.codec);
     try std.testing.expectEqual(parquet.CompressionCodec.uncompressed, rg.columns[1].meta_data.?.codec);
 
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 1), rows.len);
     try std.testing.expectEqual(@as(?i32, 1), rows[0].getColumn(0).?.asInt32());
@@ -1024,10 +1014,10 @@ test "per-leaf compression verified in file metadata" {
     try writer.setDouble(2, 6.28);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
-    const rg = written.reader.metadata.row_groups[0];
+    const rg = file.written.reader.metadata.row_groups[0];
     try std.testing.expectEqual(@as(usize, 3), rg.columns.len);
 
     // x: column-level gzip overrides global zstd
@@ -1037,8 +1027,7 @@ test "per-leaf compression verified in file metadata" {
     // z: no column-level override, inherits global zstd
     try std.testing.expectEqual(parquet.CompressionCodec.zstd, rg.columns[2].meta_data.?.codec);
 
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expectEqual(@as(?i32, 1), rows[0].getColumn(0).?.asInt32());
@@ -1081,10 +1070,10 @@ test "nested struct leaf with dictionary encoding via path properties" {
     try writer.endStruct(1);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
-    const rg = written.reader.metadata.row_groups[0];
+    const rg = file.written.reader.metadata.row_groups[0];
     // id (flat) + addr.city (nested leaf) = 2 column chunks
     try std.testing.expectEqual(@as(usize, 2), rg.columns.len);
 
@@ -1100,8 +1089,7 @@ test "nested struct leaf with dictionary encoding via path properties" {
     try std.testing.expect(has_rle_dict);
 
     // Verify data roundtrips
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
     try std.testing.expectEqualStrings("NYC", rows[0].getColumn(1).?.asStruct().?[0].value.asBytes().?);
@@ -1138,10 +1126,10 @@ test "nested struct int leaf with delta encoding via path properties" {
     try writer.endStruct(0);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
-    const rg = written.reader.metadata.row_groups[0];
+    const rg = file.written.reader.metadata.row_groups[0];
     // data.name + data.score = 2 column chunks
     try std.testing.expectEqual(@as(usize, 2), rg.columns.len);
 
@@ -1153,8 +1141,7 @@ test "nested struct int leaf with delta encoding via path properties" {
     }
     try std.testing.expect(has_delta);
 
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     const s0 = rows[0].getColumn(0).?.asStruct().?;
@@ -1190,10 +1177,10 @@ test "nested list byte_array with dictionary encoding (default)" {
     try writer.endList(0);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
-    const rg = written.reader.metadata.row_groups[0];
+    const rg = file.written.reader.metadata.row_groups[0];
     try std.testing.expectEqual(@as(usize, 1), rg.columns.len);
 
     // Should have dictionary page offset set (default use_dictionary=true)
@@ -1206,8 +1193,7 @@ test "nested list byte_array with dictionary encoding (default)" {
     }
     try std.testing.expect(has_rle_dict);
 
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 2), rows.len);
 
@@ -1787,16 +1773,15 @@ test "round-trip required columns (DynamicWriter)" {
     try writer.setFloat(2, 3.5);
     try writer.addRow();
 
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
 
     // schema[0] is the root "schema" element; columns start at index 1
-    try std.testing.expectEqual(format.RepetitionType.required, written.reader.metadata.schema[1].repetition_type.?);
-    try std.testing.expectEqual(format.RepetitionType.required, written.reader.metadata.schema[2].repetition_type.?);
-    try std.testing.expectEqual(format.RepetitionType.optional, written.reader.metadata.schema[3].repetition_type.?);
+    try std.testing.expectEqual(format.RepetitionType.required, file.written.reader.metadata.schema[1].repetition_type.?);
+    try std.testing.expectEqual(format.RepetitionType.required, file.written.reader.metadata.schema[2].repetition_type.?);
+    try std.testing.expectEqual(format.RepetitionType.optional, file.written.reader.metadata.schema[3].repetition_type.?);
 
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    const rows = file.rows;
 
     try std.testing.expectEqual(@as(usize, 3), rows.len);
 

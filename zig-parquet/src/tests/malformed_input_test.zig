@@ -18,9 +18,8 @@ const dictionary = @import("../core/encoding/dictionary.zig");
 const delta_encoder = @import("../core/encoding/delta_binary_packed_encoder.zig");
 const delta_decoder = @import("../core/encoding/delta_binary_packed.zig");
 const wkb = @import("../core/geo/wkb.zig");
-const read_helpers = @import("read_helpers.zig");
-const Written = read_helpers.Written;
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -887,7 +886,7 @@ test "nested large lists are read with 64-bit offsets" {
     var writer = try parquet.writeToBuffer(testing.allocator, columns);
     defer writer.deinit();
     try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{outer}, &.{outer_schema});
-    var file = try Written.close(&writer);
+    var file = try helpers.closeAndRead(&writer);
     defer file.deinit();
     const rows = file.rows;
     try testing.expectEqual(2, rows.len);
@@ -919,7 +918,7 @@ test "a row rejected by addRow leaves nothing behind" {
     try writer.setInt32(0, 3);
     try writer.setInt32(1, 4);
     try writer.addRow();
-    var file = try Written.close(&writer);
+    var file = try helpers.closeAndRead(&writer);
     defer file.deinit();
     const rows = file.rows;
     try testing.expectEqual(2, rows.len);
@@ -992,7 +991,7 @@ test "a list after a longer sibling list starts at its own row" {
         }
         try writer.addRow();
     }
-    var file = try Written.close(&writer);
+    var file = try helpers.closeAndRead(&writer);
     defer file.deinit();
     const rows = file.rows;
     try testing.expectEqual(rows_written, rows.len);

@@ -6,8 +6,8 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
-const freeRows = @import("read_helpers.zig").freeRows;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 const DynamicWriter = parquet.DynamicWriter;
 const DynamicReader = parquet.DynamicReader;
 const TypeInfo = parquet.TypeInfo;
@@ -34,19 +34,9 @@ fn readAllRowsAllGroups(reader: *DynamicReader) ![]Row {
     return all_rows.toOwnedSlice(allocator);
 }
 
-/// What was written and every row of every row group.
-const Read = struct {
-    written: helpers.Written,
-    rows: []Row,
-
-    fn deinit(self: *Read) void {
-        freeRows(std.testing.allocator, self.rows);
-        self.written.deinit();
-    }
-};
-
-/// Closes `writer` and reads what it wrote. Expects `count` rows, and column 0 to number them.
-fn closeAndReadAll(writer: *DynamicWriter, count: usize) !Read {
+/// Closes `writer` and reads every row group of its file. Expects `count` rows, and column 0 to
+/// number them.
+fn closeAndReadAll(writer: *DynamicWriter, count: usize) !helpers.ReadBack {
     var written = try helpers.closeAndOpen(writer);
     errdefer written.deinit();
     try std.testing.expectEqual(@as(i64, @intCast(count)), written.reader.getTotalNumRows());

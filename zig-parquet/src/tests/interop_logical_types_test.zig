@@ -6,9 +6,9 @@
 const std = @import("std");
 const parquet = @import("../lib.zig");
 const format = parquet.format;
-const read_helpers = @import("read_helpers.zig");
-const TestFile = read_helpers.TestFile;
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 /// The `tag` annotation of `element`, which must have one.
 fn annotation(element: format.SchemaElement, comptime tag: std.meta.Tag(format.LogicalType)) !@FieldType(format.LogicalType, @tagName(tag)) {

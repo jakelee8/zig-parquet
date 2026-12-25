@@ -13,9 +13,9 @@ const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
 const format = parquet.format;
-const read_helpers = @import("read_helpers.zig");
-const TestFile = read_helpers.TestFile;
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 const FIXTURE = "../test-files-arrow/multipage/with_page_index.parquet";
 
@@ -333,8 +333,6 @@ const thrift = @import("../core/thrift/mod.zig");
 const leaf_decoder = @import("../core/leaf_decoder.zig");
 const page_writer = @import("../core/page_writer.zig");
 const page_filter = parquet.page_filter;
-const Value = parquet.Value;
-const Row = parquet.Row;
 const RowRange = @import("../core/row_ranges.zig").RowRange;
 
 const IndexOptions = struct {
@@ -434,69 +432,6 @@ fn thriftBytes(arena: std.mem.Allocator, value: anytype) ![]const u8 {
     return tw.getWritten();
 }
 
-fn expectValueEqual(expected: Value, actual: Value) !void {
-    try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
-    switch (expected) {
-        .bytes_val => |x| try std.testing.expectEqualStrings(x, actual.bytes_val),
-        .fixed_bytes_val => |x| try std.testing.expectEqualStrings(x, actual.fixed_bytes_val),
-        .list_val => |x| {
-            try std.testing.expectEqual(x.len, actual.list_val.len);
-            for (x, actual.list_val) |e, v| try expectValueEqual(e, v);
-        },
-        .map_val => |x| {
-            try std.testing.expectEqual(x.len, actual.map_val.len);
-            for (x, actual.map_val) |e, v| {
-                try expectValueEqual(e.key, v.key);
-                try expectValueEqual(e.value, v.value);
-            }
-        },
-        .struct_val => |x| {
-            try std.testing.expectEqual(x.len, actual.struct_val.len);
-            for (x, actual.struct_val) |e, v| {
-                try std.testing.expectEqualStrings(e.name, v.name);
-                try expectValueEqual(e.value, v.value);
-            }
-        },
-        else => try std.testing.expectEqual(expected, actual),
-    }
-}
-
-/// Checks that `readRowsFiltered(0, filters)` returns the rows of `readAllRows(0)` in
-/// `expected` (row ranges, ascending).
-fn expectFilteredRows(allocator: std.mem.Allocator, reader: *parquet.DynamicReader, filters: []const parquet.ColumnFilter, expected: []const RowRange) !void {
-    const all = try reader.readAllRows(0);
-    defer freeRows(allocator, all);
-    const rows = try reader.readRowsFiltered(0, filters);
-    defer freeRows(allocator, rows);
-
-    var count: usize = 0;
-    for (expected) |r| count += @intCast(r.last - r.first);
-    try std.testing.expectEqual(count, rows.len);
-    var i: usize = 0;
-    for (expected) |r| {
-        for (r.first..r.last) |row_idx| {
-            const want = all[row_idx];
-            const got = rows[i];
-            try std.testing.expectEqual(want.values.len, got.values.len);
-            for (want.values, got.values) |e, v| try expectValueEqual(e, v);
-            i += 1;
-        }
-    }
-}
-
-/// A `raw` filter producer that returns the ranges in `ctx` (a `*const []const RowRange`).
-fn fixedRanges(ctx: *anyopaque, ci: ?*const format.ColumnIndex, oi: *const format.OffsetIndex, rg_num_rows: u64, allocator: std.mem.Allocator) anyerror!page_filter.RowRanges {
-    _ = ci;
-    _ = oi;
-    _ = rg_num_rows;
-    const ranges: *const []const RowRange = @ptrCast(@alignCast(ctx));
-    return page_filter.RowRanges.fromUnsorted(allocator, ranges.*);
-}
-
-fn rangesFilter(column: usize, ranges: *const []const RowRange) parquet.ColumnFilter {
-    return page_filter.raw(column, fixedRanges, @ptrCast(@constCast(ranges)));
-}
-
 /// Writes `num_rows` rows in row groups of 10 with columns
 ///   0: id (int32)
 ///   1: values, an optional list of int32: null when i % 7 == 3, otherwise i % 4 items
@@ -551,16 +486,16 @@ test "page index: readRowsFiltered on a list leaf keeps the rows of matching pag
     defer reader.deinit();
 
     // Items 150..260 are in rows 15..26, in pages 1 (rows 10..20) and 2 (rows 20..30).
-    try expectFilteredRows(allocator, &reader, &.{page_filter.betweenI32(1, 150, 260)}, &.{.{ .first = 10, .last = 30 }});
+    try helpers.expectFilteredRows(&reader, &.{page_filter.betweenI32(1, 150, 260)}, &.{.{ .first = 10, .last = 30 }});
     // A filter on the inner list's leaf: items 1210..1211 are in row 12, in page 1.
-    try expectFilteredRows(allocator, &reader, &.{page_filter.betweenI32(2, 1210, 1211)}, &.{.{ .first = 10, .last = 20 }});
+    try helpers.expectFilteredRows(&reader, &.{page_filter.betweenI32(2, 1210, 1211)}, &.{.{ .first = 10, .last = 20 }});
     // Both filters: their rows intersect.
-    try expectFilteredRows(allocator, &reader, &.{
+    try helpers.expectFilteredRows(&reader, &.{
         page_filter.betweenI32(1, 150, 260),
         page_filter.betweenI32(2, 1210, 1211),
     }, &.{.{ .first = 10, .last = 20 }});
     // No item is above 600.
-    try expectFilteredRows(allocator, &reader, &.{page_filter.cmpI32(1, .gt, 600)}, &.{});
+    try helpers.expectFilteredRows(&reader, &.{page_filter.cmpI32(1, .gt, 600)}, &.{});
 }
 
 test "page index: readRowsFiltered on list columns keeps rows inside and across pages" {
@@ -579,11 +514,11 @@ test "page index: readRowsFiltered on list columns keeps rows inside and across 
         .{ .first = 41, .last = 42 },
         .{ .first = 59, .last = 60 },
     };
-    try expectFilteredRows(allocator, &reader, &.{rangesFilter(1, &ranges)}, ranges);
-    try expectFilteredRows(allocator, &reader, &.{rangesFilter(2, &ranges)}, ranges);
+    try helpers.expectFilteredRows(&reader, &.{helpers.rangesFilter(1, &ranges)}, ranges);
+    try helpers.expectFilteredRows(&reader, &.{helpers.rangesFilter(2, &ranges)}, ranges);
     // With a filter on id < 50 (pages 0 to 4), the last row is dropped.
-    try expectFilteredRows(allocator, &reader, &.{
-        rangesFilter(2, &ranges),
+    try helpers.expectFilteredRows(&reader, &.{
+        helpers.rangesFilter(2, &ranges),
         page_filter.cmpI32(0, .lt, 50),
     }, ranges[0..4]);
 }
@@ -600,17 +535,17 @@ test "page index: readRowsFiltered on a struct column" {
     defer reader.deinit();
 
     // s.a in 9000..17000: rows 9..17, in pages 1 (rows 8..16) and 2 (rows 16..24).
-    try expectFilteredRows(allocator, &reader, &.{page_filter.betweenI64(1, 9000, 17000)}, &.{.{ .first = 8, .last = 24 }});
+    try helpers.expectFilteredRows(&reader, &.{page_filter.betweenI64(1, 9000, 17000)}, &.{.{ .first = 8, .last = 24 }});
     // s.b >= "b030": rows 31.. in pages 3 (rows 24..32) and 4 (rows 32..40).
-    try expectFilteredRows(allocator, &reader, &.{page_filter.cmpBytes(2, .ge, "b030")}, &.{.{ .first = 24, .last = 40 }});
+    try helpers.expectFilteredRows(&reader, &.{page_filter.cmpBytes(2, .ge, "b030")}, &.{.{ .first = 24, .last = 40 }});
     // Partial pages on s.b, intersected with s.a < 20000 (pages 0 to 2).
     const ranges: []const RowRange = &.{
         .{ .first = 1, .last = 3 },
         .{ .first = 6, .last = 11 },
         .{ .first = 30, .last = 32 },
     };
-    try expectFilteredRows(allocator, &reader, &.{
-        rangesFilter(2, &ranges),
+    try helpers.expectFilteredRows(&reader, &.{
+        helpers.rangesFilter(2, &ranges),
         page_filter.cmpI64(1, .lt, 20000),
     }, ranges[0..2]);
 }
@@ -627,9 +562,9 @@ test "page index: readRowsFiltered on a map column" {
     defer reader.deinit();
 
     // Keys "k020".."k035" are in pages 2 (rows 20..30) and 3 (rows 30..40).
-    try expectFilteredRows(allocator, &reader, &.{page_filter.betweenBytes(1, "k020", "k035")}, &.{.{ .first = 20, .last = 40 }});
+    try helpers.expectFilteredRows(&reader, &.{page_filter.betweenBytes(1, "k020", "k035")}, &.{.{ .first = 20, .last = 40 }});
     // Values 105..112 are in rows 10 and 11, in page 1.
-    try expectFilteredRows(allocator, &reader, &.{page_filter.betweenI32(2, 105, 112)}, &.{.{ .first = 10, .last = 20 }});
+    try helpers.expectFilteredRows(&reader, &.{page_filter.betweenI32(2, 105, 112)}, &.{.{ .first = 10, .last = 20 }});
     // Partial pages on the map's value leaf.
     const ranges: []const RowRange = &.{
         .{ .first = 0, .last = 1 },
@@ -637,7 +572,7 @@ test "page index: readRowsFiltered on a map column" {
         .{ .first = 39, .last = 40 },
         .{ .first = 44, .last = 47 },
     };
-    try expectFilteredRows(allocator, &reader, &.{rangesFilter(2, &ranges)}, ranges);
+    try helpers.expectFilteredRows(&reader, &.{helpers.rangesFilter(2, &ranges)}, ranges);
 }
 
 const NestedSchema = enum { lists, record, map };
@@ -741,28 +676,6 @@ fn writeNestedFile(allocator: std.mem.Allocator, schema: NestedSchema, num_rows:
     return writer.toOwnedSlice();
 }
 
-/// Checks that every leaf column of row group 0 has an offset index of two or more pages whose
-/// first rows start at 0 and increase, and a column index with one entry per page.
-fn expectWriterPages(allocator: std.mem.Allocator, reader: *parquet.DynamicReader) !void {
-    const rg = &reader.metadata.row_groups[0];
-    var pir = @import("../core/page_index_reader.zig").PageIndexReader.init(allocator, reader.getSource());
-    for (rg.columns) |*chunk| {
-        var oi = (try pir.readOffsetIndex(chunk)) orelse return error.TestExpectedOffsetIndex;
-        defer oi.deinit(allocator);
-        var ci = (try pir.readColumnIndex(chunk)) orelse return error.TestExpectedColumnIndex;
-        defer ci.deinit(allocator);
-        const pages = oi.page_locations;
-        try std.testing.expect(pages.len >= 2);
-        try std.testing.expectEqual(pages.len, ci.null_pages.len);
-        try std.testing.expectEqual(@as(i64, 0), pages[0].first_row_index);
-        for (pages[1..], pages[0 .. pages.len - 1]) |p, prev| {
-            try std.testing.expect(p.first_row_index > prev.first_row_index);
-            try std.testing.expectEqual(prev.offset + prev.compressed_page_size, p.offset);
-        }
-        try std.testing.expect(pages[pages.len - 1].first_row_index < rg.num_rows);
-    }
-}
-
 /// The rows of the pages of leaf `column` whose int32 [min, max] overlaps [lo, hi], from the
 /// file's page index.
 fn overlappingPageRows(allocator: std.mem.Allocator, reader: *parquet.DynamicReader, column: usize, lo: i32, hi: i32) ![]RowRange {
@@ -785,14 +698,6 @@ fn overlappingPageRows(allocator: std.mem.Allocator, reader: *parquet.DynamicRea
     return out.toOwnedSlice(allocator);
 }
 
-fn expectRowsEqual(want: []const Row, got: []const Row) !void {
-    try std.testing.expectEqual(want.len, got.len);
-    for (want, got) |w, g| {
-        try std.testing.expectEqual(w.values.len, g.values.len);
-        for (w.values, g.values) |e, v| try expectValueEqual(e, v);
-    }
-}
-
 test "page index: writer splits nested columns into pages that start at rows" {
     const allocator = std.testing.allocator;
     const num_rows = 300;
@@ -810,11 +715,11 @@ test "page index: writer splits nested columns into pages that start at rows" {
             defer allocator.free(paged);
             var reader = try parquet.openBufferDynamic(allocator, paged, .{});
             defer reader.deinit();
-            try expectWriterPages(allocator, &reader);
+            try helpers.expectWriterPages(&reader);
 
             const got = try reader.readAllRows(0);
             defer freeRows(allocator, got);
-            try expectRowsEqual(want, got);
+            try helpers.expectRowsEqual(want, got);
 
             // Exact row ranges through each leaf column, inside pages and across them.
             const ranges: []const RowRange = &.{
@@ -824,7 +729,7 @@ test "page index: writer splits nested columns into pages that start at rows" {
                 .{ .first = 250, .last = 300 },
             };
             for (0..reader.metadata.row_groups[0].columns.len) |c| {
-                try expectFilteredRows(allocator, &reader, &.{rangesFilter(c, &ranges)}, ranges);
+                try helpers.expectFilteredRows(&reader, &.{helpers.rangesFilter(c, &ranges)}, ranges);
             }
         }
     }
@@ -868,7 +773,7 @@ test "page index: readRowsFiltered keeps the writer's pages that a min/max filte
             var kept: i64 = 0;
             for (expected) |r| kept += @intCast(r.last - r.first);
             try std.testing.expect(kept < 300);
-            try expectFilteredRows(allocator, &reader, &.{page_filter.betweenI32(case.column, case.lo, case.hi)}, expected);
+            try helpers.expectFilteredRows(&reader, &.{page_filter.betweenI32(case.column, case.lo, case.hi)}, expected);
         }
     }
 }
@@ -916,7 +821,7 @@ test "page index: readRowsFiltered reads each range of adjacent selected pages w
         try std.testing.expect(expected.items.len < selected_pages);
 
         source.reads.clearRetainingCapacity();
-        const rows = try reader.readRowsFiltered(0, &.{rangesFilter(1, &ranges)});
+        const rows = try reader.readRowsFiltered(0, &.{helpers.rangesFilter(1, &ranges)});
         freeRows(allocator, rows);
         try std.testing.expectEqual(@as(usize, 124), rows.len);
 
@@ -950,7 +855,7 @@ test "page index: readRowsFiltered returns an error when a page's rows differ fr
     defer reader.deinit();
 
     const ranges: []const RowRange = &.{.{ .first = 2, .last = 4 }};
-    try std.testing.expectError(error.PageRowCountMismatch, reader.readRowsFiltered(0, &.{rangesFilter(1, &ranges)}));
+    try std.testing.expectError(error.PageRowCountMismatch, reader.readRowsFiltered(0, &.{helpers.rangesFilter(1, &ranges)}));
 }
 
 /// A V1 data page of a required list of required int32 (maximum repetition and definition

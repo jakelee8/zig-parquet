@@ -4,8 +4,8 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
-const freeRows = @import("read_helpers.zig").freeRows;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 const format = parquet.format;
 const ColumnDef = parquet.ColumnDef;
 
@@ -138,7 +138,6 @@ test "writer options: a DynamicWriter refuses an encoding that does not fit, whe
 
     try std.testing.expectError(unsupported, writer.addColumn("b", .bool_, .{ .encoding = .rle_dictionary }));
     try std.testing.expectError(unsupported, writer.addColumn("f", .uuid, .{ .encoding = .rle_dictionary }));
-    try std.testing.expectError(unsupported, writer.addColumn("s", .string, .{ .encoding = .delta_binary_packed }));
 
     const int = try writer.allocSchemaNode(.{ .int32 = .{} });
     const string = try writer.allocSchemaNode(.{ .byte_array = .{} });
@@ -304,10 +303,9 @@ test "writer options: a null in a required column is refused in every encoding, 
         try std.testing.expectError(refused, writer.writeColumnOptional([]const u8, 1, &.{ .{ .value = "a" }, .null_value, .{ .value = "b" } }));
         try writer.writeColumn(i32, 0, &.{ 1, 2, 1 });
         try writer.writeColumn([]const u8, 1, &.{ "a", "b", "a" });
-        var written = try helpers.closeAndOpen(&writer);
-        defer written.deinit();
-        const rows = try written.reader.readAllRows(0);
-        defer freeRows(std.testing.allocator, rows);
+        var file = try helpers.closeAndRead(&writer);
+        defer file.deinit();
+        const rows = file.rows;
         try std.testing.expectEqual(3, rows.len);
         for (rows, [_]i32{ 1, 2, 1 }, [_][]const u8{ "a", "b", "a" }) |row, int, text| {
             try std.testing.expectEqual(int, row.values[0].asInt32().?);

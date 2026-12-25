@@ -8,10 +8,8 @@
 const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
-const freeRows = @import("read_helpers.zig").freeRows;
-const format = parquet.format;
-const page_filter = parquet.page_filter;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 const Value = parquet.Value;
 const Row = parquet.Row;
 const Optional = parquet.Optional;
@@ -20,99 +18,6 @@ const RowRange = @import("../core/row_ranges.zig").RowRange;
 const MapEntry = @import("../core/map_encoder.zig").MapEntry;
 
 // -- Helpers --
-
-fn expectValueEqual(expected: Value, actual: Value) !void {
-    try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
-    switch (expected) {
-        .bytes_val => |x| try std.testing.expectEqualStrings(x, actual.bytes_val),
-        .fixed_bytes_val => |x| try std.testing.expectEqualStrings(x, actual.fixed_bytes_val),
-        .list_val => |x| {
-            try std.testing.expectEqual(x.len, actual.list_val.len);
-            for (x, actual.list_val) |e, v| try expectValueEqual(e, v);
-        },
-        .map_val => |x| {
-            try std.testing.expectEqual(x.len, actual.map_val.len);
-            for (x, actual.map_val) |e, v| {
-                try expectValueEqual(e.key, v.key);
-                try expectValueEqual(e.value, v.value);
-            }
-        },
-        .struct_val => |x| {
-            try std.testing.expectEqual(x.len, actual.struct_val.len);
-            for (x, actual.struct_val) |e, v| {
-                try std.testing.expectEqualStrings(e.name, v.name);
-                try expectValueEqual(e.value, v.value);
-            }
-        },
-        else => try std.testing.expectEqual(expected, actual),
-    }
-}
-
-fn expectRowsEqual(want: []const Row, got: []const Row) !void {
-    try std.testing.expectEqual(want.len, got.len);
-    for (want, got) |w, g| {
-        try std.testing.expectEqual(w.values.len, g.values.len);
-        for (w.values, g.values) |e, v| try expectValueEqual(e, v);
-    }
-}
-
-/// Checks that `readRowsFiltered(0, filters)` returns the rows of `readAllRows(0)` in
-/// `expected` (row ranges, ascending).
-fn expectFilteredRows(reader: *parquet.DynamicReader, filters: []const parquet.ColumnFilter, expected: []const RowRange) !void {
-    const all = try reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, all);
-    const rows = try reader.readRowsFiltered(0, filters);
-    defer freeRows(std.testing.allocator, rows);
-
-    var count: usize = 0;
-    for (expected) |r| count += @intCast(r.last - r.first);
-    try std.testing.expectEqual(count, rows.len);
-    var i: usize = 0;
-    for (expected) |r| {
-        for (r.first..r.last) |row_idx| {
-            const want = all[row_idx];
-            const got = rows[i];
-            try std.testing.expectEqual(want.values.len, got.values.len);
-            for (want.values, got.values) |e, v| try expectValueEqual(e, v);
-            i += 1;
-        }
-    }
-}
-
-/// A `raw` filter producer that returns the ranges in `ctx` (a `*const []const RowRange`).
-fn fixedRanges(ctx: *anyopaque, ci: ?*const format.ColumnIndex, oi: *const format.OffsetIndex, rg_num_rows: u64, allocator: std.mem.Allocator) anyerror!page_filter.RowRanges {
-    _ = ci;
-    _ = oi;
-    _ = rg_num_rows;
-    const ranges: *const []const RowRange = @ptrCast(@alignCast(ctx));
-    return page_filter.RowRanges.fromUnsorted(allocator, ranges.*);
-}
-
-fn rangesFilter(column: usize, ranges: *const []const RowRange) parquet.ColumnFilter {
-    return page_filter.raw(column, fixedRanges, @ptrCast(@constCast(ranges)));
-}
-
-/// Checks that every leaf column of row group 0 has an offset index of two or more pages whose
-/// first rows start at 0 and increase, and a column index with one entry per page.
-fn expectWriterPages(allocator: std.mem.Allocator, reader: *parquet.DynamicReader) !void {
-    const rg = &reader.metadata.row_groups[0];
-    var pir = parquet.PageIndexReader.init(allocator, reader.getSource());
-    for (rg.columns) |*chunk| {
-        var oi = (try pir.readOffsetIndex(chunk)) orelse return error.TestExpectedOffsetIndex;
-        defer oi.deinit(allocator);
-        var ci = (try pir.readColumnIndex(chunk)) orelse return error.TestExpectedColumnIndex;
-        defer ci.deinit(allocator);
-        const pages = oi.page_locations;
-        try std.testing.expect(pages.len >= 2);
-        try std.testing.expectEqual(pages.len, ci.null_pages.len);
-        try std.testing.expectEqual(@as(i64, 0), pages[0].first_row_index);
-        for (pages[1..], pages[0 .. pages.len - 1]) |p, prev| {
-            try std.testing.expect(p.first_row_index > prev.first_row_index);
-            try std.testing.expectEqual(prev.offset + prev.compressed_page_size, p.offset);
-        }
-        try std.testing.expect(pages[pages.len - 1].first_row_index < rg.num_rows);
-    }
-}
 
 /// Checks that no column chunk of row group 0 has a page index.
 fn expectNoPageIndex(reader: *parquet.DynamicReader) !void {
@@ -142,13 +47,13 @@ fn expectPagedMatchesSingle(allocator: std.mem.Allocator, single: []const u8, pa
 
     var reader = try parquet.openBufferDynamic(allocator, paged, .{});
     defer reader.deinit();
-    try expectWriterPages(allocator, &reader);
+    try helpers.expectWriterPages(&reader);
     const got = try reader.readAllRows(0);
     defer freeRows(std.testing.allocator, got);
-    try expectRowsEqual(want, got);
+    try helpers.expectRowsEqual(want, got);
 
     for (0..reader.metadata.row_groups[0].columns.len) |c| {
-        try expectFilteredRows(&reader, &.{rangesFilter(c, &test_ranges)}, test_ranges);
+        try helpers.expectFilteredRows(&reader, &.{helpers.rangesFilter(c, &test_ranges)}, test_ranges);
     }
 }
 
@@ -296,31 +201,31 @@ test "writer page index: typed Writer rows match the values written" {
     // Row 11: big 11000, flag null, name "n11", values [110, null, 112], tags ["t11_0", "t11_1"],
     // s {a 11000, b "b000"}, m {"k11_0": 110, "k11_1": 111, "k11_2": null}.
     const row = rows[11].values;
-    try expectValueEqual(.{ .int32_val = 11 }, row[0]);
-    try expectValueEqual(.{ .int64_val = 11000 }, row[1]);
-    try expectValueEqual(.{ .double_val = 2 }, row[2]);
-    try expectValueEqual(.{ .float_val = 5.5 }, row[3]);
-    try expectValueEqual(.null_val, row[4]);
-    try expectValueEqual(.{ .bytes_val = "n11" }, row[5]);
+    try helpers.expectValueEqual(.{ .int32_val = 11 }, row[0]);
+    try helpers.expectValueEqual(.{ .int64_val = 11000 }, row[1]);
+    try helpers.expectValueEqual(.{ .double_val = 2 }, row[2]);
+    try helpers.expectValueEqual(.{ .float_val = 5.5 }, row[3]);
+    try helpers.expectValueEqual(.null_val, row[4]);
+    try helpers.expectValueEqual(.{ .bytes_val = "n11" }, row[5]);
     var code: [4]u8 = undefined;
     std.mem.writeInt(u32, &code, 11, .big);
-    try expectValueEqual(.{ .fixed_bytes_val = &code }, row[6]);
-    try expectValueEqual(.{ .list_val = &.{ .{ .int32_val = 110 }, .null_val, .{ .int32_val = 112 } } }, row[7]);
-    try expectValueEqual(.{ .list_val = &.{ .{ .bytes_val = "t11_0" }, .{ .bytes_val = "t11_1" } } }, row[8]);
-    try expectValueEqual(.{ .struct_val = &.{
+    try helpers.expectValueEqual(.{ .fixed_bytes_val = &code }, row[6]);
+    try helpers.expectValueEqual(.{ .list_val = &.{ .{ .int32_val = 110 }, .null_val, .{ .int32_val = 112 } } }, row[7]);
+    try helpers.expectValueEqual(.{ .list_val = &.{ .{ .bytes_val = "t11_0" }, .{ .bytes_val = "t11_1" } } }, row[8]);
+    try helpers.expectValueEqual(.{ .struct_val = &.{
         .{ .name = "a", .value = .{ .int64_val = 11000 } },
         .{ .name = "b", .value = .{ .bytes_val = "b000" } },
     } }, row[9]);
-    try expectValueEqual(.{ .map_val = &.{
+    try helpers.expectValueEqual(.{ .map_val = &.{
         .{ .key = .{ .bytes_val = "k11_0" }, .value = .{ .int32_val = 110 } },
         .{ .key = .{ .bytes_val = "k11_1" }, .value = .{ .int32_val = 111 } },
         .{ .key = .{ .bytes_val = "k11_2" }, .value = .null_val },
     } }, row[10]);
     // Row 3: values is null; row 7: name and s are null; row 13: m is null.
-    try expectValueEqual(.null_val, rows[3].values[7]);
-    try expectValueEqual(.null_val, rows[7].values[5]);
-    try expectValueEqual(.null_val, rows[7].values[9]);
-    try expectValueEqual(.null_val, rows[13].values[10]);
+    try helpers.expectValueEqual(.null_val, rows[3].values[7]);
+    try helpers.expectValueEqual(.null_val, rows[7].values[5]);
+    try helpers.expectValueEqual(.null_val, rows[7].values[9]);
+    try helpers.expectValueEqual(.null_val, rows[13].values[10]);
 }
 
 test "writer page index: typed Writer writes levels that match required list, struct and map fields" {
@@ -340,23 +245,22 @@ test "writer page index: typed Writer writes levels that match required list, st
     try writer.writeStructField(i32, 1, 0, &.{ 5, 6, 7 }, &.{ false, false, false });
     const entries = [_]MapEntry(i32, i64){ .{ .key = 1, .value = .{ .value = 10 } }, .{ .key = 2, .value = .{ .value = 20 } } };
     try writer.writeMapColumn(i32, i64, 2, &.{ .{ .value = &entries }, .{ .value = &.{} }, .{ .value = entries[1..] } });
-    var written = try helpers.closeAndOpen(&writer);
-    defer written.deinit();
-    try expectWriterPages(allocator, &written.reader);
-    const rows = try written.reader.readAllRows(0);
-    defer freeRows(std.testing.allocator, rows);
+    var file = try helpers.closeAndRead(&writer);
+    defer file.deinit();
+    try helpers.expectWriterPages(&file.written.reader);
+    const rows = file.rows;
     try std.testing.expectEqual(@as(usize, 3), rows.len);
-    try expectValueEqual(.{ .list_val = &.{ .{ .int32_val = 1 }, .{ .int32_val = 2 } } }, rows[0].values[0]);
-    try expectValueEqual(.{ .list_val = &.{} }, rows[1].values[0]);
-    try expectValueEqual(.{ .list_val = &.{.{ .int32_val = 2 }} }, rows[2].values[0]);
+    try helpers.expectValueEqual(.{ .list_val = &.{ .{ .int32_val = 1 }, .{ .int32_val = 2 } } }, rows[0].values[0]);
+    try helpers.expectValueEqual(.{ .list_val = &.{} }, rows[1].values[0]);
+    try helpers.expectValueEqual(.{ .list_val = &.{.{ .int32_val = 2 }} }, rows[2].values[0]);
     for (rows, [_]i32{ 5, 6, 7 }) |row, a| {
-        try expectValueEqual(.{ .struct_val = &.{.{ .name = "a", .value = .{ .int32_val = a } }} }, row.values[1]);
+        try helpers.expectValueEqual(.{ .struct_val = &.{.{ .name = "a", .value = .{ .int32_val = a } }} }, row.values[1]);
     }
-    try expectValueEqual(.{ .map_val = &.{
+    try helpers.expectValueEqual(.{ .map_val = &.{
         .{ .key = .{ .int32_val = 1 }, .value = .{ .int64_val = 10 } },
         .{ .key = .{ .int32_val = 2 }, .value = .{ .int64_val = 20 } },
     } }, rows[0].values[2]);
-    try expectValueEqual(.{ .map_val = &.{} }, rows[1].values[2]);
+    try helpers.expectValueEqual(.{ .map_val = &.{} }, rows[1].values[2]);
 }
 
 test "writer page index: typed Writer rejects nulls in required list, struct and map fields" {
@@ -580,7 +484,7 @@ fn expectDefaultPages(bytes: []const u8) !void {
     }
     // Reading through the page index checks that each page holds the rows it names.
     const ranges: []const RowRange = &.{.{ .first = 0, .last = paged_rows }};
-    const rows = try reader.readRowsFiltered(0, &.{rangesFilter(2, &ranges)});
+    const rows = try reader.readRowsFiltered(0, &.{helpers.rangesFilter(2, &ranges)});
     defer freeRows(std.testing.allocator, rows);
     try std.testing.expectEqual(paged_rows, rows.len);
     var buf: [24]u8 = undefined;

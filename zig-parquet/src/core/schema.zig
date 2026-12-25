@@ -544,6 +544,12 @@ test "SchemaNode levels and leaf columns of nested types" {
         .{ .name = "name", .node = &bytes_node },
     } } };
     const list_of_struct = SchemaNode{ .list = &struct_node };
+    const struct_with_list = SchemaNode{ .struct_ = .{ .fields = &.{
+        .{ .name = "id", .node = &int_node },
+        .{ .name = "tags", .node = &list_node },
+    } } };
+    const map_of_list = SchemaNode{ .map = .{ .key = &bytes_node, .value = &list_node } };
+    const opt_map_of_list = SchemaNode{ .optional = &map_of_list };
 
     const cases = [_]struct { node: *const SchemaNode, def: u8, rep: u8, leaves: usize }{
         .{ .node = &int_node, .def = 0, .rep = 0, .leaves = 1 },
@@ -553,6 +559,10 @@ test "SchemaNode levels and leaf columns of nested types" {
         .{ .node = &opt_map, .def = 3, .rep = 1, .leaves = 2 },
         .{ .node = &struct_node, .def = 0, .rep = 0, .leaves = 2 },
         .{ .node = &list_of_struct, .def = 1, .rep = 1, .leaves = 2 },
+        // list(1) + optional(1) in a field
+        .{ .node = &struct_with_list, .def = 2, .rep = 1, .leaves = 2 },
+        // optional(1) + map(1) + list(1) + optional(1)
+        .{ .node = &opt_map_of_list, .def = 4, .rep = 2, .leaves = 2 },
     };
     for (cases) |case| {
         const levels = try case.node.computeLevels();

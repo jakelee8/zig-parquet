@@ -48,7 +48,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
                 col_idx,
                 leaves.path(col_idx),
                 helpers.physicalTypeToString(meta.type_),
-                helpers.codecToString(meta.codec),
+                parquet.internals.compress.codecName(meta.codec),
             });
 
             try stdout.writeAll("         encodings: ");

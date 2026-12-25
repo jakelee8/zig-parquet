@@ -8,8 +8,8 @@ const parquet = @import("../lib.zig");
 const CallbackReader = parquet.io.CallbackReader;
 const CallbackWriter = parquet.io.CallbackWriter;
 const SeekableReader = parquet.SeekableReader;
-const read_helpers = @import("read_helpers.zig");
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 
 /// In-memory source for testing CallbackReader.
 /// Wraps a byte slice and exposes it through function pointers.

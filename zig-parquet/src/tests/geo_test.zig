@@ -1,13 +1,14 @@
 //! Geospatial type tests
 //!
-//! Tests for GEOMETRY/GEOGRAPHY logical types, WKB parsing,
-//! bounding box computation, and geospatial statistics.
+//! Tests for GEOMETRY/GEOGRAPHY logical types and for the bounding box that the writer puts
+//! into the GeoParquet metadata. The tests of WKB, bounding boxes and that metadata are in
+//! core/geo.
 
 const std = @import("std");
 const format = @import("../core/format.zig");
-const geo = @import("../core/geo/mod.zig");
 const schema = @import("../core/schema.zig");
 const column_def = @import("../core/column_def.zig");
+const parquet = @import("../lib.zig");
 
 // =============================================================================
 // Format Type Tests
@@ -78,147 +79,13 @@ test "SchemaNode geography with CRS" {
 }
 
 // =============================================================================
-// GeoParquet Metadata Tests
-// =============================================================================
-
-test "GeoParquet generateMetadata" {
-    const allocator = std.testing.allocator;
-
-    const columns = [_]geo.GeoColumnInfo{
-        .{
-            .name = "geometry",
-            .crs = "OGC:CRS84",
-            .bbox = .{
-                .xmin = -122.4,
-                .ymin = 37.8,
-                .xmax = -122.3,
-                .ymax = 37.9,
-            },
-            .geometry_types = &[_]i32{ 1, 3, 6 },
-        },
-    };
-
-    const json = try geo.generateMetadata(allocator, &columns, null);
-    defer allocator.free(json);
-
-    // Verify JSON structure
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"version\":\"1.1.0\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"primary_column\":\"geometry\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"encoding\":\"WKB\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"crs\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"bbox\"") != null);
-}
-
-// =============================================================================
-// BoundingBoxBuilder Tests (using format.BoundingBox from WKB parsing)
+// Writer Bbox Tracking Tests
 // =============================================================================
 
 /// WKB of the little-endian XY Point (x, y).
 fn wkbPoint(x: f64, y: f64) [21]u8 {
     return [_]u8{ 0x01, 0x01, 0x00, 0x00, 0x00 } ++ @as([8]u8, @bitCast(x)) ++ @as([8]u8, @bitCast(y));
 }
-
-test "BoundingBoxBuilder single point" {
-    const wkb_data = wkbPoint(10.0, 20.0);
-
-    var builder = geo.BoundingBoxBuilder.init();
-
-    builder.update(&wkb_data);
-
-    const bbox = builder.build();
-    try std.testing.expect(bbox != null);
-    try std.testing.expectApproxEqAbs(@as(f64, 10.0), bbox.?.xmin, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 10.0), bbox.?.xmax, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 20.0), bbox.?.ymin, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 20.0), bbox.?.ymax, 0.0001);
-    try std.testing.expect(bbox.?.zmin == null);
-    try std.testing.expect(bbox.?.zmax == null);
-}
-
-test "BoundingBoxBuilder has no box without a valid geometry" {
-    var builder = geo.BoundingBoxBuilder.init();
-    try std.testing.expect(builder.build() == null);
-
-    // Invalid: too short
-    const invalid = [_]u8{ 0x01, 0x01 };
-    builder.update(&invalid);
-
-    try std.testing.expect(!builder.is_valid);
-    try std.testing.expect(builder.build() == null);
-}
-
-// =============================================================================
-// WKB Parsing Tests
-// =============================================================================
-
-test "WkbGeometryBounder parse Point XY" {
-    const allocator = std.testing.allocator;
-
-    const wkb_data = wkbPoint(1.0, 2.0);
-
-    var bounder = geo.WkbGeometryBounder.init();
-
-    try bounder.mergeGeometry(&wkb_data);
-
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), bounder.min[0], 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), bounder.max[0], 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 2.0), bounder.min[1], 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 2.0), bounder.max[1], 0.0001);
-
-    // Check geometry types
-    const types = try bounder.getGeometryTypes(allocator);
-    defer allocator.free(types);
-    try std.testing.expectEqual(@as(usize, 1), types.len);
-    try std.testing.expectEqual(@as(i32, 1), types[0]); // Point = 1
-}
-
-test "WkbGeometryBounder parse LineString XY" {
-    const allocator = std.testing.allocator;
-
-    // WKB LineString with 3 points: (0,0), (10,5), (20,10)
-    var wkb_data: [1 + 4 + 4 + 3 * 16]u8 = undefined;
-    var pos: usize = 0;
-
-    // Endian
-    wkb_data[pos] = 0x01;
-    pos += 1;
-
-    // Type = 2 (LineString XY)
-    std.mem.writeInt(u32, wkb_data[pos..][0..4], 2, .little);
-    pos += 4;
-
-    // Num points = 3
-    std.mem.writeInt(u32, wkb_data[pos..][0..4], 3, .little);
-    pos += 4;
-
-    // Points
-    const coords = [_][2]f64{ .{ 0, 0 }, .{ 10, 5 }, .{ 20, 10 } };
-    for (coords) |c| {
-        @memcpy(wkb_data[pos..][0..8], &@as([8]u8, @bitCast(c[0])));
-        pos += 8;
-        @memcpy(wkb_data[pos..][0..8], &@as([8]u8, @bitCast(c[1])));
-        pos += 8;
-    }
-
-    var bounder = geo.WkbGeometryBounder.init();
-
-    try bounder.mergeGeometry(&wkb_data);
-
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), bounder.min[0], 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 20.0), bounder.max[0], 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.0), bounder.min[1], 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 10.0), bounder.max[1], 0.0001);
-
-    const types = try bounder.getGeometryTypes(allocator);
-    defer allocator.free(types);
-    try std.testing.expectEqual(@as(i32, 2), types[0]); // LineString = 2
-}
-
-// =============================================================================
-// Writer Bbox Tracking Tests
-// =============================================================================
-
-const parquet = @import("../lib.zig");
 
 test "Writer tracks bbox for geometry column" {
     const allocator = std.testing.allocator;

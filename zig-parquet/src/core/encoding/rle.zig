@@ -100,12 +100,6 @@ pub fn decodeDefLevels(allocator: std.mem.Allocator, data: []const u8, bit_width
     return result;
 }
 
-/// Decode definition or repetition levels as raw u32 values
-/// Use this for nested schemas where max_def_level > 1 and you need actual level values
-pub fn decodeLevels(allocator: std.mem.Allocator, data: []const u8, bit_width: u5, num_values: usize) ![]u32 {
-    return decode(allocator, data, bit_width, num_values);
-}
-
 /// Decode pure bit-packed levels (without RLE hybrid wrapper)
 /// This is used for old Parquet files that use BIT_PACKED encoding for definition/repetition levels
 /// Unlike RLE hybrid, this format has no length prefix and no indicator bytes - just raw bit-packed values

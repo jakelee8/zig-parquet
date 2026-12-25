@@ -188,10 +188,12 @@ fn leafNode(handle: *RowWriterHandle, info: TypeInfo) ?*const anyopaque {
         .float_ => .{ .float = .{ .logical = info.logical } },
         .double_ => .{ .double = .{ .logical = info.logical } },
         .bytes => .{ .byte_array = .{ .logical = info.logical } },
-        .fixed_bytes => .{ .fixed_len_byte_array = .{
-            .len = safe.castTo(u32, info.type_length orelse 0) catch unreachable, // type_length is at most 16
-            .logical = info.logical,
-        } },
+        .fixed_bytes => .{
+            .fixed_len_byte_array = .{
+                .len = safe.castTo(u32, info.type_length orelse 0) catch unreachable, // type_length is at most 16
+                .logical = info.logical,
+            },
+        },
         .nested => return null,
     });
 }

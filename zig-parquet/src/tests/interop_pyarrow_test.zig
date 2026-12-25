@@ -9,9 +9,9 @@ const parquet = @import("../lib.zig");
 const format = parquet.format;
 const Optional = parquet.Optional;
 const Interval = parquet.types.Interval;
-const read_helpers = @import("read_helpers.zig");
-const TestFile = read_helpers.TestFile;
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 const output_dir = "../test-files-arrow/interop";
 
@@ -260,7 +260,14 @@ test "PyArrow interop: write TimestampInt96" {
     };
 
     const result = try column_writer.writeColumnChunkInt96OptionalWithPathArray(
-        allocator, writer, &.{"ts"}, &nano_vals, true, 4, .uncompressed, true,
+        allocator,
+        writer,
+        &.{"ts"},
+        &nano_vals,
+        true,
+        4,
+        .uncompressed,
+        true,
     );
     try ft.flush();
 
@@ -681,8 +688,7 @@ test "PyArrow interop: write nested" {
     defer dw.deinit();
 
     // int_list: optional list of int32
-    const list_node = try dw.allocSchemaNode(.{ .optional =
-        try dw.allocSchemaNode(.{ .list = try dw.allocSchemaNode(.{ .int32 = .{} }) }) });
+    const list_node = try dw.allocSchemaNode(.{ .optional = try dw.allocSchemaNode(.{ .list = try dw.allocSchemaNode(.{ .int32 = .{} }) }) });
     try dw.addColumnNested("int_list", list_node, .{});
 
     // point: struct { x: i32, y: i32 }

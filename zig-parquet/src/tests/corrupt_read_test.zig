@@ -17,11 +17,10 @@
 const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
-const page_filter = parquet.page_filter;
 const RowRange = @import("../core/row_ranges.zig").RowRange;
 const test_util = @import("../core/test_util.zig");
-const read_helpers = @import("read_helpers.zig");
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 
 const roots = [_][]const u8{ "../test-files-arrow", "../test-files-wild" };
 
@@ -217,18 +216,10 @@ fn readAllPaths(allocator: std.mem.Allocator, bytes: []const u8, totals: *Totals
         if (!all_indexed or rg.num_rows < 2) continue;
         const n: u64 = @intCast(rg.num_rows); // the footer is undamaged and rg.num_rows >= 2
         const ranges: []const RowRange = &.{ .{ .first = 0, .last = n / 2 }, .{ .first = n / 2 + n / 4, .last = n / 2 + n / 4 + 1 } };
-        const filter = page_filter.raw(0, fixedRanges, @ptrCast(@constCast(&ranges)));
+        const filter = helpers.rangesFilter(0, &ranges);
         totals.reads += 1;
         if (reader.readRowsFiltered(i, &.{filter})) |rows| {
             freeRows(allocator, rows);
         } else |_| totals.read_errors += 1;
     }
-}
-
-fn fixedRanges(ctx: *anyopaque, ci: ?*const parquet.format.ColumnIndex, oi: *const parquet.format.OffsetIndex, rg_num_rows: u64, allocator: std.mem.Allocator) anyerror!page_filter.RowRanges {
-    _ = ci;
-    _ = oi;
-    _ = rg_num_rows;
-    const ranges: *const []const RowRange = @ptrCast(@alignCast(ctx));
-    return page_filter.RowRanges.fromUnsorted(allocator, ranges.*);
 }

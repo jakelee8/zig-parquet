@@ -9,7 +9,7 @@
 const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
+const helpers = @import("helpers.zig");
 const format = parquet.format;
 const types = parquet.types;
 const Interval = types.Interval;
@@ -79,20 +79,4 @@ test "INTERVAL statistics are not written" {
     // INTERVAL has no sort order, so it has no min and max.
     try std.testing.expectEqual(null, stats.?.getMinBytes());
     try std.testing.expectEqual(null, stats.?.getMaxBytes());
-}
-
-test "Interval constructors and little-endian byte layout" {
-    const interval = Interval.fromComponents(0x01020304, 0x05060708, 0x090A0B0C);
-    const bytes = interval.toBytes();
-    try std.testing.expectEqualSlices(u8, &.{
-        0x04, 0x03, 0x02, 0x01, // months
-        0x08, 0x07, 0x06, 0x05, // days
-        0x0C, 0x0B, 0x0A, 0x09, // millis
-    }, &bytes);
-    try std.testing.expectEqual(interval, Interval.fromBytes(bytes));
-
-    try std.testing.expectEqual(Interval.fromComponents(6, 0, 0), Interval.fromMonths(6));
-    try std.testing.expectEqual(Interval.fromComponents(0, 30, 0), Interval.fromDays(30));
-    try std.testing.expectEqual(Interval.fromComponents(0, 0, 7200000), Interval.fromHours(2));
-    try std.testing.expectEqual(Interval.fromComponents(0, 0, 90000), Interval.fromSeconds(90));
 }

@@ -276,19 +276,6 @@ pub const ColumnReads = struct {
     }
 };
 
-pub fn codecToString(codec: parquet.format.CompressionCodec) []const u8 {
-    return switch (codec) {
-        .uncompressed => "UNCOMPRESSED",
-        .snappy => "SNAPPY",
-        .gzip => "GZIP",
-        .lzo => "LZO",
-        .brotli => "BROTLI",
-        .lz4 => "LZ4",
-        .zstd => "ZSTD",
-        .lz4_raw => "LZ4_RAW",
-    };
-}
-
 pub fn physicalTypeToString(t: parquet.format.PhysicalType) []const u8 {
     return switch (t) {
         .boolean => "BOOLEAN",

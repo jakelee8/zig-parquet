@@ -171,7 +171,7 @@ fn printColumnDetail(
         try helpers.printEncodings(stdout, meta.encodings);
         try stdout.writeAll("\n");
 
-        try stdout.print("    Codec:        {s}\n", .{helpers.codecToString(meta.codec)});
+        try stdout.print("    Codec:        {s}\n", .{parquet.internals.compress.codecName(meta.codec)});
         try stdout.print("    Values:       {}\n", .{meta.num_values});
         try stdout.print("    Compressed:   {} bytes\n", .{meta.total_compressed_size});
         try stdout.print("    Uncompressed: {} bytes\n", .{meta.total_uncompressed_size});

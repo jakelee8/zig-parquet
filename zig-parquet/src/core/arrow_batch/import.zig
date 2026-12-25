@@ -287,10 +287,12 @@ pub const ArrowFormatInfo = struct {
             .float => .{ .float = .{} },
             .double => .{ .double = .{} },
             .byte_array => .{ .byte_array = .{ .logical = self.logical_type } },
-            .fixed_len_byte_array => .{ .fixed_len_byte_array = .{
-                .len = safe.castTo(u32, self.type_length orelse 0) catch unreachable, // type_length from parsed format
-                .logical = self.logical_type,
-            } },
+            .fixed_len_byte_array => .{
+                .fixed_len_byte_array = .{
+                    .len = safe.castTo(u32, self.type_length orelse 0) catch unreachable, // type_length from parsed format
+                    .logical = self.logical_type,
+                },
+            },
             .int96 => .{ .int64 = .{} },
         };
     }

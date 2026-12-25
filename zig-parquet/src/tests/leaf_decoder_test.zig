@@ -16,9 +16,9 @@ const leaf_decoder = @import("../core/leaf_decoder.zig");
 const parquet_reader = @import("../core/parquet_reader.zig");
 const test_util = @import("../core/test_util.zig");
 const ArrowArray = parquet.ArrowArray;
-const read_helpers = @import("read_helpers.zig");
-const TestFile = read_helpers.TestFile;
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const TestFile = helpers.TestFile;
+const freeRows = helpers.freeRows;
 
 const roots = [_][]const u8{ "../test-files-arrow", "../test-files-wild" };
 

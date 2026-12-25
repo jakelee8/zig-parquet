@@ -20,21 +20,6 @@ pub fn decodeFloat32Into(data: []const u8, result: []f32) !void {
     return decodeGenericInto(f32, data, result);
 }
 
-/// Decode BYTE_STREAM_SPLIT encoded doubles into pre-allocated buffer
-pub fn decodeFloat64Into(data: []const u8, result: []f64) !void {
-    return decodeGenericInto(f64, data, result);
-}
-
-/// Decode BYTE_STREAM_SPLIT encoded 32-bit integers into pre-allocated buffer
-pub fn decodeInt32Into(data: []const u8, result: []i32) !void {
-    return decodeGenericInto(i32, data, result);
-}
-
-/// Decode BYTE_STREAM_SPLIT encoded 64-bit integers into pre-allocated buffer
-pub fn decodeInt64Into(data: []const u8, result: []i64) !void {
-    return decodeGenericInto(i64, data, result);
-}
-
 /// Decode BYTE_STREAM_SPLIT encoded 16-bit floats into pre-allocated buffer
 pub fn decodeFloat16Into(data: []const u8, result: []f16) !void {
     return decodeGenericInto(f16, data, result);

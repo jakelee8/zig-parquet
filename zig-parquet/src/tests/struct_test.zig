@@ -5,7 +5,7 @@
 const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
+const helpers = @import("helpers.zig");
 
 const Value = parquet.Value;
 const int = helpers.int;
@@ -20,19 +20,6 @@ fn field(comptime name: []const u8, comptime value: Value) Value.FieldValue {
 // Read Tests
 // =============================================================================
 
-fn expectStructFile(path: []const u8, expected: []const Value) !void {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-        std.debug.print("Skipping test - file not found: {}\n", .{err});
-        return;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(std.testing.allocator, file, io, .{});
-    defer reader.deinit();
-    try std.testing.expect(reader.getSchema().len > 0);
-    try helpers.expectColumns(&reader, .{expected});
-}
-
 /// A row of struct_simple.parquet.
 fn point(comptime x: i32, comptime y: i32, comptime name: Value) Value {
     const fields = comptime [_]Value.FieldValue{ field("x", int(x)), field("y", int(y)), field("name", name) };
@@ -41,13 +28,13 @@ fn point(comptime x: i32, comptime y: i32, comptime name: Value) Value {
 
 test "read struct_simple.parquet" {
     // Data from generate.py: a null struct in row 2, a null field in row 4.
-    try expectStructFile("../test-files-arrow/nested/struct_simple.parquet", &.{
+    try helpers.expectFile("../test-files-arrow/nested/struct_simple.parquet", .{&[_]Value{
         point(1, 2, text("A")),
         point(3, 4, text("B")),
         .null_val,
         point(5, 6, text("C")),
         point(7, 8, .null_val),
-    });
+    }});
 }
 
 /// A struct {a, b}, the `inner` of struct_nested.parquet.
@@ -64,13 +51,13 @@ fn nested(comptime inner_value: Value, comptime value: Value) Value {
 test "read struct_nested.parquet" {
     // Data from generate.py: a null inner struct in row 2, a null struct in row 3, a null
     // field in row 4.
-    try expectStructFile("../test-files-arrow/nested/struct_nested.parquet", &.{
+    try helpers.expectFile("../test-files-arrow/nested/struct_nested.parquet", .{&[_]Value{
         nested(inner(1, 2), text("first")),
         nested(inner(3, 4), text("second")),
         nested(.null_val, text("null_inner")),
         .null_val,
         nested(inner(5, 6), .null_val),
-    });
+    }});
 }
 
 // =============================================================================

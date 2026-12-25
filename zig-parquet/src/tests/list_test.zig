@@ -5,10 +5,9 @@
 const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
+const helpers = @import("helpers.zig");
 
 const Value = parquet.Value;
-const Optional = parquet.Optional;
 
 /// A list of INT32 values. A null in `items` is a null element.
 fn int32List(comptime items: []const ?i32) Value {
@@ -22,37 +21,24 @@ fn int32List(comptime items: []const ?i32) Value {
 // Read Tests
 // =============================================================================
 
-fn expectListFile(path: []const u8, expected: []const Value) !void {
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
-        std.debug.print("Skipping test - file not found: {}\n", .{err});
-        return;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(std.testing.allocator, file, io, .{});
-    defer reader.deinit();
-    try std.testing.expect(reader.getSchema().len > 0);
-    try helpers.expectColumns(&reader, .{expected});
-}
-
 test "read list_int.parquet" {
-    try expectListFile("../test-files-arrow/nested/list_int.parquet", &.{
+    try helpers.expectFile("../test-files-arrow/nested/list_int.parquet", .{&[_]Value{
         int32List(&.{ 1, 2, 3 }),
         int32List(&.{ 4, 5 }),
         int32List(&.{6}),
         int32List(&.{}),
         int32List(&.{ 7, 8, 9, 10 }),
-    });
+    }});
 }
 
 test "read list_nullable.parquet" {
-    try expectListFile("../test-files-arrow/nested/list_nullable.parquet", &.{
+    try helpers.expectFile("../test-files-arrow/nested/list_nullable.parquet", .{&[_]Value{
         int32List(&.{ 1, null, 3 }),
         .null_val,
         int32List(&.{ 4, 5 }),
         int32List(&.{}),
         int32List(&.{ null, null }),
-    });
+    }});
 }
 
 // =============================================================================

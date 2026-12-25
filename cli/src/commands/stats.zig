@@ -47,7 +47,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) !voi
     var iter = compression_set.keyIterator();
     while (iter.next()) |codec| {
         if (!first) try stdout.writeAll(", ");
-        try stdout.writeAll(helpers.codecToString(codec.*));
+        try stdout.writeAll(parquet.internals.compress.codecName(codec.*));
         first = false;
     }
     if (first) try stdout.writeAll("(none)");

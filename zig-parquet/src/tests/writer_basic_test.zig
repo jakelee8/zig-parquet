@@ -7,7 +7,7 @@
 const std = @import("std");
 const io = std.testing.io;
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
+const helpers = @import("helpers.zig");
 const format = parquet.format;
 const build_options = @import("build_options");
 

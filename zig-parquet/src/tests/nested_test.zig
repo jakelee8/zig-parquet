@@ -1,10 +1,9 @@
 //! Tests for nested type composition
 //!
-//! SchemaNode levels, the split of rows into leaf columns, and round trips of nested
+//! The split of rows into leaf columns, and round trips of nested
 //! structures such as list<struct>, struct<list> and map<list>.
 
 const std = @import("std");
-const io = std.testing.io;
 const schema_mod = @import("../core/schema.zig");
 const value_mod = @import("../core/value.zig");
 const nested_mod = @import("../core/nested.zig");
@@ -32,35 +31,6 @@ fn splitRow(arena: std.mem.Allocator, node: *const SchemaNode, value: Value) !ne
     try column.stage(arena, value);
     column.commit();
     return column;
-}
-
-// =============================================================================
-// SchemaNode Tests
-// =============================================================================
-
-test "SchemaNode levels and leaf count" {
-    const leaf: SchemaNode = .{ .int32 = .{} };
-    const string: SchemaNode = .{ .byte_array = .{} };
-    const optional_string: SchemaNode = .{ .optional = &string };
-    const ints: SchemaNode = .{ .list = &leaf };
-    const strings: SchemaNode = .{ .list = &string };
-    const named: SchemaNode = .{ .struct_ = .{ .fields = &.{ .{ .name = "id", .node = &leaf }, .{ .name = "name", .node = &optional_string } } } };
-    const tagged: SchemaNode = .{ .struct_ = .{ .fields = &.{ .{ .name = "id", .node = &leaf }, .{ .name = "tags", .node = &strings } } } };
-    const map: SchemaNode = .{ .map = .{ .key = &string, .value = &ints } };
-
-    const Case = struct { name: []const u8, node: SchemaNode, max_def: u8, max_rep: u8 };
-    for ([_]Case{
-        .{ .name = "list<struct<id, optional name>>", .node = .{ .list = &named }, .max_def = 2, .max_rep = 1 },
-        .{ .name = "struct<id, list<string> tags>", .node = tagged, .max_def = 1, .max_rep = 1 },
-        // optional(+1 def), map(+1 def, +1 rep), list(+1 def, +1 rep)
-        .{ .name = "optional<map<string, list<int32>>>", .node = .{ .optional = &map }, .max_def = 3, .max_rep = 2 },
-    }) |case| {
-        errdefer std.debug.print("case {s}\n", .{case.name});
-        const levels = try case.node.computeLevels();
-        try std.testing.expectEqual(case.max_def, levels.max_def);
-        try std.testing.expectEqual(case.max_rep, levels.max_rep);
-        try std.testing.expectEqual(@as(usize, 2), case.node.countLeafColumns());
-    }
 }
 
 // =============================================================================
@@ -188,36 +158,22 @@ test "split empty list" {
 // =============================================================================
 
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
-const freeRows = @import("read_helpers.zig").freeRows;
+const helpers = @import("helpers.zig");
 const ColumnDef = parquet.ColumnDef;
 
 const int = helpers.int;
 const text = helpers.text;
 
-/// One column written with `writeNestedColumn`, and the rows read back.
-const Nested = struct {
-    written: helpers.Written,
-    rows: []parquet.Row,
-
-    fn deinit(self: *Nested) void {
-        freeRows(std.testing.allocator, self.rows);
-        self.written.deinit();
-    }
-};
-
 /// Writes `values` to one column of `node`, and expects one row per value.
-fn writeAndRead(node: *const SchemaNode, values: []const Value) !Nested {
+fn writeAndRead(node: *const SchemaNode, values: []const Value) !helpers.ReadBack {
     var writer = try parquet.writeToBuffer(std.testing.allocator, &.{ColumnDef.fromNode("c", node)});
     defer writer.deinit();
     try writer.writeNestedColumn(0, values);
 
-    var written = try helpers.closeAndOpen(&writer);
-    errdefer written.deinit();
-    const rows = try written.reader.readAllRows(0);
-    errdefer freeRows(std.testing.allocator, rows);
-    try std.testing.expectEqual(values.len, rows.len);
-    return .{ .written = written, .rows = rows };
+    var file = try helpers.closeAndRead(&writer);
+    errdefer file.deinit();
+    try std.testing.expectEqual(values.len, file.rows.len);
+    return file;
 }
 
 /// Writes `values` to one column of `node` and expects to read them back.
@@ -490,17 +446,8 @@ test "nested leaves keep their logical types" {
 }
 
 test "read old_list_structure.parquet (2-level list<list<int32>>)" {
-    const file = std.Io.Dir.cwd().openFile(io, "../test-files-wild/parquet-testing/data/old_list_structure.parquet", .{}) catch |err| {
-        std.debug.print("Could not open old_list_structure.parquet: {}\n", .{err});
-        return err;
-    };
-    defer file.close(io);
-
-    var reader = try parquet.openFileDynamic(std.testing.allocator, file, io, .{});
-    defer reader.deinit();
-
     // One row: [[1, 2], [3, 4]]
-    try helpers.expectColumns(&reader, .{comptime &[_]Value{.{ .list_val = &.{
+    try helpers.expectFile("../test-files-wild/parquet-testing/data/old_list_structure.parquet", .{comptime &[_]Value{.{ .list_val = &.{
         .{ .list_val = &.{ .{ .int32_val = 1 }, .{ .int32_val = 2 } } },
         .{ .list_val = &.{ .{ .int32_val = 3 }, .{ .int32_val = 4 } } },
     } }}});

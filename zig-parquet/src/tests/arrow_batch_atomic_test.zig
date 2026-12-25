@@ -5,9 +5,8 @@ const std = @import("std");
 const parquet = @import("../lib.zig");
 const c_writer = @import("../api/c/writer.zig");
 const err = @import("../api/c/error.zig");
-const read_helpers = @import("read_helpers.zig");
-const Written = read_helpers.Written;
-const freeRows = read_helpers.freeRows;
+const helpers = @import("helpers.zig");
+const freeRows = helpers.freeRows;
 
 const ArrowArray = parquet.ArrowArray;
 const ArrowSchema = parquet.ArrowSchema;
@@ -66,7 +65,7 @@ fn printValue(out: *std.Io.Writer, value: parquet.Value) !void {
 
 /// Closes `writer` and returns its rows, printed.
 fn rowsOf(arena: std.mem.Allocator, writer: *Writer) ![]const u8 {
-    var file = try Written.close(writer);
+    var file = try helpers.closeAndRead(writer);
     defer file.deinit();
     const rows = file.rows;
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -240,7 +239,7 @@ test "a struct array needs every field, and hidden values under a null struct ar
     try testing.expectError(error.IntegerOverflow, parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{whole}, &.{schema}));
     valid = 0b01;
     try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{whole}, &.{schema});
-    var file = try Written.close(&writer);
+    var file = try helpers.closeAndRead(&writer);
     defer file.deinit();
     const rows = file.rows;
     const fields = rows[0].values[0].struct_val;
@@ -367,7 +366,7 @@ test "lists of fixed-length elements are written with their imported schema" {
         var writer = try parquet.writeToBuffer(testing.allocator, defs);
         defer writer.deinit();
         try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array(2, &buffers, &children)}, &.{schema});
-        var file = try Written.close(&writer);
+        var file = try helpers.closeAndRead(&writer);
         defer file.deinit();
         const rows = file.rows;
         for (rows, [_][]const u8{ first, second }) |row, want| {
@@ -474,7 +473,7 @@ test "a map array has no null key" {
     try testing.expectError(error.NullInRequiredColumn, parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{map}, &.{schema}));
     key_valid = 0b11;
     try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{map}, &.{schema});
-    var file = try Written.close(&writer);
+    var file = try helpers.closeAndRead(&writer);
     defer file.deinit();
     const rows = file.rows;
     const got = rows[0].values[0].map_val;
@@ -669,7 +668,7 @@ test "a decimal in a list takes the storage of its column" {
         var writer = try parquet.writeToBuffer(testing.allocator, &.{ColumnDef.fromNode("l", &list)});
         defer writer.deinit();
         try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array(1, &list_buffers, &children)}, &.{schemaOf("+l", "l", &schemas)});
-        var file = try Written.close(&writer);
+        var file = try helpers.closeAndRead(&writer);
         defer file.deinit();
         const rows = file.rows;
         const got = rows[0].values[0].list_val[0];
@@ -826,7 +825,7 @@ test "a flat map column takes keys and values of logical types" {
         var writer = try parquet.writeToBuffer(testing.allocator, &.{def});
         defer writer.deinit();
         try parquet.writeRowGroupFromArrow(&writer, testing.allocator, &.{array(1, &buffers, &children)}, &.{schemaOf("+m", "m", &schema_children)});
-        var file = try Written.close(&writer);
+        var file = try helpers.closeAndRead(&writer);
         defer file.deinit();
         const rows = file.rows;
         const entry = rows[0].values[0].map_val[0];

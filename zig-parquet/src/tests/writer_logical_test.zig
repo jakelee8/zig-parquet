@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const parquet = @import("../lib.zig");
-const helpers = @import("write_helpers.zig");
+const helpers = @import("helpers.zig");
 const format = parquet.format;
 
 /// Writes `values` to `column`, reads them back, and expects the footer to give the column
